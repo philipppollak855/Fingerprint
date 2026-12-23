@@ -90,7 +90,7 @@ export function StepProcess({
     activePhoto?.templateId ?? 'classic-white',
   );
   const [viewerMode, setViewerMode] = useState<ViewerMode>('split');
-  const [fineTuneOpen, setFineTuneOpen] = useState(false);
+  const [fineTuneOpen, setFineTuneOpen] = useState(true);
   const [isAiRunning, setIsAiRunning] = useState(false);
   const [isLocalRunning, setIsLocalRunning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);

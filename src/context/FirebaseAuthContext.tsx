@@ -52,6 +52,10 @@ export function FirebaseAuthProvider({ children }: { children: ReactNode }) {
       const code = (err as { code?: string })?.code ?? '';
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         setAuthError(null);
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError(
+          'Das Anmelde-Fenster wurde vom Browser blockiert. Bitte Pop-ups für diese Seite erlauben und erneut tippen.',
+        );
       } else if (code === 'auth/unauthorized-domain') {
         setAuthError(
           'Diese Domain ist in Firebase Authentication noch nicht freigeschaltet. Bitte in der Firebase-Konsole unter Authentication → Einstellungen → Autorisierte Domains hinzufügen.',

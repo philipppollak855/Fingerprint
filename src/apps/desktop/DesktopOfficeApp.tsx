@@ -53,6 +53,7 @@ import {
 import {
   deleteCaseFromCloud,
   fetchCloudCasesOnce,
+  formatCloudSyncError,
   loadCloudUserSettings,
   renameCaseInCloud,
   saveCloudUserSettings,
@@ -464,8 +465,9 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         if (!active) return;
         applyCloudCasesSnapshot(cloudCases, false);
       },
-      () => {
-        // Handled cleanly; local IndexedDB workspace remains usable
+      (err) => {
+        if (!active) return;
+        setIncomingBanner(formatCloudSyncError(err));
       },
     );
 
@@ -768,31 +770,34 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         deletedIdsRef.current.add(target.caseNumber);
         deletedIdsRef.current.add(`synced-${target.caseNumber}`);
       }
-      await saveDeletedCaseIds(Array.from(deletedIdsRef.current));
 
       const remaining = casesRef.current.filter((c) => c.id !== target.id);
       casesRef.current = remaining;
       setCases(remaining);
-      await savePersistedCases(remaining);
 
       const nextSameView = filterAndSortCases(remaining, searchQuery, filterTab, sortOrder);
       setSelectedCaseId(nextSameView[0]?.id ?? remaining[0]?.id ?? '');
       setActiveStep(1);
 
-      const remoteDeletes: Promise<unknown>[] = [];
-      if (!authRequired) {
-        remoteDeletes.push(pushSharedOfficeCases(remaining));
-      }
-      if (user) {
-        remoteDeletes.push(deleteCaseFromCloud(target.id, user).catch(() => {}));
-        if (target.caseNumber && target.caseNumber !== target.id) {
-          remoteDeletes.push(deleteCaseFromCloud(target.caseNumber, user).catch(() => {}));
-        }
-      }
-      await Promise.all(remoteDeletes);
+      // Persist locally first (fast IndexedDB/localStorage), then close dialog immediately
+      await Promise.all([
+        saveDeletedCaseIds(Array.from(deletedIdsRef.current)),
+        savePersistedCases(remaining),
+      ]);
 
       setDeleteConfirmCase(null);
       setIncomingBanner(`Fall „${formatDisplayName(target)}“ wurde dauerhaft gelöscht.`);
+
+      // Propagate deletion to Cloud & local server in background so offline/slow networks never freeze the UI
+      if (!authRequired) {
+        void pushSharedOfficeCases(remaining).catch(() => {});
+      }
+      if (user) {
+        void deleteCaseFromCloud(target.id, user).catch(() => {});
+        if (target.caseNumber && target.caseNumber !== target.id) {
+          void deleteCaseFromCloud(target.caseNumber, user).catch(() => {});
+        }
+      }
     } finally {
       setDeleteBusy(false);
     }
@@ -854,15 +859,15 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                     {selectedCase.caseNumber} · {formatGermanDate(selectedCase.capturedAt)}
                   </span>
 
-                  {/* Subtle, accessible case management actions */}
-                  <div className="ml-0.5 flex shrink-0 items-center gap-0.5 border-l border-[#E7E1D6] pl-2">
+                  {/* Clearly labeled, accessible case management actions */}
+                  <div className="ml-0.5 flex flex-wrap shrink-0 items-center gap-1 border-l border-[#E7E1D6] pl-2">
                     <button
                       type="button"
                       data-testid="rename-case-btn"
                       onClick={handleOpenRenameModal}
                       title="Namen ändern"
                       aria-label="Namen ändern"
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#5E5A52] transition-colors hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
+                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs font-medium text-[#4D4A43] transition-colors hover:border-[#E2DCD0] hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
                     >
                       <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Name</span>
@@ -873,7 +878,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                       onClick={handleToggleArchiveCase}
                       title={selectedCase.archived ? 'Aus Archiv holen' : 'Fall archivieren'}
                       aria-label={selectedCase.archived ? 'Aus Archiv holen' : 'Fall archivieren'}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-[#5E5A52] transition-colors hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
+                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs font-medium text-[#4D4A43] transition-colors hover:border-[#E2DCD0] hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
                     >
                       {selectedCase.archived ? (
                         <>
@@ -891,11 +896,12 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                       type="button"
                       data-testid="delete-case-btn"
                       onClick={() => setDeleteConfirmCase(selectedCase)}
-                      title="Fall löschen"
+                      title="Fall dauerhaft löschen"
                       aria-label="Fall löschen"
-                      className="inline-flex items-center justify-center rounded-lg p-1.5 text-[#8B4B4B] transition-colors hover:bg-[#FDF0F0] hover:text-[#9E2A2B]"
+                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs font-medium text-[#9A3434] transition-colors hover:border-[#EBCACA] hover:bg-[#FDF0F0] hover:text-[#7F1D1D] whitespace-nowrap"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Löschen</span>
                     </button>
                   </div>
                 </div>
@@ -949,10 +955,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                     try {
                       const freshCloudCases = await fetchCloudCasesOnce(user);
                       applyCloudCasesSnapshot(freshCloudCases, true);
-                    } catch {
-                      setIncomingBanner(
-                        'Cloud-Prüfung momentan nicht möglich. Bitte Internetverbindung prüfen.',
-                      );
+                    } catch (err) {
+                      setIncomingBanner(formatCloudSyncError(err));
                     } finally {
                       setSyncChecking(false);
                     }

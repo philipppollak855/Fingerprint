@@ -41,4 +41,9 @@ test('Firestore rules enforce all Eight Pillars: Master Gate, Blueprints, ID Gua
   assert.match(rules, /incoming\(\)\.updatedAt == request\.time/);
   // Zero admin privilege escalation from client
   assert.match(rules, /match \/admins\/\{uid\}[\s\S]*allow list, create, update, delete: if false;/);
+  // Null-resource guard so getDoc() on brand-new or deleted case IDs never throws PERMISSION_DENIED
+  assert.match(
+    rules,
+    /allow get: if isVerified\(\) && isValidId\(caseId\) && \(resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid \|\| isAdmin\(\)\);/,
+  );
 });

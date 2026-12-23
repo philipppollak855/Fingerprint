@@ -86,7 +86,7 @@ export interface FrozenShotVerificationResult {
 export function evaluateFrozenShot(
   input: FrozenShotVerificationInput,
 ): FrozenShotVerificationResult {
-  const minScore = input.sensitivity === 'gentle' ? 40 : 48;
+  const minScore = input.sensitivity === 'gentle' ? 28 : 34;
   const isCrisp = input.lightOk && (input.sharpnessOk || input.sharpnessScore >= minScore);
 
   if (isCrisp) {

@@ -19,6 +19,7 @@ import {
 import { syncCaseToOffice } from '../../services/syncService';
 import {
   deleteCaseFromCloud,
+  formatCloudSyncError,
   uploadFieldCaseToCloud,
 } from '../../services/firebaseSyncService';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
@@ -228,14 +229,13 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
             ),
           );
           setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
-        } catch {
+        } catch (err) {
           setCases((prev) =>
             prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
           );
           setSyncNoticeMap((prev) => ({
             ...prev,
-            [caseId]:
-              'Cloud-Übertragung momentan nicht möglich – der Fall bleibt sicher im lokalen Tresor gespeichert.',
+            [caseId]: formatCloudSyncError(err),
           }));
         } finally {
           setSyncProgressMap((prev) => {
@@ -431,7 +431,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     setScreen('vault');
     await saveVaultCases(nextCases);
     if (userRef.current) {
-      await deleteCaseFromCloud(caseId, userRef.current).catch(() => {
+      void deleteCaseFromCloud(caseId, userRef.current).catch(() => {
         // Local deletion already persisted
       });
     }
@@ -482,6 +482,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
           cases={cases}
           settings={settings}
           syncProgressMap={syncProgressMap}
+          syncNoticeMap={syncNoticeMap}
           cloudUserEmail={user?.email ?? null}
           cloudAuthReady={authReady}
           cloudSigningIn={isSigningIn}

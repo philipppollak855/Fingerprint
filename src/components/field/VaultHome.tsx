@@ -20,6 +20,7 @@ interface VaultHomeProps {
   cases: FieldCase[];
   settings: FieldSettings;
   syncProgressMap: Record<string, number>;
+  syncNoticeMap?: Record<string, string>;
   cloudUserEmail?: string | null;
   cloudAuthReady?: boolean;
   cloudSigningIn?: boolean;
@@ -59,6 +60,7 @@ export function VaultHome({
   cases,
   settings,
   syncProgressMap,
+  syncNoticeMap = {},
   cloudUserEmail,
   cloudAuthReady = true,
   cloudSigningIn = false,
@@ -311,6 +313,12 @@ export function VaultHome({
                             style={{ width: `${progress}%` }}
                           />
                         </div>
+                      )}
+
+                      {item.syncStatus === 'local_saved' && syncNoticeMap[item.caseId] && (
+                        <p className="rounded-lg bg-[#FDF4E8] px-2.5 py-1.5 text-[11px] leading-snug text-[#8A5410]">
+                          {syncNoticeMap[item.caseId]}
+                        </p>
                       )}
                     </div>
 

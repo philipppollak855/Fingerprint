@@ -225,7 +225,7 @@ service cloud.firestore {
     // Collection: /cases/{caseId}
     // -------------------------------------------------------------------------
     match /cases/{caseId} {
-      allow get: if isVerified() && isValidId(caseId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isVerified() && isValidId(caseId) && (resource == null || existing().ownerId == request.auth.uid || isAdmin());
       allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
 
       allow create: if isVerified() &&
@@ -268,7 +268,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isVerified() && isValidId(caseId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(caseId) && (resource == null || existing().ownerId == request.auth.uid || isAdmin());
 
       // -----------------------------------------------------------------------
       // Subcollection: /cases/{caseId}/photos/{photoId} (Master Gate Enforced)

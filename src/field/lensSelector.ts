@@ -60,8 +60,9 @@ export function pickRearCameraLenses(devices: MediaDeviceLike[]): RearLensOption
 /**
  * Picks the best initial rear lens:
  * 1. User's previously selected lens on this phone (persisted in localStorage)
- * 2. Explicitly labeled Macro lens (e.g. "Macro" / "Makro")
- * 3. First rear lens (Hauptlinse)
+ * 2. Primary high-resolution autofocus main lens (Hauptlinse) — avoids auto-selecting
+ *    low-resolution 2MP fixed-focus macro sensors that produce blurrier images than
+ *    the main camera at 2× zoom.
  */
 export function selectInitialRearLens(
   lenses: RearLensOption[],
@@ -72,7 +73,6 @@ export function selectInitialRearLens(
     const saved = lenses.find((l) => l.deviceId === savedDeviceId);
     if (saved) return saved;
   }
-  const macro = lenses.find((l) => l.isMacroHint);
-  if (macro) return macro;
-  return lenses[0];
+  const mainLens = lenses.find((l) => !l.isMacroHint);
+  return mainLens ?? lenses[0];
 }

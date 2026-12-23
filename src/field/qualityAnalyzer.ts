@@ -283,11 +283,12 @@ export function analyzeOvalFrame(params: {
   let validRidgeBlocks = 0;
   let ridgeStrengthSum = 0;
 
-  // Calibrated specifically for real human skin ridges (detrended std typically 2.0..12.0)
-  // while still staying safely above out-of-focus blur (< 1.1) and ISO noise (coherence < 0.22)
-  const minBlockContrast = sensitivity === 'gentle' ? 1.4 : 1.85;
-  const minGradEnergy = sensitivity === 'gentle' ? 2.0 : 3.2;
-  const minBlockCoherence = sensitivity === 'gentle' ? 0.27 : 0.32;
+  // Calibrated specifically for real smartphone video feeds of human skin ridges
+  // (compressed H.264/VP8 fingertip detrended std typically 1.2..6.5) while staying
+  // safely above out-of-focus blur (< 0.65) and random ISO noise (coherence < 0.22)
+  const minBlockContrast = sensitivity === 'gentle' ? 0.85 : 1.05;
+  const minGradEnergy = sensitivity === 'gentle' ? 0.55 : 0.85;
+  const minBlockCoherence = sensitivity === 'gentle' ? 0.22 : 0.26;
 
   for (let by = yMin + blockHalf; by <= yMax - blockHalf; by += stride) {
     const dy = (by - cy) / coreRy;
@@ -372,7 +373,7 @@ export function analyzeOvalFrame(params: {
       }
 
       const profMean = profSum / profileLen;
-      const deadband = Math.max(0.65, blockStd * 0.16);
+      const deadband = Math.max(0.35, blockStd * 0.14);
       let signChanges = 0;
       let prevSign = 0;
       let posPeaks = 0;
@@ -398,10 +399,10 @@ export function analyzeOvalFrame(params: {
       // (a single silhouette step edge has only 1 overshoot transition -> posPeaks=1, negPeaks=1, signChanges=1)
       if (signChanges >= 2 && (posPeaks >= 2 || negPeaks >= 2)) {
         validRidgeBlocks++;
-        // Saturate nicely for realistic skin contrast (~7.5 gray-level detrended std = full clarity)
-        const contrastFactor = Math.min(1, blockStd / 7.5);
-        const coherenceFactor = Math.min(1, (coherence - 0.20) / 0.50);
-        ridgeStrengthSum += 0.35 + 0.65 * contrastFactor * coherenceFactor;
+        // Saturate nicely for real smartphone skin contrast (~4.2 gray-level detrended std = full clarity)
+        const contrastFactor = Math.min(1, blockStd / 4.2);
+        const coherenceFactor = Math.min(1, (coherence - 0.18) / 0.48);
+        ridgeStrengthSum += 0.38 + 0.62 * contrastFactor * coherenceFactor;
       }
     }
   }
@@ -409,16 +410,16 @@ export function analyzeOvalFrame(params: {
   const ridgeCoverage = totalBlocks > 0 ? validRidgeBlocks / totalBlocks : 0;
   const meanRidgeStrength = validRidgeBlocks > 0 ? ridgeStrengthSum / validRidgeBlocks : 0;
 
-  // Normalize score so even a slender real finger covering ~35% of the oval scores cleanly green
-  const coverageNorm = Math.min(1, ridgeCoverage / 0.62);
-  const rawScore = (coverageNorm * 0.55 + meanRidgeStrength * coverageNorm * 0.55) * 100;
+  // Normalize score so even a slender real finger covering ~28% of the oval scores cleanly green
+  const coverageNorm = Math.min(1, ridgeCoverage / 0.48);
+  const rawScore = (coverageNorm * 0.52 + meanRidgeStrength * coverageNorm * 0.58) * 100;
   const sharpnessScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
-  const sharpGreenMin = sensitivity === 'gentle' ? 32 : 40;
-  const sharpYellowMin = sensitivity === 'gentle' ? 16 : 20;
-  const minCoverageForGreen = sensitivity === 'gentle' ? 0.20 : 0.26;
-  const motionGreenMax = sensitivity === 'gentle' ? 7.5 : 5.0;
-  const motionYellowMax = sensitivity === 'gentle' ? 13 : 10.0;
+  const sharpGreenMin = sensitivity === 'gentle' ? 22 : 28;
+  const sharpYellowMin = sensitivity === 'gentle' ? 12 : 15;
+  const minCoverageForGreen = sensitivity === 'gentle' ? 0.13 : 0.17;
+  const motionGreenMax = sensitivity === 'gentle' ? 7.5 : 5.2;
+  const motionYellowMax = sensitivity === 'gentle' ? 13 : 10.5;
 
   const sharpnessOk =
     lightOk && sharpnessScore >= sharpGreenMin && ridgeCoverage >= minCoverageForGreen;
@@ -436,7 +437,7 @@ export function analyzeOvalFrame(params: {
   } else if (isTooBright) {
     state = 'red';
     guidanceText = 'Zu hell – Licht etwas reduzieren';
-  } else if (sharpnessScore < sharpYellowMin || ridgeCoverage < 0.12) {
+  } else if (sharpnessScore < sharpYellowMin || ridgeCoverage < 0.08) {
     state = 'red';
     guidanceText = 'Keine Linien erkennbar – näher heran oder scharfstellen';
   } else if (!steadyOk) {
@@ -461,10 +462,10 @@ export function analyzeOvalFrame(params: {
     qualityRatingText = isTooDark
       ? 'Aufnahme zu dunkel – bitte mit Licht neu aufnehmen'
       : 'Aufnahme zu hell – bitte erneut aufnehmen';
-  } else if (sharpnessScore >= 58 && ridgeCoverage >= 0.36) {
+  } else if (sharpnessScore >= 46 && ridgeCoverage >= 0.24) {
     qualityLevel = 'good';
     qualityRatingText = 'Sehr klare Linien erkannt';
-  } else if (sharpnessScore >= 36 && ridgeCoverage >= 0.22) {
+  } else if (sharpnessScore >= 26 && ridgeCoverage >= 0.14) {
     qualityLevel = 'fair';
     qualityRatingText = 'Gute Aufnahme – Linien sichtbar';
   } else {

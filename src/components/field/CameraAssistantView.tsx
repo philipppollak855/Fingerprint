@@ -80,9 +80,8 @@ export function CameraAssistantView({
   const [hardwareZoomActive, setHardwareZoomActive] = useState(false);
   const [rearLenses, setRearLenses] = useState<RearLensOption[]>([]);
   const [activeLensId, setActiveLensId] = useState<string>('');
-  const [macroFocusSupported, setMacroFocusSupported] = useState(false);
-  const [macroFocusLocked, setMacroFocusLocked] = useState(false);
-  const [focusDistanceRange, setFocusDistanceRange] = useState<{ min: number; max: number } | null>(null);
+  const [autofocusSupported, setAutofocusSupported] = useState(false);
+  const [focusPulseActive, setFocusPulseActive] = useState(false);
   const [lineMode, setLineMode] = useState(false);
   const [lineContrast, setLineContrast] = useState(65);
   const [autoTriggerEnabled, setAutoTriggerEnabled] = useState(true);
@@ -126,7 +125,6 @@ export function CameraAssistantView({
   const sensitivityRef = useRef(sensitivity);
   const demoConditionRef = useRef(demoCondition);
   const onCapturedRef = useRef(onCaptured);
-  const macroFocusLockedRef = useRef(macroFocusLocked);
 
   lineModeRef.current = lineMode;
   lineContrastRef.current = lineContrast;
@@ -136,11 +134,12 @@ export function CameraAssistantView({
   sensitivityRef.current = sensitivity;
   demoConditionRef.current = demoCondition;
   onCapturedRef.current = onCaptured;
-  macroFocusLockedRef.current = macroFocusLocked;
 
   const currentZoom = ZOOM_STEPS[zoomIndex];
 
   const pulseAutofocus = useCallback(() => {
+    setFocusPulseActive(true);
+    window.setTimeout(() => setFocusPulseActive(false), 650);
     if (!streamRef.current) return;
     const track = streamRef.current.getVideoTracks()[0];
     if (!track || typeof track.getCapabilities !== 'function') return;
@@ -152,7 +151,7 @@ export function CameraAssistantView({
           advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
         })
         .then(() => {
-          if (modes.includes('continuous') && !macroFocusLockedRef.current) {
+          if (modes.includes('continuous')) {
             setTimeout(() => {
               track
                 .applyConstraints({
@@ -342,7 +341,7 @@ export function CameraAssistantView({
   );
 
   const applyTrackHardwareSettings = useCallback(
-    async (track: MediaStreamTrack, desiredZoom: number, desiredMacroLock: boolean) => {
+    async (track: MediaStreamTrack, desiredZoom: number) => {
       if (typeof track.getCapabilities !== 'function') {
         hardwareZoomActiveRef.current = false;
         setHardwareZoomActive(false);
@@ -371,34 +370,21 @@ export function CameraAssistantView({
         setHardwareZoomActive(false);
       }
 
-      // 2. Focus mode & close-distance Macro focus when supported by Android Chrome
+      // 2. Always keep reliable hardware continuous autofocus active (never lock an arbitrary manual focusDistance,
+      //    which varies between meters & diopters across Android devices and causes severe out-of-focus blur)
       const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-      const distCap = caps.focusDistance as { min?: number; max?: number } | undefined;
-      const supportsManualNear =
-        focusModes.includes('manual') &&
-        Boolean(distCap && typeof distCap.min === 'number' && typeof distCap.max === 'number');
-      setMacroFocusSupported(supportsManualNear);
-      if (supportsManualNear && distCap && typeof distCap.min === 'number' && typeof distCap.max === 'number') {
-        setFocusDistanceRange({ min: distCap.min, max: distCap.max });
-      } else {
-        setFocusDistanceRange(null);
-      }
+      setAutofocusSupported(
+        focusModes.includes('single-shot') || focusModes.includes('continuous'),
+      );
 
       try {
-        if (desiredMacroLock && supportsManualNear && distCap && typeof distCap.min === 'number') {
-          // Lock close to minimum focus distance for crisp macro ridge detail
-          const nearDist = distCap.min + ((distCap.max ?? distCap.min) - distCap.min) * 0.04;
-          await track.applyConstraints({
-            advanced: [
-              {
-                focusMode: 'manual',
-                focusDistance: nearDist,
-              } as MediaTrackConstraintSet,
-            ],
-          });
-        } else if (focusModes.includes('continuous')) {
+        if (focusModes.includes('continuous')) {
           await track.applyConstraints({
             advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+          });
+        } else if (focusModes.includes('single-shot')) {
+          await track.applyConstraints({
+            advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
           });
         }
       } catch {
@@ -450,7 +436,7 @@ export function CameraAssistantView({
         if (settings.deviceId) {
           setActiveLensId(settings.deviceId);
         }
-        await applyTrackHardwareSettings(track, zoomRef.current, macroFocusLocked);
+        await applyTrackHardwareSettings(track, zoomRef.current);
       }
 
       if (videoRef.current) {
@@ -458,7 +444,7 @@ export function CameraAssistantView({
         await videoRef.current.play().catch(() => {});
       }
     },
-    [applyTrackHardwareSettings, macroFocusLocked],
+    [applyTrackHardwareSettings],
   );
 
   // Initialize rear camera, detect all rear lenses (incl. Macro / Ultra-Wide), and auto-select Macro if present
@@ -572,40 +558,19 @@ export function CameraAssistantView({
     }
   }, [cameraMode, rearLenses, activeLensId, openRearStreamByDeviceId, attachLiveStream]);
 
-  // Trigger instant autofocus when user taps the oval
+  // Trigger instant autofocus when user taps the oval or the Scharfstellen button
   const handleTapToFocus = useCallback(() => {
-    if (cameraMode !== 'live' || !streamRef.current) return;
-    const track = streamRef.current.getVideoTracks()[0];
-    if (!track || typeof track.getCapabilities !== 'function') return;
-    const caps = track.getCapabilities() as Record<string, unknown>;
-    const modes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-    if (modes.includes('single-shot')) {
-      track
-        .applyConstraints({
-          advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
-        })
-        .then(() => {
-          if (modes.includes('continuous') && !macroFocusLocked) {
-            setTimeout(() => {
-              track
-                .applyConstraints({
-                  advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
-                })
-                .catch(() => {});
-            }, 450);
-          }
-        })
-        .catch(() => {});
-    }
-  }, [cameraMode, macroFocusLocked]);
+    if (cameraMode !== 'live') return;
+    pulseAutofocus();
+  }, [cameraMode, pulseAutofocus]);
 
-  // Re-apply hardware zoom & macro focus lock whenever user toggles zoom or Nahfokus
+  // Re-apply hardware zoom whenever user changes zoom step
   useEffect(() => {
     if (cameraMode !== 'live' || !streamRef.current) return;
     const track = streamRef.current.getVideoTracks()[0];
     if (!track) return;
-    void applyTrackHardwareSettings(track, currentZoom, macroFocusLocked);
-  }, [cameraMode, currentZoom, macroFocusLocked, applyTrackHardwareSettings, focusDistanceRange]);
+    void applyTrackHardwareSettings(track, currentZoom);
+  }, [cameraMode, currentZoom, applyTrackHardwareSettings]);
 
   // Apply physical torch constraint when supported on Android
   useEffect(() => {
@@ -1035,8 +1000,8 @@ export function CameraAssistantView({
           {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
         </div>
 
-        {/* Live Rear Lens (Makro / Ultra-Wide) & Nahfokus Controls on Real Smartphones */}
-        {cameraMode === 'live' && (rearLenses.length > 1 || macroFocusSupported) && (
+        {/* Live Rear Lens & Reliable One-Tap Autofocus Controls on Real Smartphones */}
+        {cameraMode === 'live' && (rearLenses.length > 1 || autofocusSupported) && (
           <div className="flex flex-wrap items-center justify-center gap-2">
             {rearLenses.length > 1 && (
               <button
@@ -1056,19 +1021,18 @@ export function CameraAssistantView({
               </button>
             )}
 
-            {macroFocusSupported && (
+            {autofocusSupported && (
               <button
                 type="button"
-                aria-pressed={macroFocusLocked}
-                onClick={() => setMacroFocusLocked((v) => !v)}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors ${
-                  macroFocusLocked
-                    ? 'border-[#4ADE80]/60 bg-[#166534]/85 text-white'
+                onClick={handleTapToFocus}
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+                  focusPulseActive
+                    ? 'border-[#4ADE80]/70 bg-[#166534]/85 text-white'
                     : 'border-white/20 bg-black/60 text-white/90 hover:bg-black/80'
                 }`}
               >
                 <Focus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{macroFocusLocked ? 'Makro-Fokus an' : 'Makro-Fokus'}</span>
+                <span>{focusPulseActive ? 'Fokussiert…' : 'Scharfstellen'}</span>
               </button>
             )}
           </div>

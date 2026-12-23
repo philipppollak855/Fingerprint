@@ -41,6 +41,35 @@ export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'item'): strin
   return cleaned || `${fallbackPrefix}-${Date.now()}`;
 }
 
+const ADMIN_EMAIL = 'philipp.pollak855@gmail.com';
+
+function isAdminUser(user: User): boolean {
+  return (user.email ?? '').trim().toLowerCase() === ADMIN_EMAIL;
+}
+
+/**
+ * Turns a raw Firebase / Firestore error (including JSON payloads from handleFirestoreError)
+ * into a concise, understandable German explanation for the user.
+ */
+export function formatCloudSyncError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+    return 'Cloud-Zugriff abgelehnt – bitte kurz abmelden und neu mit Google anmelden.';
+  }
+  if (lower.includes('quota') || lower.includes('resource-exhausted')) {
+    return 'Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.';
+  }
+  if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
+    return 'Keine stabile Internetverbindung zur Cloud – Fall bleibt sicher lokal gespeichert.';
+  }
+  if (lower.includes('unauthenticated')) {
+    return 'Anmeldung abgelaufen – bitte oben neu mit Google anmelden.';
+  }
+  return 'Cloud-Übertragung fehlgeschlagen – Fall bleibt sicher lokal gespeichert. Bitte erneut versuchen.';
+}
+
 /**
  * Compresses an original fingerprint photo Data URL so it stays crystal-clear for
  * 1:1 papillary ridge extraction (up to 1350px) while guaranteed <= 680 KB
@@ -63,9 +92,9 @@ export async function compressDataUrlForCloud(
       let scale = Math.min(1, maxDim / Math.max(origW, origH));
       let quality = 0.88;
 
-      for (let attempt = 0; attempt < 5; attempt++) {
-        const w = Math.max(320, Math.round(origW * scale));
-        const h = Math.max(320, Math.round(origH * scale));
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const w = Math.max(280, Math.round(origW * scale));
+        const h = Math.max(280, Math.round(origH * scale));
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
@@ -80,16 +109,16 @@ export async function compressDataUrlForCloud(
           resolve(encoded);
           return;
         }
-        scale *= 0.82;
-        quality = Math.max(0.68, quality - 0.06);
+        scale *= 0.8;
+        quality = Math.max(0.55, quality - 0.06);
       }
 
       const fallbackCanvas = document.createElement('canvas');
-      fallbackCanvas.width = 720;
-      fallbackCanvas.height = Math.round((720 * origH) / Math.max(1, origW));
+      fallbackCanvas.width = 560;
+      fallbackCanvas.height = Math.max(240, Math.round((560 * origH) / Math.max(1, origW)));
       const fctx = fallbackCanvas.getContext('2d');
       fctx?.drawImage(img, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
-      resolve(fallbackCanvas.toDataURL('image/jpeg', 0.72));
+      resolve(fallbackCanvas.toDataURL('image/jpeg', 0.58));
     };
     img.onerror = () => resolve(dataUrl.slice(0, maxChars));
     img.src = dataUrl;
@@ -395,13 +424,14 @@ export async function deleteCaseFromCloud(caseId: string, user: User): Promise<v
 
   const photosPath = `cases/${caseDocId}/photos`;
   try {
-    const photosSnap = await getDocs(
-      query(
-        collection(db, 'cases', caseDocId, 'photos'),
-        where('ownerId', '==', user.uid),
-        limit(50),
-      ),
-    );
+    const photosQuery = isAdminUser(user)
+      ? query(collection(db, 'cases', caseDocId, 'photos'), limit(50))
+      : query(
+          collection(db, 'cases', caseDocId, 'photos'),
+          where('ownerId', '==', user.uid),
+          limit(50),
+        );
+    const photosSnap = await getDocs(photosQuery);
     for (const d of photosSnap.docs) {
       await deleteDoc(d.ref);
     }
@@ -460,13 +490,14 @@ export async function fetchCloudCasePhotos(
   const caseDocId = sanitizeFirestoreId(caseId, 'case');
   const photosPath = `cases/${caseDocId}/photos`;
   try {
-    const snap = await getDocs(
-      query(
-        collection(db, 'cases', caseDocId, 'photos'),
-        where('ownerId', '==', user.uid),
-        limit(30),
-      ),
-    );
+    const photosQuery = isAdminUser(user)
+      ? query(collection(db, 'cases', caseDocId, 'photos'), limit(30))
+      : query(
+          collection(db, 'cases', caseDocId, 'photos'),
+          where('ownerId', '==', user.uid),
+          limit(30),
+        );
+    const snap = await getDocs(photosQuery);
     const photos: FingerprintPhoto[] = [];
     snap.forEach((docSnap) => {
       const d = docSnap.data();
@@ -497,9 +528,10 @@ export async function fetchCloudCasePhotos(
 export async function fetchCloudCasesOnce(user: User): Promise<CaseItem[]> {
   const casesPath = 'cases';
   try {
-    const snapshot = await getDocs(
-      query(collection(db, casesPath), where('ownerId', '==', user.uid), limit(50)),
-    );
+    const casesQuery = isAdminUser(user)
+      ? query(collection(db, casesPath), limit(50))
+      : query(collection(db, casesPath), where('ownerId', '==', user.uid), limit(50));
+    const snapshot = await getDocs(casesQuery);
     const results: CaseItem[] = [];
     for (const docSnap of snapshot.docs) {
       const d = docSnap.data();
@@ -532,7 +564,7 @@ export async function fetchCloudCasesOnce(user: User): Promise<CaseItem[]> {
 }
 
 /**
- * Live-subscribes to the signed-in user's cloud cases (compact metadata docs, bounded to 50)
+ * Live-subscribes to the signed-in user's cloud cases (or all team cases for Admin, bounded to 50)
  * and fetches subcollection photos only when a case appears or its photoCount changes.
  */
 export function subscribeCloudCases(
@@ -541,11 +573,13 @@ export function subscribeCloudCases(
   onSyncError?: (err: Error) => void,
 ): Unsubscribe {
   const casesPath = 'cases';
-  const q = query(
-    collection(db, casesPath),
-    where('ownerId', '==', user.uid),
-    limit(50),
-  );
+  const q = isAdminUser(user)
+    ? query(collection(db, casesPath), limit(50))
+    : query(
+        collection(db, casesPath),
+        where('ownerId', '==', user.uid),
+        limit(50),
+      );
 
   // Cache hydrated photos per caseId+photoCount to keep Firestore reads minimal
   const photoCache = new Map<string, { count: number; photos: FingerprintPhoto[] }>();
