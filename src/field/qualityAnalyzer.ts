@@ -418,8 +418,10 @@ export function analyzeOvalFrame(params: {
   const sharpGreenMin = sensitivity === 'gentle' ? 22 : 28;
   const sharpYellowMin = sensitivity === 'gentle' ? 12 : 15;
   const minCoverageForGreen = sensitivity === 'gentle' ? 0.13 : 0.17;
-  const motionGreenMax = sensitivity === 'gentle' ? 7.5 : 5.2;
-  const motionYellowMax = sensitivity === 'gentle' ? 13 : 10.5;
+  // Calibrated for real handheld macro photography (small natural hand tremor & breathing
+  // shift high-contrast ridges slightly; auto-freeze then verifies true frame sharpness)
+  const motionGreenMax = sensitivity === 'gentle' ? 19.5 : 15.5;
+  const motionYellowMax = sensitivity === 'gentle' ? 28.0 : 23.5;
 
   const sharpnessOk =
     lightOk && sharpnessScore >= sharpGreenMin && ridgeCoverage >= minCoverageForGreen;

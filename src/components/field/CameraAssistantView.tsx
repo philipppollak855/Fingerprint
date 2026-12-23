@@ -52,8 +52,8 @@ interface CameraAssistantViewProps {
 }
 
 const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
-const HOLD_DURATION_MS = 340;
-const TREMOR_GRACE_MS = 200;
+const HOLD_DURATION_MS = 180;
+const TREMOR_GRACE_MS = 420;
 const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with near-zero latency
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';

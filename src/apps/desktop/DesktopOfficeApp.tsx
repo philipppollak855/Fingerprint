@@ -67,6 +67,7 @@ import { StepProcess } from '../../components/StepProcess';
 import { StepHandover } from '../../components/StepHandover';
 import { NewCaseModal } from '../../components/NewCaseModal';
 import { AdminSettingsModal } from '../../components/AdminSettingsModal';
+import { MobileOfficeWizard } from '../../components/mobile/MobileOfficeWizard';
 
 interface DesktopOfficeAppProps {
   onOpenMobileApp?: () => void;
@@ -804,7 +805,58 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   }
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#F8F6F1] text-[#23221F] lg:h-screen lg:flex-row lg:overflow-hidden">
+    <div className="bg-[#F8F6F1] text-[#23221F]">
+      {/* Zero-scroll Step-by-Step Mobile Office UI (< 1024px) */}
+      <div className="lg:hidden">
+        <MobileOfficeWizard
+          cases={visibleCases}
+          totalCount={activeCaseCount}
+          archivedCount={archivedCaseCount}
+          selectedCase={selectedCase}
+          activeStep={activeStep}
+          searchQuery={searchQuery}
+          filterTab={filterTab}
+          settings={settings}
+          cloudUserEmail={user?.email ?? null}
+          cloudSigningIn={isSigningIn}
+          syncChecking={syncChecking}
+          onSelectCase={handleSelectCase}
+          onSearchChange={setSearchQuery}
+          onFilterChange={setFilterTab}
+          onNavigateDesktopStep={navigateStep}
+          onTogglePhotoSelection={handleTogglePhotoSelection}
+          onAddPhotos={handleAddPhotos}
+          onUpdatePhoto={handleUpdatePhoto}
+          onMarkHandoverState={handleMarkHandoverState}
+          onOpenNewCase={() => setNewCaseOpen(true)}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenRename={handleOpenRenameModal}
+          onToggleArchive={handleToggleArchiveCase}
+          onRequestDelete={() => {
+            if (selectedCase) setDeleteConfirmCase(selectedCase);
+          }}
+          onCheckSync={async () => {
+            if (user) {
+              setSyncChecking(true);
+              try {
+                const freshCloudCases = await fetchCloudCasesOnce(user);
+                applyCloudCasesSnapshot(freshCloudCases, true);
+              } catch (err) {
+                setIncomingBanner(formatCloudSyncError(err));
+              } finally {
+                setSyncChecking(false);
+              }
+            } else {
+              void pullSyncedFieldCases(cases, true);
+            }
+          }}
+          onCloudSignIn={() => void signInWithGoogle()}
+          onOpenMobileApp={onOpenMobileApp}
+        />
+      </div>
+
+      {/* Full Desktop Office UI (>= 1024px) */}
+      <div className="hidden lg:flex lg:h-screen lg:flex-row lg:overflow-hidden">
       {/* Left Fixed Sidebar */}
       <CaseSidebar
         cases={visibleCases}
@@ -1120,6 +1172,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             />
           )}
         </main>
+      </div>
       </div>
 
       {/* Modals */}

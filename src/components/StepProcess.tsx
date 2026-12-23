@@ -24,6 +24,13 @@ import type {
 import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../types';
 import { formatCardFullName } from '../utils/caseLogic';
 import { processFingerprintOutputs } from '../utils/imageProcessor';
+import {
+  ALL_STYLE_TEMPLATE_IDS,
+  getPhotoSelectedTemplates,
+  getTemplateShortLabel,
+  resolvePreviewTemplate,
+  toggleTemplateSelection,
+} from '../utils/templateSelection';
 import { requestAutomaticExtraction } from '../services/geminiService';
 import { CompareSlider } from './CompareSlider';
 
@@ -86,8 +93,11 @@ export function StepProcess({
   const activePhoto =
     workingPhotos.find((p) => p.id === activePhotoId) ?? workingPhotos[0];
 
+  const [selectedTemplates, setSelectedTemplates] = useState<StyleTemplateId[]>(() =>
+    getPhotoSelectedTemplates(activePhoto),
+  );
   const [selectedTemplate, setSelectedTemplate] = useState<StyleTemplateId>(
-    activePhoto?.templateId ?? 'classic-white',
+    activePhoto?.templateId ?? getPhotoSelectedTemplates(activePhoto)[0] ?? 'classic-white',
   );
   const [viewerMode, setViewerMode] = useState<ViewerMode>('split');
   const [fineTuneOpen, setFineTuneOpen] = useState(true);
@@ -97,11 +107,14 @@ export function StepProcess({
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
 
-  // Sync active photo and template when switching cases
+  // Sync active photo and templates when switching cases
   useEffect(() => {
     if (!workingPhotos.some((p) => p.id === activePhotoId) && workingPhotos[0]) {
-      setActivePhotoId(workingPhotos[0].id);
-      setSelectedTemplate(workingPhotos[0].templateId ?? 'classic-white');
+      const first = workingPhotos[0];
+      const nextList = getPhotoSelectedTemplates(first);
+      setActivePhotoId(first.id);
+      setSelectedTemplates(nextList);
+      setSelectedTemplate(first.templateId ?? nextList[0] ?? 'classic-white');
       setErrorBanner(null);
     }
   }, [caseItem.id, activePhotoId, workingPhotos]);
@@ -111,6 +124,7 @@ export function StepProcess({
   const applyCanvasRendering = async (
     photo: FingerprintPhoto,
     templateId: StyleTemplateId,
+    templatesList: StyleTemplateId[],
     fineTune: FineTuneSettings,
     mode: 'ai' | 'local',
     fingertipMask?: FingertipMaskRect | null,
@@ -121,6 +135,7 @@ export function StepProcess({
     const bundle = await processFingerprintOutputs({
       sourceDataUrl: photo.originalDataUrl,
       templateId,
+      selectedTemplates: templatesList,
       fullName,
       fineTune,
       fingertipMask,
@@ -140,6 +155,7 @@ export function StepProcess({
       fingertipMask: bundle.usedMask,
       aiQualityNote: aiQualityNote !== undefined ? aiQualityNote : current.aiQualityNote,
       templateId,
+      selectedTemplates: templatesList,
       fineTune,
       finalPreviewDataUrl: bundle.finalPreviewDataUrl,
       exportJpgDataUrl: bundle.exportJpgDataUrl,
@@ -157,9 +173,11 @@ export function StepProcess({
     if (autoExtractedIdsRef.current.has(activePhoto.id)) return;
     autoExtractedIdsRef.current.add(activePhoto.id);
     setIsLocalRunning(true);
+    const list = getPhotoSelectedTemplates(activePhoto);
     void applyCanvasRendering(
       activePhoto,
       selectedTemplate,
+      list,
       activePhoto.fineTune,
       'local',
       activePhoto.fingertipMask ?? null,
@@ -178,10 +196,15 @@ export function StepProcess({
   useEffect(() => {
     if (lastRenderedNameRef.current === fullName) return;
     lastRenderedNameRef.current = fullName;
-    if (activePhoto && activePhoto.finalPreviewDataUrl && selectedTemplate === 'memorial-card') {
+    if (
+      activePhoto &&
+      activePhoto.finalPreviewDataUrl &&
+      (selectedTemplate === 'memorial-card' || selectedTemplates.includes('memorial-card'))
+    ) {
       void applyCanvasRendering(
         activePhoto,
-        'memorial-card',
+        selectedTemplate,
+        selectedTemplates,
         activePhoto.fineTune,
         activePhoto.processedMode || 'local',
         activePhoto.fingertipMask,
@@ -245,6 +268,7 @@ export function StepProcess({
       await applyCanvasRendering(
         activePhoto,
         selectedTemplate,
+        selectedTemplates,
         nextFineTune,
         'ai',
         result.fingertipMask,
@@ -263,6 +287,7 @@ export function StepProcess({
       await applyCanvasRendering(
         activePhoto,
         targetTemplate,
+        selectedTemplates,
         activePhoto.fineTune,
         'local',
         null,
@@ -275,22 +300,59 @@ export function StepProcess({
     }
   }
 
-  async function handleTemplateSelect(templateId: StyleTemplateId) {
+  async function handleToggleTemplate(templateId: StyleTemplateId) {
+    const nextList = toggleTemplateSelection(selectedTemplates, templateId);
+    const nextPreview = resolvePreviewTemplate(nextList, selectedTemplate, templateId);
+    setSelectedTemplates(nextList);
+    setSelectedTemplate(nextPreview);
+    if (nextPreview === 'memorial-card') {
+      setViewerMode('result');
+    }
+    const mode = activePhoto.processedMode || 'local';
+    await applyCanvasRendering(
+      activePhoto,
+      nextPreview,
+      nextList,
+      activePhoto.fineTune,
+      mode,
+      activePhoto.fingertipMask,
+    );
+  }
+
+  async function handleSelectAllTemplates() {
+    const allSelected = selectedTemplates.length === ALL_STYLE_TEMPLATE_IDS.length;
+    const nextList: StyleTemplateId[] = allSelected ? [selectedTemplate] : [...ALL_STYLE_TEMPLATE_IDS];
+    const nextPreview = allSelected ? selectedTemplate : 'memorial-card';
+    setSelectedTemplates(nextList);
+    setSelectedTemplate(nextPreview);
+    if (nextPreview === 'memorial-card') {
+      setViewerMode('result');
+    }
+    const mode = activePhoto.processedMode || 'local';
+    await applyCanvasRendering(
+      activePhoto,
+      nextPreview,
+      nextList,
+      activePhoto.fineTune,
+      mode,
+      activePhoto.fingertipMask,
+    );
+  }
+
+  async function handlePreviewTemplate(templateId: StyleTemplateId) {
     setSelectedTemplate(templateId);
-    // Switch to clean standalone view automatically when picking the framed memorial card so the user sees the card immediately
     if (templateId === 'memorial-card') {
       setViewerMode('result');
     }
-    if (activePhoto.finalPreviewDataUrl) {
-      const mode = activePhoto.processedMode || 'local';
-      await applyCanvasRendering(
-        activePhoto,
-        templateId,
-        activePhoto.fineTune,
-        mode,
-        activePhoto.fingertipMask,
-      );
-    }
+    const mode = activePhoto.processedMode || 'local';
+    await applyCanvasRendering(
+      activePhoto,
+      templateId,
+      selectedTemplates,
+      activePhoto.fineTune,
+      mode,
+      activePhoto.fingertipMask,
+    );
   }
 
   async function handleFineTuneChange(patch: Partial<FineTuneSettings>) {
@@ -303,6 +365,7 @@ export function StepProcess({
     await applyCanvasRendering(
       activePhoto,
       selectedTemplate,
+      selectedTemplates,
       nextTune,
       mode,
       activePhoto.fingertipMask,
@@ -336,8 +399,10 @@ export function StepProcess({
                   key={photo.id}
                   type="button"
                   onClick={() => {
+                    const nextList = getPhotoSelectedTemplates(photo);
                     setActivePhotoId(photo.id);
-                    setSelectedTemplate(photo.templateId ?? selectedTemplate);
+                    setSelectedTemplates(nextList);
+                    setSelectedTemplate(photo.templateId ?? nextList[0] ?? 'classic-white');
                     setErrorBanner(null);
                   }}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all whitespace-nowrap ${
@@ -359,41 +424,85 @@ export function StepProcess({
 
       {/* Main 2-column workspace */}
       <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[360px_1fr]">
-        {/* Left column: Streamlined Style Picker + One-Click Refinement + Optional Fine-Tune */}
+        {/* Left column: Multi-Template Picker + One-Click Refinement + Optional Fine-Tune */}
         <div className="space-y-4">
-          {/* Style Template Selection */}
+          {/* Multi-select Style Template Selection */}
           <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4">
-            <h3 className="text-sm font-semibold text-[#23221F]">1. Vorlage wählen</h3>
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[#23221F]">1. Vorlagen wählen</h3>
+                <p className="text-[11px] text-[#78746B]">
+                  Eine oder mehrere gleichzeitig aktivierbar ({selectedTemplates.length} gewählt)
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="select-all-templates-btn"
+                onClick={() => void handleSelectAllTemplates()}
+                className="rounded-lg border border-[#D8D1C3] bg-[#FAF8F4] px-2.5 py-1 text-xs font-medium text-[#2E5040] transition-colors hover:bg-[#EDF3F0] whitespace-nowrap"
+              >
+                {selectedTemplates.length === ALL_STYLE_TEMPLATE_IDS.length
+                  ? 'Nur aktive'
+                  : 'Alle 3 wählen'}
+              </button>
+            </div>
 
-            <div className="mt-3 space-y-2" role="radiogroup" aria-label="Stil-Vorlage">
+            <div className="mt-3 space-y-2" role="group" aria-label="Stil-Vorlagen (Mehrfachauswahl)">
               {STYLE_TEMPLATES.map((tpl) => {
-                const active = selectedTemplate === tpl.id;
+                const isSelected = selectedTemplates.includes(tpl.id);
+                const isPreviewing = selectedTemplate === tpl.id;
                 return (
-                  <button
+                  <div
                     key={tpl.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => handleTemplateSelect(tpl.id)}
-                    className={`flex w-full items-center gap-3 rounded-xl border p-3 text-left transition-all focus-visible:outline-2 focus-visible:outline-[#4A6B5D] ${
-                      active
-                        ? 'border-[#4A6B5D] bg-[#F4F8F6] ring-1 ring-[#4A6B5D]/25'
+                    className={`flex w-full items-center gap-3 rounded-xl border p-3 transition-all ${
+                      isSelected
+                        ? isPreviewing
+                          ? 'border-[#4A6B5D] bg-[#F4F8F6] ring-1 ring-[#4A6B5D]/30'
+                          : 'border-[#4A6B5D]/60 bg-[#FAFDFB]'
                         : 'border-[#E7E2D8] bg-[#FCFBF9] hover:border-[#CFC8B9]'
                     }`}
                   >
-                    <TemplateMiniPreview templateId={tpl.id} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-semibold text-[#23221F]">{tpl.title}</span>
-                        {active && (
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[#4A6B5D] text-white">
-                            <Check className="h-3 w-3 stroke-[2.5]" aria-hidden="true" />
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={isSelected}
+                      aria-label={`${tpl.title} ${isSelected ? 'abwählen' : 'auswählen'}`}
+                      data-testid={`template-toggle-${tpl.id}`}
+                      onClick={() => void handleToggleTemplate(tpl.id)}
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border-2 transition-colors ${
+                        isSelected
+                          ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
+                          : 'border-[#C9C2B5] bg-white text-transparent hover:border-[#4A6B5D]'
+                      }`}
+                    >
+                      <Check className="h-3.5 w-3.5 stroke-[2.75]" aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        isSelected
+                          ? void handlePreviewTemplate(tpl.id)
+                          : void handleToggleTemplate(tpl.id)
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-[#4A6B5D]"
+                    >
+                      <TemplateMiniPreview templateId={tpl.id} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-semibold text-[#23221F]">
+                            {tpl.title}
                           </span>
-                        )}
+                          {isPreviewing && (
+                            <span className="shrink-0 text-[11px] font-medium text-[#355A4B]">
+                              Vorschau
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-[#6E6A61]">{tpl.subtitle}</p>
                       </div>
-                      <p className="mt-0.5 text-xs text-[#6E6A61]">{tpl.subtitle}</p>
-                    </div>
-                  </button>
+                    </button>
+                  </div>
                 );
               })}
             </div>
@@ -559,13 +668,33 @@ export function StepProcess({
                 Prüfen Sie visuell, ob jeder Wirbel und jede Linie 1:1 mit dem Original übereinstimmt.
               </p>
             </div>
-            {hasCurrentProcessed && (
-              <span className="rounded-md border border-[#CFE0D7] bg-[#EDF3F0] px-2.5 py-1 text-xs font-medium text-[#2E5040]">
-                {activePhoto.processedMode === 'ai'
-                  ? 'Automatisch freigestellt'
-                  : 'Im Direkt-Kontrast freigestellt'}
-              </span>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedTemplates.length > 1 && (
+                <div className="inline-flex items-center gap-1 rounded-xl bg-[#EFEBE2] p-1">
+                  {selectedTemplates.map((tid) => (
+                    <button
+                      key={tid}
+                      type="button"
+                      onClick={() => void handlePreviewTemplate(tid)}
+                      className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                        selectedTemplate === tid
+                          ? 'bg-white text-[#23221F] shadow-xs'
+                          : 'text-[#5F5C55] hover:text-[#23221F]'
+                      }`}
+                    >
+                      {getTemplateShortLabel(tid)}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {hasCurrentProcessed && (
+                <span className="text-xs font-medium text-[#2E5040]">
+                  {activePhoto.processedMode === 'ai'
+                    ? 'Automatisch freigestellt'
+                    : 'Direkt-Kontrast'}
+                </span>
+              )}
+            </div>
           </div>
 
           {hasCurrentProcessed && activePhoto.finalPreviewDataUrl ? (

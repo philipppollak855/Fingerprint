@@ -46,8 +46,10 @@ export interface FingerprintPhoto {
   /** Base output from AI or local extraction (before fine-tune sliders) */
   processedBaseDataUrl?: string;
   processedMode?: 'ai' | 'local';
-  /** Template used when creating processed output */
+  /** Active preview template */
   templateId?: StyleTemplateId;
+  /** Multiple selected templates to render & export together (1..3) */
+  selectedTemplates?: StyleTemplateId[];
   fineTune: FineTuneSettings;
   /** Final rendered output (with fine-tune & template applied) */
   finalPreviewDataUrl?: string;

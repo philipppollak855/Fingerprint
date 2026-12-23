@@ -14,16 +14,17 @@ test('updateHoldTimer preserves lock across brief yellow micro-tremors and trigg
 
   const t1 = updateHoldTimer({
     state: 'green',
-    now: 1200,
+    now: 1110,
     greenSince: t0.greenSince,
     lastGreenAt: t0.lastGreenAt,
   });
   assert.ok(t1.progress > 0.5 && t1.progress < 1);
+  assert.equal(t1.shouldFreezeCapture, false);
 
-  // 100ms yellow tremor should NOT reset lock
+  // 250ms yellow handheld micro-tremor should NOT reset lock (grace window is 420ms)
   const tremor = updateHoldTimer({
     state: 'yellow',
-    now: 1300,
+    now: 1360,
     greenSince: t1.greenSince,
     lastGreenAt: t1.lastGreenAt,
   });
@@ -34,7 +35,7 @@ test('updateHoldTimer preserves lock across brief yellow micro-tremors and trigg
   // Returning to green finishes capture quickly
   const t2 = updateHoldTimer({
     state: 'green',
-    now: 1360,
+    now: 1400,
     greenSince: tremor.greenSince,
     lastGreenAt: tremor.lastGreenAt,
   });

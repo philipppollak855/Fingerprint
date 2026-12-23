@@ -325,15 +325,21 @@ function renderMemorialCardCanvas(
 export async function processFingerprintOutputs(params: {
   sourceDataUrl: string;
   templateId: StyleTemplateId;
+  selectedTemplates?: StyleTemplateId[];
   fullName: string;
   fineTune: FineTuneSettings;
   fingertipMask?: FingertipMaskRect | null;
   /** @deprecated kept for backwards signature compatibility */
   isAlreadyCleanedByAi?: boolean;
 }): Promise<ProcessedOutputBundle> {
-  const { sourceDataUrl, templateId, fullName, fineTune, fingertipMask } = params;
+  const { sourceDataUrl, templateId, selectedTemplates, fullName, fineTune, fingertipMask } =
+    params;
 
-  if (templateId === 'memorial-card' && typeof document !== 'undefined' && document.fonts?.ready) {
+  const needsMemorialCard =
+    templateId === 'memorial-card' ||
+    (Array.isArray(selectedTemplates) && selectedTemplates.includes('memorial-card'));
+
+  if (needsMemorialCard && typeof document !== 'undefined' && document.fonts?.ready) {
     try {
       await document.fonts.ready;
     } catch {
@@ -357,16 +363,19 @@ export async function processFingerprintOutputs(params: {
   const redOverlayCanvas = renderSolidCanvas(width, height, alpha, [214, 32, 44], null);
   const redOverlayDataUrl = redOverlayCanvas.toDataURL('image/png');
 
-  // 4. Template-specific primary preview
-  let finalPreviewDataUrl = exportJpgDataUrl;
+  // 4. Optional Memorial Card PNG (rendered whenever selected in single or multi-template mode)
   let exportCardPngDataUrl: string | undefined;
-
-  if (templateId === 'engraving-transparent') {
-    finalPreviewDataUrl = exportTransparentPngDataUrl;
-  } else if (templateId === 'memorial-card') {
+  if (needsMemorialCard) {
     const softCharcoalTransparent = renderSolidCanvas(width, height, alpha, [34, 32, 29], null);
     const cardCanvas = renderMemorialCardCanvas(softCharcoalTransparent, alpha, fullName);
     exportCardPngDataUrl = cardCanvas.toDataURL('image/png');
+  }
+
+  // 5. Active preview matching the currently focused template
+  let finalPreviewDataUrl = exportJpgDataUrl;
+  if (templateId === 'engraving-transparent') {
+    finalPreviewDataUrl = exportTransparentPngDataUrl;
+  } else if (templateId === 'memorial-card' && exportCardPngDataUrl) {
     finalPreviewDataUrl = exportCardPngDataUrl;
   }
 

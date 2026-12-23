@@ -1,0 +1,1359 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Cloud,
+  Download,
+  Fingerprint,
+  HardDrive,
+  ImagePlus,
+  Loader2,
+  LogIn,
+  Pencil,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings,
+  Share2,
+  Sliders,
+  Smartphone,
+  Sparkles,
+  Trash2,
+  Usb,
+  X,
+} from 'lucide-react';
+import type {
+  AdminSettings,
+  CaseFilterTab,
+  CaseItem,
+  FineTuneSettings,
+  FingerprintPhoto,
+  StyleTemplateId,
+  ViewerMode,
+  WorkflowStep,
+} from '../../types';
+import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../../types';
+import {
+  formatCardFullName,
+  formatDisplayName,
+  formatGermanDate,
+} from '../../utils/caseLogic';
+import { processFingerprintOutputs } from '../../utils/imageProcessor';
+import {
+  ALL_STYLE_TEMPLATE_IDS,
+  getPhotoSelectedTemplates,
+  getTemplateShortLabel,
+  resolvePreviewTemplate,
+  toggleTemplateSelection,
+} from '../../utils/templateSelection';
+import { requestAutomaticExtraction } from '../../services/geminiService';
+import {
+  collectCaseExportFiles,
+  downloadHandoverZip,
+  shareOrDownloadSelectedFiles,
+  writeArchiveToDrive,
+  writeHandoverToUsb,
+} from '../../services/storageService';
+import { StatusBadge } from '../CaseSidebar';
+
+type MobileOfficeStep = 0 | 1 | 2 | 3;
+
+interface MobileOfficeWizardProps {
+  cases: CaseItem[];
+  totalCount: number;
+  archivedCount: number;
+  selectedCase: CaseItem | null;
+  activeStep: WorkflowStep;
+  searchQuery: string;
+  filterTab: CaseFilterTab;
+  settings: AdminSettings;
+  cloudUserEmail: string | null;
+  cloudSigningIn: boolean;
+  syncChecking: boolean;
+  onSelectCase: (id: string) => void;
+  onSearchChange: (q: string) => void;
+  onFilterChange: (tab: CaseFilterTab) => void;
+  onNavigateDesktopStep: (step: WorkflowStep) => void;
+  onTogglePhotoSelection: (photoId: string) => void;
+  onAddPhotos: (newPhotos: FingerprintPhoto[]) => void;
+  onUpdatePhoto: (photoId: string, updater: (p: FingerprintPhoto) => FingerprintPhoto) => void;
+  onMarkHandoverState: (update: {
+    usbSaved?: boolean;
+    archiveSaved?: boolean;
+    completed?: boolean;
+  }) => void;
+  onOpenNewCase: () => void;
+  onOpenSettings: () => void;
+  onOpenRename: () => void;
+  onToggleArchive: () => void;
+  onRequestDelete: () => void;
+  onCheckSync: () => void;
+  onCloudSignIn: () => void;
+  onOpenMobileApp?: () => void;
+}
+
+const MOBILE_STEPS: { id: MobileOfficeStep; label: string }[] = [
+  { id: 0, label: '1. Fälle' },
+  { id: 1, label: '2. Fotos' },
+  { id: 2, label: '3. Vorlagen' },
+  { id: 3, label: '4. Übergabe' },
+];
+
+const CASES_PER_PAGE = 4;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Datei konnte nicht gelesen werden.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function MobileOfficeWizard({
+  cases,
+  totalCount,
+  archivedCount,
+  selectedCase,
+  activeStep,
+  searchQuery,
+  filterTab,
+  settings,
+  cloudUserEmail,
+  cloudSigningIn,
+  syncChecking,
+  onSelectCase,
+  onSearchChange,
+  onFilterChange,
+  onNavigateDesktopStep,
+  onTogglePhotoSelection,
+  onAddPhotos,
+  onUpdatePhoto,
+  onMarkHandoverState,
+  onOpenNewCase,
+  onOpenSettings,
+  onOpenRename,
+  onToggleArchive,
+  onRequestDelete,
+  onCheckSync,
+  onCloudSignIn,
+  onOpenMobileApp,
+}: MobileOfficeWizardProps) {
+  const [step, setStep] = useState<MobileOfficeStep>(selectedCase ? 0 : 0);
+  const [casePage, setCasePage] = useState(0);
+  const [photoIdx, setPhotoIdx] = useState(0);
+
+  // Step 3 state
+  const [viewerMode, setViewerMode] = useState<ViewerMode>('result');
+  const [splitPos, setSplitPos] = useState(50);
+  const [fineTuneSheetOpen, setFineTuneSheetOpen] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [renderBusy, setRenderBusy] = useState(false);
+  const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
+  const renderJobRef = useRef(0);
+
+  // Step 4 state
+  const [variantIdx, setVariantIdx] = useState(0);
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [exportBusy, setExportBusy] = useState<'usb' | 'archive' | 'share' | 'zip' | null>(null);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [caseMenuOpen, setCaseMenuOpen] = useState(false);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Sync step if user jumps from desktop or external state
+  useEffect(() => {
+    if (!selectedCase && step > 0) {
+      setStep(0);
+    }
+  }, [selectedCase, step]);
+
+  // Reset pagination on filter/search change
+  const totalCasePages = Math.max(1, Math.ceil(cases.length / CASES_PER_PAGE));
+  useEffect(() => {
+    setCasePage((p) => Math.min(p, Math.max(0, totalCasePages - 1)));
+  }, [totalCasePages, filterTab, searchQuery]);
+
+  const pagedCases = cases.slice(casePage * CASES_PER_PAGE, (casePage + 1) * CASES_PER_PAGE);
+
+  const photos = selectedCase?.photos ?? [];
+  const safePhotoIdx = Math.min(photoIdx, Math.max(0, photos.length - 1));
+  const currentPhoto = photos[safePhotoIdx] ?? null;
+
+  const workingPhotos = useMemo(() => {
+    const sel = photos.filter((p) => p.selectedForProcessing);
+    return sel.length > 0 ? sel : photos.slice(0, 1);
+  }, [photos]);
+
+  const activeProcessPhoto =
+    workingPhotos.find((p) => p.id === currentPhoto?.id) ?? workingPhotos[0] ?? null;
+
+  const selectedTemplates = getPhotoSelectedTemplates(activeProcessPhoto);
+  const previewTemplate: StyleTemplateId =
+    activeProcessPhoto?.templateId && selectedTemplates.includes(activeProcessPhoto.templateId)
+      ? activeProcessPhoto.templateId
+      : selectedTemplates[0] ?? 'classic-white';
+
+  const fullName = selectedCase ? formatCardFullName(selectedCase) : '';
+
+  const renderPhotoOutputs = async (
+    photo: FingerprintPhoto,
+    tpl: StyleTemplateId,
+    tplList: StyleTemplateId[],
+    tune: FineTuneSettings,
+    mode: 'ai' | 'local',
+    mask = photo.fingertipMask ?? null,
+    note?: string,
+  ) => {
+    const job = ++renderJobRef.current;
+    setRenderBusy(true);
+    try {
+      const bundle = await processFingerprintOutputs({
+        sourceDataUrl: photo.originalDataUrl,
+        templateId: tpl,
+        selectedTemplates: tplList,
+        fullName,
+        fineTune: tune,
+        fingertipMask: mask,
+      });
+      if (job !== renderJobRef.current) return;
+      setRedOverlayMap((prev) => ({ ...prev, [photo.id]: bundle.redOverlayDataUrl }));
+      onUpdatePhoto(photo.id, (cur) => ({
+        ...cur,
+        processedBaseDataUrl: photo.originalDataUrl,
+        processedMode: mode,
+        fingertipMask: bundle.usedMask,
+        aiQualityNote: note !== undefined ? note : cur.aiQualityNote,
+        templateId: tpl,
+        selectedTemplates: tplList,
+        fineTune: tune,
+        finalPreviewDataUrl: bundle.finalPreviewDataUrl,
+        exportJpgDataUrl: bundle.exportJpgDataUrl,
+        exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+        exportCardPngDataUrl: bundle.exportCardPngDataUrl,
+      }));
+    } finally {
+      if (job === renderJobRef.current) setRenderBusy(false);
+    }
+  };
+
+  // Auto-process active photo when entering Step 3
+  const autoDoneRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (step !== 2 || !activeProcessPhoto) return;
+    if (activeProcessPhoto.finalPreviewDataUrl) return;
+    if (autoDoneRef.current.has(activeProcessPhoto.id)) return;
+    autoDoneRef.current.add(activeProcessPhoto.id);
+    void renderPhotoOutputs(
+      activeProcessPhoto,
+      previewTemplate,
+      selectedTemplates,
+      activeProcessPhoto.fineTune,
+      'local',
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, activeProcessPhoto?.id]);
+
+  // Step 4 export files
+  const { finishedFiles: allFinishedFiles } = useMemo(
+    () => (selectedCase ? collectCaseExportFiles(selectedCase) : { finishedFiles: [], originalFiles: [] }),
+    [selectedCase],
+  );
+
+  useEffect(() => {
+    const valid = new Set(allFinishedFiles.map((f) => f.id));
+    setSelectedFileIds((prev) => {
+      const kept = prev.filter((id) => valid.has(id));
+      const added = allFinishedFiles.map((f) => f.id).filter((id) => !prev.includes(id));
+      if (kept.length === 0) return allFinishedFiles.map((f) => f.id);
+      return added.length > 0 ? [...kept, ...added] : kept;
+    });
+    setVariantIdx((i) => Math.min(i, Math.max(0, allFinishedFiles.length - 1)));
+  }, [allFinishedFiles]);
+
+  const chosenFinishedFiles = useMemo(
+    () => allFinishedFiles.filter((f) => selectedFileIds.includes(f.id)),
+    [allFinishedFiles, selectedFileIds],
+  );
+  const allExportSelected =
+    allFinishedFiles.length > 0 && selectedFileIds.length === allFinishedFiles.length;
+
+  function jumpToStep(target: MobileOfficeStep) {
+    if (target > 0 && !selectedCase) return;
+    setStep(target);
+    setExportNotice(null);
+    setCaseMenuOpen(false);
+    if (target === 1 && activeStep !== 1) onNavigateDesktopStep(1);
+    if (target === 2 && activeStep !== 2) onNavigateDesktopStep(2);
+    if (target === 3 && activeStep !== 3) onNavigateDesktopStep(3);
+  }
+
+  async function handleToggleTemplate(tplId: StyleTemplateId) {
+    if (!activeProcessPhoto) return;
+    const nextList = toggleTemplateSelection(selectedTemplates, tplId);
+    const nextPreview = resolvePreviewTemplate(nextList, previewTemplate, tplId);
+    if (nextPreview === 'memorial-card') setViewerMode('result');
+    await renderPhotoOutputs(
+      activeProcessPhoto,
+      nextPreview,
+      nextList,
+      activeProcessPhoto.fineTune,
+      activeProcessPhoto.processedMode || 'local',
+    );
+  }
+
+  async function handleSelectAllTemplates() {
+    if (!activeProcessPhoto) return;
+    const allOn = selectedTemplates.length === ALL_STYLE_TEMPLATE_IDS.length;
+    const nextList: StyleTemplateId[] = allOn ? [previewTemplate] : [...ALL_STYLE_TEMPLATE_IDS];
+    const nextPreview: StyleTemplateId = allOn ? previewTemplate : 'memorial-card';
+    if (nextPreview === 'memorial-card') setViewerMode('result');
+    await renderPhotoOutputs(
+      activeProcessPhoto,
+      nextPreview,
+      nextList,
+      activeProcessPhoto.fineTune,
+      activeProcessPhoto.processedMode || 'local',
+    );
+  }
+
+  async function handleAiRefine() {
+    if (!activeProcessPhoto) return;
+    setAiBusy(true);
+    try {
+      const res = await requestAutomaticExtraction({
+        imageDataUrl: activeProcessPhoto.originalDataUrl,
+        templateId: previewTemplate,
+        customInstruction: settings.templateInstructions[previewTemplate],
+      });
+      if (res.ok && res.fingertipMask) {
+        await renderPhotoOutputs(
+          activeProcessPhoto,
+          previewTemplate,
+          selectedTemplates,
+          {
+            contrast: res.recommendedContrast ?? activeProcessPhoto.fineTune.contrast,
+            brightness: res.recommendedBrightness ?? activeProcessPhoto.fineTune.brightness,
+            edgeSoftness: activeProcessPhoto.fineTune.edgeSoftness,
+          },
+          'ai',
+          res.fingertipMask,
+          res.qualityNote,
+        );
+      }
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handleUploadFiles(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    const added: FingerprintPhoto[] = [];
+    const todayIso = new Date().toISOString().slice(0, 10);
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      if (!f.type.startsWith('image/')) continue;
+      const dataUrl = await readFileAsDataUrl(f);
+      added.push({
+        id: `photo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label: `Aufnahme ${photos.length + added.length + 1}`,
+        capturedAt: todayIso,
+        quality: 'Sehr scharf',
+        originalDataUrl: dataUrl,
+        selectedForProcessing: true,
+        fineTune: { ...DEFAULT_FINE_TUNE },
+      });
+    }
+    if (added.length > 0) {
+      onAddPhotos(added);
+      setPhotoIdx(photos.length);
+    }
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  }
+
+  const defaultAttachments = useMemo(
+    () => settings.standardAttachments.filter((a) => a.enabledByDefault),
+    [settings.standardAttachments],
+  );
+
+  async function runExportAction(kind: 'usb' | 'archive' | 'share' | 'zip') {
+    if (!selectedCase || chosenFinishedFiles.length === 0) return;
+    setExportNotice(null);
+    setExportBusy(kind);
+    try {
+      if (kind === 'share') {
+        const res = await shareOrDownloadSelectedFiles({
+          caseItem: selectedCase,
+          selectedFileIds,
+        });
+        if (!res.cancelled && res.ok) {
+          setExportNotice(`${res.fileCount} Dateien übertragen.`);
+          onMarkHandoverState({ completed: true });
+        }
+      } else if (kind === 'zip') {
+        const res = await downloadHandoverZip({
+          caseItem: selectedCase,
+          settings,
+          selectedAttachments: defaultAttachments,
+          selectedFileIds,
+        });
+        setExportNotice(`ZIP (${res.fileCount} Dateien) gespeichert.`);
+        onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
+      } else if (kind === 'usb') {
+        const res = await writeHandoverToUsb({
+          caseItem: selectedCase,
+          settings,
+          selectedAttachments: defaultAttachments,
+          selectedFileIds,
+        });
+        if (!res.cancelled) {
+          if (res.ok) {
+            setExportNotice(`${res.fileCount ?? 0} Dateien auf USB-Stick gespeichert.`);
+            onMarkHandoverState({ usbSaved: true, completed: true });
+          } else {
+            // Friendly mobile fallback to ZIP if OS directory picker isn't supported on mobile
+            const zip = await downloadHandoverZip({
+              caseItem: selectedCase,
+              settings,
+              selectedAttachments: defaultAttachments,
+              selectedFileIds,
+            });
+            setExportNotice(`USB-Ordner als ZIP (${zip.fileCount} Dateien) geladen.`);
+            onMarkHandoverState({ usbSaved: true, completed: true });
+          }
+        }
+      } else if (kind === 'archive') {
+        const res = await writeArchiveToDrive({
+          caseItem: selectedCase,
+          settings,
+          selectedFileIds,
+        });
+        if (!res.cancelled) {
+          if (res.ok) {
+            setExportNotice(`${res.fileCount ?? 0} Dateien im Firmenarchiv abgelegt.`);
+            onMarkHandoverState({ archiveSaved: true, completed: true });
+          } else {
+            const zip = await downloadHandoverZip({
+              caseItem: selectedCase,
+              settings,
+              selectedAttachments: defaultAttachments,
+              selectedFileIds,
+            });
+            setExportNotice(`Archiv-Paket (${zip.fileCount} Dateien) als ZIP geladen.`);
+            onMarkHandoverState({ archiveSaved: true, completed: true });
+          }
+        }
+      }
+    } finally {
+      setExportBusy(null);
+    }
+  }
+
+  const currentVariant = allFinishedFiles[variantIdx] ?? null;
+
+  return (
+    <div
+      data-testid="mobile-office-wizard"
+      className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F7F5F0] text-[#23221F]"
+    >
+      {/* Compact 48px Top Bar */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E5E0D5] bg-white px-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#4A6B5D] text-white">
+            <Fingerprint className="h-4 w-4" aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold leading-tight text-[#23221F]">
+              {step === 0 || !selectedCase ? 'AbdruckAtelier' : formatDisplayName(selectedCase)}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {!cloudUserEmail ? (
+            <button
+              type="button"
+              disabled={cloudSigningIn}
+              onClick={onCloudSignIn}
+              className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#4A6B5D] px-2.5 text-[11px] font-semibold text-white whitespace-nowrap"
+            >
+              <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Login</span>
+            </button>
+          ) : (
+            <span
+              title={cloudUserEmail}
+              className="inline-flex h-8 items-center gap-1 px-1.5 text-[11px] font-medium text-[#215C38]"
+            >
+              <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
+          )}
+
+          <button
+            type="button"
+            disabled={syncChecking}
+            onClick={onCheckSync}
+            aria-label="Neue Aufnahmen prüfen"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[#4D4A44] hover:bg-[#F2EFE8]"
+          >
+            <RefreshCw
+              className={`h-4 w-4 ${syncChecking ? 'animate-spin text-[#4A6B5D]' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+
+          {selectedCase && step > 0 && (
+            <button
+              type="button"
+              onClick={() => setCaseMenuOpen((o) => !o)}
+              aria-label="Fall-Optionen"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#4D4A44] hover:bg-[#F2EFE8]"
+            >
+              <Pencil className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          {onOpenMobileApp && (
+            <button
+              type="button"
+              onClick={onOpenMobileApp}
+              aria-label="Zur Kamera-App wechseln"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#355A4B] hover:bg-[#EDF3F0]"
+            >
+              <Smartphone className="h-4 w-4" aria-hidden="true" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            aria-label="Admin-Einstellungen"
+            className="flex h-9 w-9 items-center justify-center rounded-lg text-[#4D4A44] hover:bg-[#F2EFE8]"
+          >
+            <Settings className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      {/* Quick Case Management Popover (Rename / Archive / Delete) */}
+      {caseMenuOpen && selectedCase && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#E5E0D5] bg-[#FAF8F4] px-3 py-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setCaseMenuOpen(false);
+                onOpenRename();
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#DDD7CA] bg-white px-2.5 text-xs font-medium text-[#23221F]"
+            >
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Name</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCaseMenuOpen(false);
+                onToggleArchive();
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#DDD7CA] bg-white px-2.5 text-xs font-medium text-[#23221F]"
+            >
+              {selectedCase.archived ? (
+                <ArchiveRestore className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
+              ) : (
+                <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{selectedCase.archived ? 'Aktivieren' : 'Archiv'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCaseMenuOpen(false);
+                onRequestDelete();
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#EBCACA] bg-[#FDF2F2] px-2.5 text-xs font-medium text-[#9A3434]"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Löschen</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => setCaseMenuOpen(false)}
+            aria-label="Optionen schließen"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-[#6E6A61]"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* 44px Direct-Jump 4-Step Navigation Bar */}
+      <nav
+        aria-label="Büro-Schritte"
+        className="grid h-11 shrink-0 grid-cols-4 gap-1 border-b border-[#EAE5DA] bg-[#FCFBF8] px-2 py-1.5"
+      >
+        {MOBILE_STEPS.map((item) => {
+          const isCurrent = step === item.id;
+          const disabled = item.id > 0 && !selectedCase;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`mobile-office-step-${item.id}`}
+              disabled={disabled}
+              aria-current={isCurrent ? 'step' : undefined}
+              onClick={() => jumpToStep(item.id)}
+              className={`flex items-center justify-center rounded-lg px-1 text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-40 ${
+                isCurrent
+                  ? 'bg-[#4A6B5D] text-white shadow-xs'
+                  : 'text-[#5F5C55] hover:bg-[#EFEBE2]'
+              }`}
+            >
+              <span className="truncate">{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* ZERO-SCROLL ACTIVE STEP STAGE */}
+      <main className="flex min-h-0 flex-1 flex-col overflow-hidden px-3 py-2.5">
+        {/* STEP 0: CASE PICKER (PAGED, ZERO SCROLL) */}
+        {step === 0 && (
+          <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+            <div className="flex shrink-0 items-center gap-2">
+              <div className="relative flex-1">
+                <Search
+                  className="pointer-events-none absolute top-1/2 left-2.5 h-4 w-4 -translate-y-1/2 text-[#858077]"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  placeholder="Name suchen…"
+                  className="h-9 w-full rounded-xl border border-[#DFD9CC] bg-white pl-8 pr-3 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={onOpenNewCase}
+                className="inline-flex h-9 shrink-0 items-center gap-1 rounded-xl bg-[#4A6B5D] px-3 text-xs font-semibold text-white whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Neu</span>
+              </button>
+            </div>
+
+            <div className="grid shrink-0 grid-cols-4 gap-1 rounded-xl bg-[#EFEBE2] p-1">
+              {(
+                [
+                  { id: 'alle', label: `Aktiv (${totalCount})` },
+                  { id: 'neu', label: 'Neu' },
+                  { id: 'erledigt', label: 'Erledigt' },
+                  { id: 'archiv', label: `Archiv (${archivedCount})` },
+                ] as { id: CaseFilterTab; label: string }[]
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => onFilterChange(tab.id)}
+                  className={`h-7 rounded-lg text-[11px] font-medium transition-colors truncate ${
+                    filterTab === tab.id
+                      ? 'bg-white text-[#23221F] shadow-xs'
+                      : 'text-[#5F5C55]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex min-h-0 flex-1 flex-col justify-start gap-2 overflow-hidden">
+              {pagedCases.length === 0 ? (
+                <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-[#D8D1C3] bg-white p-5 text-center">
+                  <p className="text-sm font-medium text-[#23221F]">Keine Fälle in dieser Ansicht</p>
+                  <button
+                    type="button"
+                    onClick={onOpenNewCase}
+                    className="mt-3 inline-flex h-10 items-center gap-1.5 rounded-xl bg-[#4A6B5D] px-4 text-xs font-semibold text-white"
+                  >
+                    <Plus className="h-4 w-4" aria-hidden="true" />
+                    <span>Neuer Fall / Foto importieren</span>
+                  </button>
+                </div>
+              ) : (
+                pagedCases.map((item) => {
+                  const active = selectedCase?.id === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        onSelectCase(item.id);
+                        setPhotoIdx(0);
+                        jumpToStep(1);
+                      }}
+                      className={`flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-3 text-left transition-colors ${
+                        active
+                          ? 'border-[#4A6B5D] bg-[#F3F8F5]'
+                          : 'border-[#E5E0D5] bg-white hover:border-[#CFC8B9]'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-sm font-semibold text-[#23221F]">
+                            {formatDisplayName(item)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#6E6A61] tabular-nums">
+                          {item.caseNumber} · {formatGermanDate(item.capturedAt)} ·{' '}
+                          {item.photos.length} {item.photos.length === 1 ? 'Foto' : 'Fotos'}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <StatusBadge status={item.status} />
+                        <ChevronRight className="h-4 w-4 text-[#858077]" aria-hidden="true" />
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            {totalCasePages > 1 && (
+              <div className="flex shrink-0 items-center justify-between rounded-xl border border-[#E5E0D5] bg-white px-3 py-1.5">
+                <button
+                  type="button"
+                  disabled={casePage === 0}
+                  onClick={() => setCasePage((p) => Math.max(0, p - 1))}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-[#3E3C37] disabled:opacity-35"
+                >
+                  <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                  <span>Zurück</span>
+                </button>
+                <span className="text-xs font-medium text-[#6E6A61] tabular-nums">
+                  Seite {casePage + 1} / {totalCasePages}
+                </span>
+                <button
+                  type="button"
+                  disabled={casePage >= totalCasePages - 1}
+                  onClick={() => setCasePage((p) => Math.min(totalCasePages - 1, p + 1))}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-[#3E3C37] disabled:opacity-35"
+                >
+                  <span>Weiter</span>
+                  <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* STEP 1: PHOTO PICKER (SINGLE-STAGE CAROUSEL, ZERO SCROLL) */}
+        {step === 1 && selectedCase && (
+          <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+            <div className="flex shrink-0 items-center justify-between">
+              <p className="text-xs font-semibold text-[#5F5C55] tabular-nums">
+                Aufnahme {photos.length > 0 ? safePhotoIdx + 1 : 0} von {photos.length}
+                {currentPhoto ? ` · ${currentPhoto.label}` : ''}
+              </p>
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  onChange={(e) => void handleUploadFiles(e.target.files)}
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#D8D1C3] bg-white px-2.5 text-xs font-medium text-[#23221F]"
+                >
+                  <ImagePlus className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
+                  <span>+ Foto</span>
+                </button>
+              </div>
+            </div>
+
+            {currentPhoto ? (
+              <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white">
+                <div className="relative flex min-h-0 flex-1 items-center justify-center bg-[#F4F1EA] p-2">
+                  <img
+                    src={currentPhoto.originalDataUrl}
+                    alt={currentPhoto.label}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-contain"
+                  />
+
+                  {photos.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="Vorheriges Foto"
+                        onClick={() =>
+                          setPhotoIdx((i) => (i - 1 + photos.length) % photos.length)
+                        }
+                        className="absolute top-1/2 left-2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#23221F] shadow-sm"
+                      >
+                        <ChevronLeft className="h-5 w-5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Nächstes Foto"
+                        onClick={() => setPhotoIdx((i) => (i + 1) % photos.length)}
+                        className="absolute top-1/2 right-2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#23221F] shadow-sm"
+                      >
+                        <ChevronRight className="h-5 w-5" aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#EFEBE2] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold text-[#23221F]">
+                      {currentPhoto.label}
+                    </p>
+                    <p className="text-[11px] text-[#6E6A61]">{currentPhoto.quality}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onTogglePhotoSelection(currentPhoto.id)}
+                    className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      currentPhoto.selectedForProcessing
+                        ? 'bg-[#4A6B5D] text-white'
+                        : 'border border-[#D8D1C3] bg-[#FAF8F4] text-[#3A3833]'
+                    }`}
+                  >
+                    <Check className="h-4 w-4" aria-hidden="true" />
+                    <span>
+                      {currentPhoto.selectedForProcessing ? 'Ausgewählt' : 'Auswählen'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 items-center justify-center rounded-2xl border border-dashed border-[#D8D1C3] bg-white p-6 text-center text-sm text-[#6E6A61]">
+                Noch keine Fotos vorhanden. Tippen Sie oben auf „+ Foto“.
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* STEP 2: MULTI-TEMPLATE SELECTION & LIVE VIEWER (ZERO SCROLL) */}
+        {step === 2 && selectedCase && activeProcessPhoto && (
+          <div className="flex min-h-0 flex-1 flex-col gap-2">
+            {/* Multi-select template bar */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {STYLE_TEMPLATES.map((tpl) => {
+                const checked = selectedTemplates.includes(tpl.id);
+                const activePrev = previewTemplate === tpl.id;
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={checked}
+                    data-testid={`mobile-tpl-${tpl.id}`}
+                    onClick={() => void handleToggleTemplate(tpl.id)}
+                    className={`flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border px-1.5 text-[11px] font-semibold transition-all whitespace-nowrap ${
+                      checked
+                        ? activePrev
+                          ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
+                          : 'border-[#4A6B5D] bg-[#EDF3F0] text-[#233E33]'
+                        : 'border-[#E2DCD0] bg-white text-[#5F5C55]'
+                    }`}
+                  >
+                    {checked && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" aria-hidden="true" />}
+                    <span className="truncate">{getTemplateShortLabel(tpl.id)}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                data-testid="mobile-tpl-all"
+                onClick={() => void handleSelectAllTemplates()}
+                className="h-9 shrink-0 rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-2.5 text-[11px] font-semibold text-[#2E5040] whitespace-nowrap"
+              >
+                Alle
+              </button>
+            </div>
+
+            {/* Live Viewer Stage (flex-1 min-h-0 guarantees zero overflow) */}
+            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white">
+              <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#F7F5F0] p-2">
+                {renderBusy && !activeProcessPhoto.finalPreviewDataUrl ? (
+                  <div className="flex items-center gap-2 text-xs text-[#5F5C55]">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#4A6B5D]" aria-hidden="true" />
+                    <span>Wird freigestellt…</span>
+                  </div>
+                ) : viewerMode === 'overlay' ? (
+                  <div className="relative h-full w-full">
+                    <img
+                      src={activeProcessPhoto.originalDataUrl}
+                      alt="Original"
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-contain"
+                    />
+                    {(redOverlayMap[activeProcessPhoto.id] ||
+                      activeProcessPhoto.exportTransparentPngDataUrl) && (
+                      <img
+                        src={
+                          redOverlayMap[activeProcessPhoto.id] ||
+                          activeProcessPhoto.exportTransparentPngDataUrl
+                        }
+                        alt="Deckungsprüfung"
+                        referrerPolicy="no-referrer"
+                        className="pointer-events-none absolute inset-0 h-full w-full object-contain opacity-80"
+                      />
+                    )}
+                  </div>
+                ) : viewerMode === 'split' ? (
+                  <div className="relative h-full w-full select-none">
+                    <img
+                      src={activeProcessPhoto.originalDataUrl}
+                      alt="Original"
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-contain"
+                    />
+                    <div
+                      className="absolute inset-0 overflow-hidden bg-white"
+                      style={{ clipPath: `inset(0 0 0 ${splitPos}%)` }}
+                    >
+                      <img
+                        src={
+                          previewTemplate === 'memorial-card'
+                            ? activeProcessPhoto.exportJpgDataUrl ||
+                              activeProcessPhoto.finalPreviewDataUrl
+                            : activeProcessPhoto.finalPreviewDataUrl
+                        }
+                        alt="Freigestellt"
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-contain"
+                      />
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Vorher Nachher Regler"
+                      min={5}
+                      max={95}
+                      value={splitPos}
+                      onChange={(e) => setSplitPos(Number(e.target.value))}
+                      className="absolute inset-x-3 bottom-2 z-10 accent-[#4A6B5D]"
+                    />
+                  </div>
+                ) : (
+                  <img
+                    src={
+                      previewTemplate === 'memorial-card'
+                        ? activeProcessPhoto.exportCardPngDataUrl ||
+                          activeProcessPhoto.finalPreviewDataUrl
+                        : previewTemplate === 'engraving-transparent'
+                          ? activeProcessPhoto.exportTransparentPngDataUrl ||
+                            activeProcessPhoto.finalPreviewDataUrl
+                          : activeProcessPhoto.exportJpgDataUrl ||
+                            activeProcessPhoto.finalPreviewDataUrl
+                    }
+                    alt={getTemplateShortLabel(previewTemplate)}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-contain"
+                  />
+                )}
+              </div>
+
+              {/* Compact viewer + refine bar */}
+              <div className="flex shrink-0 items-center justify-between gap-1.5 border-t border-[#EFEBE2] bg-white px-2.5 py-2">
+                <div className="inline-flex rounded-lg bg-[#F2EFE8] p-0.5">
+                  {(
+                    [
+                      { id: 'result', label: 'Ansicht' },
+                      { id: 'split', label: 'Vergleich' },
+                      { id: 'overlay', label: '1:1' },
+                    ] as { id: ViewerMode; label: string }[]
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setViewerMode(m.id)}
+                      className={`h-7 rounded-md px-2 text-[11px] font-semibold ${
+                        viewerMode === m.id ? 'bg-white text-[#23221F] shadow-xs' : 'text-[#615D56]'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={aiBusy}
+                    onClick={() => void handleAiRefine()}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#4A6B5D]/40 bg-[#EDF3F0] px-2 text-[11px] font-semibold text-[#233E33] disabled:opacity-50"
+                  >
+                    {aiBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>KI</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFineTuneSheetOpen(true)}
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#D8D1C3] bg-[#FAF8F4] px-2 text-[11px] font-semibold text-[#23221F]"
+                  >
+                    <Sliders className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Fein</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 3: ALL GENERATED TEMPLATES + SELECTIVE EXPORT (ZERO SCROLL) */}
+        {step === 3 && selectedCase && (
+          <div className="flex min-h-0 flex-1 flex-col gap-2">
+            {/* Selection summary bar */}
+            <div className="flex shrink-0 items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-[#23221F] tabular-nums">
+                {chosenFinishedFiles.length} von {allFinishedFiles.length} Vorlagen gewählt
+              </p>
+              <button
+                type="button"
+                data-testid="mobile-handover-toggle-all"
+                onClick={() =>
+                  setSelectedFileIds(allExportSelected ? [] : allFinishedFiles.map((f) => f.id))
+                }
+                className="rounded-lg border border-[#D8D1C3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#2E5040]"
+              >
+                {allExportSelected ? 'Keine' : 'Alle wählen'}
+              </button>
+            </div>
+
+            {/* Interactive preview carousel of all generated templates on the case */}
+            {currentVariant ? (
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white">
+                <div className="relative flex min-h-0 flex-1 items-center justify-center bg-[#FAF8F4] p-2">
+                  <img
+                    src={currentVariant.dataUrl}
+                    alt={currentVariant.description}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-contain"
+                  />
+                  {allFinishedFiles.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        aria-label="Vorherige Vorlage"
+                        onClick={() =>
+                          setVariantIdx(
+                            (i) => (i - 1 + allFinishedFiles.length) % allFinishedFiles.length,
+                          )
+                        }
+                        className="absolute top-1/2 left-2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#23221F] shadow-sm"
+                      >
+                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Nächste Vorlage"
+                        onClick={() =>
+                          setVariantIdx((i) => (i + 1) % allFinishedFiles.length)
+                        }
+                        className="absolute top-1/2 right-2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#23221F] shadow-sm"
+                      >
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {/* Strip of all variants with individual checkboxes */}
+                <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-[#EFEBE2] bg-white px-2.5 py-2">
+                  {allFinishedFiles.map((file, idx) => {
+                    const checked = selectedFileIds.includes(file.id);
+                    const isFocused = idx === variantIdx;
+                    return (
+                      <div
+                        key={file.id}
+                        className={`flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] ${
+                          isFocused
+                            ? 'border-[#4A6B5D] bg-[#EDF3F0]'
+                            : 'border-[#E2DCD0] bg-[#FAF8F4]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          onClick={() =>
+                            setSelectedFileIds((prev) =>
+                              prev.includes(file.id)
+                                ? prev.filter((x) => x !== file.id)
+                                : [...prev, file.id],
+                            )
+                          }
+                          className={`flex h-4 w-4 items-center justify-center rounded border ${
+                            checked
+                              ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
+                              : 'border-[#BDB6A8] bg-white text-transparent'
+                          }`}
+                        >
+                          <Check className="h-3 w-3 stroke-[2.75]" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVariantIdx(idx)}
+                          className="font-medium text-[#23221F] whitespace-nowrap"
+                        >
+                          {file.templateId ? getTemplateShortLabel(file.templateId) : file.photoLabel}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-[#D8D1C3] bg-white p-5 text-center text-xs text-[#6E6A61]">
+                <p>Bitte in Schritt 3 zuerst eine Vorlage erstellen.</p>
+                <button
+                  type="button"
+                  onClick={() => jumpToStep(2)}
+                  className="mt-2 rounded-lg bg-[#4A6B5D] px-3 py-1.5 text-xs font-semibold text-white"
+                >
+                  Zu Schritt 3
+                </button>
+              </div>
+            )}
+
+            {exportNotice && (
+              <p
+                role="status"
+                className="shrink-0 rounded-xl bg-[#ECF6EF] px-3 py-1.5 text-center text-xs font-medium text-[#1F4B30]"
+              >
+                {exportNotice}
+              </p>
+            )}
+
+            {/* 2x2 Ergonomic Export Grid */}
+            <div className="grid shrink-0 grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={exportBusy !== null || chosenFinishedFiles.length === 0}
+                onClick={() => void runExportAction('usb')}
+                className="flex h-11 items-center justify-center gap-1.5 rounded-xl bg-[#4A6B5D] px-3 text-xs font-semibold text-white disabled:opacity-45 whitespace-nowrap"
+              >
+                {exportBusy === 'usb' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Usb className="h-4 w-4 shrink-0" aria-hidden="true" />
+                )}
+                <span>Auf USB-Stick</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportBusy !== null || chosenFinishedFiles.length === 0}
+                onClick={() => void runExportAction('archive')}
+                className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-[#4A6B5D] bg-white px-3 text-xs font-semibold text-[#233E33] disabled:opacity-45 whitespace-nowrap"
+              >
+                {exportBusy === 'archive' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
+                )}
+                <span>Firmenarchiv</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportBusy !== null || chosenFinishedFiles.length === 0}
+                onClick={() => void runExportAction('share')}
+                className="flex h-10 items-center justify-center gap-1.5 rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3 text-xs font-semibold text-[#23221F] disabled:opacity-45 whitespace-nowrap"
+              >
+                {exportBusy === 'share' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Share2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>Übertragen / Teilen</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={exportBusy !== null || chosenFinishedFiles.length === 0}
+                onClick={() => void runExportAction('zip')}
+                className="flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#23221F] px-3 text-xs font-semibold text-white disabled:opacity-45 whitespace-nowrap"
+              >
+                {exportBusy === 'zip' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>ZIP-Paket</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Pinned Bottom Thumb-Zone Navigation Bar (56px) */}
+      <footer className="flex h-14 shrink-0 items-center justify-between gap-2 border-t border-[#E5E0D5] bg-white px-3">
+        {step === 0 ? (
+          <button
+            type="button"
+            disabled={!selectedCase}
+            onClick={() => jumpToStep(1)}
+            className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-4 text-sm font-semibold text-white disabled:opacity-45"
+          >
+            <span>
+              {selectedCase
+                ? `Weiter: ${formatDisplayName(selectedCase)}`
+                : 'Bitte Fall auswählen'}
+            </span>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              onClick={() => jumpToStep((step - 1) as MobileOfficeStep)}
+              className="flex h-11 items-center justify-center gap-1.5 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-4 text-xs font-semibold text-[#3E3C37] whitespace-nowrap"
+            >
+              <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+              <span>Zurück</span>
+            </button>
+
+            {step < 3 ? (
+              <button
+                type="button"
+                onClick={() => jumpToStep((step + 1) as MobileOfficeStep)}
+                className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#4A6B5D] px-4 text-sm font-semibold text-white whitespace-nowrap"
+              >
+                <span>{step === 1 ? 'Weiter: Vorlagen' : 'Weiter: Übergabe'}</span>
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleArchive();
+                  jumpToStep(0);
+                }}
+                className="flex h-11 flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-4 text-xs font-semibold text-[#233E33] whitespace-nowrap"
+              >
+                <Archive className="h-4 w-4" aria-hidden="true" />
+                <span>
+                  {selectedCase?.archived ? 'Aus Archiv holen' : 'Abschließen & archivieren'}
+                </span>
+              </button>
+            )}
+          </>
+        )}
+      </footer>
+
+      {/* Bottom Sheet for Fine-Tuning Sliders (keeps Step 3 zero-scroll!) */}
+      {fineTuneSheetOpen && activeProcessPhoto && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Feinjustierung"
+          className="fixed inset-0 z-50 flex items-end bg-black/40 backdrop-blur-[1px]"
+          onClick={() => setFineTuneSheetOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-3xl bg-white p-5 pb-6 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[#23221F]">Feinjustierung</h3>
+              <button
+                type="button"
+                onClick={() => setFineTuneSheetOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-xl text-[#5F5C55] hover:bg-[#F2EFE8]"
+              >
+                <X className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </div>
+
+            {(
+              [
+                { key: 'contrast', label: 'Linien-Stärke & Kontrast', min: 15, max: 95 },
+                { key: 'brightness', label: 'Helligkeit (Hintergrund)', min: 15, max: 90 },
+                { key: 'edgeSoftness', label: 'Rand-Weichzeichnung', min: 0, max: 80 },
+              ] as const
+            ).map((slider) => (
+              <div key={slider.key} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-[#3A3833]">{slider.label}</span>
+                  <span className="text-[#78746B] tabular-nums">
+                    {activeProcessPhoto.fineTune[slider.key]} %
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={slider.min}
+                  max={slider.max}
+                  value={activeProcessPhoto.fineTune[slider.key]}
+                  onChange={(e) => {
+                    const nextTune = {
+                      ...activeProcessPhoto.fineTune,
+                      [slider.key]: Number(e.target.value),
+                    };
+                    onUpdatePhoto(activeProcessPhoto.id, (p) => ({ ...p, fineTune: nextTune }));
+                    void renderPhotoOutputs(
+                      activeProcessPhoto,
+                      previewTemplate,
+                      selectedTemplates,
+                      nextTune,
+                      activeProcessPhoto.processedMode || 'local',
+                    );
+                  }}
+                  className="atelier-slider w-full"
+                />
+              </div>
+            ))}
+
+            <div className="flex items-center justify-between pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const nextTune = { ...DEFAULT_FINE_TUNE };
+                  onUpdatePhoto(activeProcessPhoto.id, (p) => ({ ...p, fineTune: nextTune }));
+                  void renderPhotoOutputs(
+                    activeProcessPhoto,
+                    previewTemplate,
+                    selectedTemplates,
+                    nextTune,
+                    activeProcessPhoto.processedMode || 'local',
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5F5C55]"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Standard</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setFineTuneSheetOpen(false)}
+                className="h-10 rounded-xl bg-[#4A6B5D] px-5 text-xs font-semibold text-white"
+              >
+                Fertig
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

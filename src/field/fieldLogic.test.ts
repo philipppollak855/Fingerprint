@@ -140,6 +140,18 @@ test('analyzeOvalFrame classifies dark, bright, blurry, moving, and crisp steady
   assert.equal(sharp2.qualityLevel, 'good');
   assert.equal(sharp2.guidanceText, 'Perfekt – wird aufgenommen…');
 
+  // 4b. Realistic mild handheld micro-tremor (motionDelta > 6) still stays steadyOk true
+  const mildTremor = analyzeOvalFrame({
+    rgba: createSharpRidgeFrame(w, h, 0.25),
+    width: w,
+    height: h,
+    prevLuma: sharp1.lumaFrame,
+    sensitivity: 'normal',
+  });
+  assert.ok(mildTremor.motionDelta > 6, `Expected handheld tremor motionDelta > 6, got ${mildTremor.motionDelta}`);
+  assert.equal(mildTremor.steadyOk, true);
+  assert.equal(mildTremor.state, 'green');
+
   // 5. Crisp ridges moving strongly -> steadyOk false
   const moving = analyzeOvalFrame({
     rgba: createSharpRidgeFrame(w, h, 2.6),

@@ -1,10 +1,17 @@
 import JSZip from 'jszip';
-import type { AdminSettings, CaseItem, FingerprintPhoto, StandardAttachment } from '../types';
+import type {
+  AdminSettings,
+  CaseItem,
+  FingerprintPhoto,
+  StandardAttachment,
+  StyleTemplateId,
+} from '../types';
 import {
   buildArchivePathSegments,
   buildUsbFolderName,
   sanitizePathSegment,
 } from '../utils/caseLogic';
+import { getPhotoSelectedTemplates } from '../utils/templateSelection';
 import { buildAuthHeaders } from './authTokenStore';
 
 /**
@@ -175,20 +182,29 @@ export function isDirectoryPickerSupported(): boolean {
 }
 
 export interface GeneratedExportFile {
+  id: string;
+  photoId: string;
+  photoLabel: string;
+  templateId?: StyleTemplateId;
+  templateTitle?: string;
   filename: string;
   dataUrl: string;
   description: string;
 }
 
 /**
- * Collects the clean list of ready-to-deliver files for a case's processed photos.
+ * Collects the clean list of ready-to-deliver files for a case's processed photos,
+ * honoring each photo's multi-template selection and optional subset filter.
  */
-export function collectCaseExportFiles(caseItem: CaseItem): {
+export function collectCaseExportFiles(
+  caseItem: CaseItem,
+  selectedFileIds?: string[],
+): {
   finishedFiles: GeneratedExportFile[];
   originalFiles: GeneratedExportFile[];
 } {
   const safeBase = `${sanitizePathSegment(caseItem.lastName)}_${sanitizePathSegment(caseItem.firstName)}`;
-  const finishedFiles: GeneratedExportFile[] = [];
+  const allFinished: GeneratedExportFile[] = [];
   const originalFiles: GeneratedExportFile[] = [];
 
   const targetPhotos: FingerprintPhoto[] = caseItem.photos.filter(
@@ -198,31 +214,58 @@ export function collectCaseExportFiles(caseItem: CaseItem): {
 
   activePhotos.forEach((photo, index) => {
     const fingerSeg = sanitizePathSegment(photo.label || `Abdruck_${index + 1}`);
+    const chosenTemplates = getPhotoSelectedTemplates(photo);
+    const hasExplicitMulti =
+      Array.isArray(photo.selectedTemplates) && photo.selectedTemplates.length > 0;
 
     originalFiles.push({
+      id: `${photo.id}::original`,
+      photoId: photo.id,
+      photoLabel: photo.label,
       filename: `${safeBase}_${fingerSeg}_Original.jpg`,
       dataUrl: photo.originalDataUrl,
       description: `Originalaufnahme (${photo.label})`,
     });
 
-    if (photo.exportJpgDataUrl) {
-      finishedFiles.push({
+    const includeClassic =
+      !hasExplicitMulti || chosenTemplates.includes('classic-white');
+    const includeEngraving =
+      !hasExplicitMulti || chosenTemplates.includes('engraving-transparent');
+    const includeCard = chosenTemplates.includes('memorial-card');
+
+    if (photo.exportJpgDataUrl && includeClassic) {
+      allFinished.push({
+        id: `${photo.id}::classic-white`,
+        photoId: photo.id,
+        photoLabel: photo.label,
+        templateId: 'classic-white',
+        templateTitle: 'Klassisch Reinweiß',
         filename: `${safeBase}_${fingerSeg}_Klassisch.jpg`,
         dataUrl: photo.exportJpgDataUrl,
         description: `Klassisch Reinweiß – Bilddatei (${photo.label})`,
       });
     }
 
-    if (photo.exportTransparentPngDataUrl) {
-      finishedFiles.push({
+    if (photo.exportTransparentPngDataUrl && includeEngraving) {
+      allFinished.push({
+        id: `${photo.id}::engraving-transparent`,
+        photoId: photo.id,
+        photoLabel: photo.label,
+        templateId: 'engraving-transparent',
+        templateTitle: 'Gravur & Schmuck (Transparent)',
         filename: `${safeBase}_${fingerSeg}_Gravur_Transparent.png`,
         dataUrl: photo.exportTransparentPngDataUrl,
         description: `Freigestellt ohne Hintergrund für Schmuck & Gravur (${photo.label})`,
       });
     }
 
-    if (photo.exportCardPngDataUrl) {
-      finishedFiles.push({
+    if (photo.exportCardPngDataUrl && (includeCard || !hasExplicitMulti)) {
+      allFinished.push({
+        id: `${photo.id}::memorial-card`,
+        photoId: photo.id,
+        photoLabel: photo.label,
+        templateId: 'memorial-card',
+        templateTitle: 'Edle Erinnerungskarte',
         filename: `${safeBase}_${fingerSeg}_Erinnerungskarte.png`,
         dataUrl: photo.exportCardPngDataUrl,
         description: `Edle Erinnerungskarte druckfertig (${photo.label})`,
@@ -235,12 +278,20 @@ export function collectCaseExportFiles(caseItem: CaseItem): {
     if (!activePhotos.some((p) => p.id === photo.id)) {
       const fingerSeg = sanitizePathSegment(photo.label || `Abdruck_${index + 1}`);
       originalFiles.push({
+        id: `${photo.id}::original`,
+        photoId: photo.id,
+        photoLabel: photo.label,
         filename: `${safeBase}_${fingerSeg}_Original.jpg`,
         dataUrl: photo.originalDataUrl,
         description: `Weitere Originalaufnahme (${photo.label})`,
       });
     }
   });
+
+  const finishedFiles =
+    Array.isArray(selectedFileIds)
+      ? allFinished.filter((f) => selectedFileIds.includes(f.id))
+      : allFinished;
 
   return { finishedFiles, originalFiles };
 }
@@ -272,6 +323,7 @@ export async function writeHandoverToUsb(params: {
   caseItem: CaseItem;
   settings: AdminSettings;
   selectedAttachments: StandardAttachment[];
+  selectedFileIds?: string[];
 }): Promise<FilesystemActionResult> {
   if (!isDirectoryPickerSupported() || !window.showDirectoryPicker) {
     return {
@@ -290,7 +342,7 @@ export async function writeHandoverToUsb(params: {
     const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
     const targetDir = await rootHandle.getDirectoryHandle(folderName, { create: true });
 
-    const { finishedFiles } = collectCaseExportFiles(params.caseItem);
+    const { finishedFiles } = collectCaseExportFiles(params.caseItem, params.selectedFileIds);
     let written = 0;
 
     for (const file of finishedFiles) {
@@ -328,6 +380,7 @@ export async function writeHandoverToUsb(params: {
 export async function writeArchiveToDrive(params: {
   caseItem: CaseItem;
   settings: AdminSettings;
+  selectedFileIds?: string[];
 }): Promise<FilesystemActionResult> {
   if (!isDirectoryPickerSupported() || !window.showDirectoryPicker) {
     return {
@@ -352,7 +405,10 @@ export async function writeArchiveToDrive(params: {
     const origDir = await currentDir.getDirectoryHandle('01_Original', { create: true });
     const doneDir = await currentDir.getDirectoryHandle('02_Fertig', { create: true });
 
-    const { originalFiles, finishedFiles } = collectCaseExportFiles(params.caseItem);
+    const { originalFiles, finishedFiles } = collectCaseExportFiles(
+      params.caseItem,
+      params.selectedFileIds,
+    );
     let written = 0;
 
     for (const file of originalFiles) {
@@ -390,9 +446,13 @@ export async function downloadHandoverZip(params: {
   caseItem: CaseItem;
   settings: AdminSettings;
   selectedAttachments: StandardAttachment[];
+  selectedFileIds?: string[];
 }): Promise<{ ok: boolean; zipFilename: string; fileCount: number }> {
   const zip = new JSZip();
-  const { finishedFiles, originalFiles } = collectCaseExportFiles(params.caseItem);
+  const { finishedFiles, originalFiles } = collectCaseExportFiles(
+    params.caseItem,
+    params.selectedFileIds,
+  );
 
   const usbFolderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
   const usbFolder = zip.folder(`USB-Stick/${usbFolderName}`);
@@ -443,6 +503,59 @@ export async function downloadHandoverZip(params: {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 
   return { ok: true, zipFilename, fileCount };
+}
+
+/**
+ * Shares selected finished fingerprint files directly via the native mobile/desktop Share sheet
+ * when supported, or triggers direct browser downloads for the chosen files.
+ */
+export async function shareOrDownloadSelectedFiles(params: {
+  caseItem: CaseItem;
+  selectedFileIds?: string[];
+}): Promise<{ ok: boolean; method: 'share' | 'download'; fileCount: number; cancelled?: boolean }> {
+  const { finishedFiles } = collectCaseExportFiles(params.caseItem, params.selectedFileIds);
+  if (finishedFiles.length === 0) {
+    return { ok: false, method: 'download', fileCount: 0 };
+  }
+
+  const shareFiles = finishedFiles.map((f) => {
+    const blob = dataUrlToBlob(f.dataUrl);
+    return new File([blob], f.filename, { type: blob.type || 'image/png' });
+  });
+
+  if (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function' &&
+    navigator.canShare({ files: shareFiles })
+  ) {
+    try {
+      await navigator.share({
+        title: `Fingerabdrücke – ${params.caseItem.firstName} ${params.caseItem.lastName}`.trim(),
+        files: shareFiles,
+      });
+      return { ok: true, method: 'share', fileCount: shareFiles.length };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return { ok: false, method: 'share', fileCount: 0, cancelled: true };
+      }
+      // Fall through to direct download
+    }
+  }
+
+  for (const file of finishedFiles) {
+    const blob = dataUrlToBlob(file.dataUrl);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = file.filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  return { ok: true, method: 'download', fileCount: finishedFiles.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -511,10 +624,11 @@ export async function writeHandoverToLocalBackendUsb(params: {
   caseItem: CaseItem;
   settings: AdminSettings;
   selectedAttachments: StandardAttachment[];
+  selectedFileIds?: string[];
 }): Promise<FilesystemActionResult> {
   try {
     const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
-    const { finishedFiles } = collectCaseExportFiles(params.caseItem);
+    const { finishedFiles } = collectCaseExportFiles(params.caseItem, params.selectedFileIds);
     const files = [
       ...finishedFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
       ...params.selectedAttachments.map((att) => ({ filename: att.name, dataUrl: att.dataUrl })),
@@ -561,10 +675,14 @@ export async function writeHandoverToLocalBackendUsb(params: {
 export async function writeArchiveToLocalBackend(params: {
   caseItem: CaseItem;
   settings: AdminSettings;
+  selectedFileIds?: string[];
 }): Promise<FilesystemActionResult> {
   try {
     const segments = buildArchivePathSegments(params.settings.archivePathSyntax, params.caseItem);
-    const { originalFiles, finishedFiles } = collectCaseExportFiles(params.caseItem);
+    const { originalFiles, finishedFiles } = collectCaseExportFiles(
+      params.caseItem,
+      params.selectedFileIds,
+    );
 
     const res = await fetch('/api/local/write-archive', {
       method: 'POST',

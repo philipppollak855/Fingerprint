@@ -1,0 +1,77 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ALL_STYLE_TEMPLATE_IDS,
+  getPhotoSelectedTemplates,
+  resolvePreviewTemplate,
+  toggleTemplateSelection,
+} from './templateSelection';
+import { collectCaseExportFiles } from '../services/storageService';
+import type { CaseItem } from '../types';
+import { DEFAULT_FINE_TUNE } from '../types';
+
+test('toggleTemplateSelection supports multi-select and keeps at least one template active', () => {
+  let sel = getPhotoSelectedTemplates({ templateId: 'classic-white' });
+  assert.deepEqual(sel, ['classic-white']);
+
+  // Cannot deselect the last active template
+  assert.deepEqual(toggleTemplateSelection(sel, 'classic-white'), ['classic-white']);
+
+  // Add second & third templates
+  sel = toggleTemplateSelection(sel, 'memorial-card');
+  assert.deepEqual(sel, ['classic-white', 'memorial-card']);
+  assert.equal(resolvePreviewTemplate(sel, 'classic-white', 'memorial-card'), 'memorial-card');
+
+  sel = toggleTemplateSelection(sel, 'engraving-transparent');
+  assert.equal(sel.length, 3);
+  assert.deepEqual(new Set(sel), new Set(ALL_STYLE_TEMPLATE_IDS));
+
+  // Uncheck one while keeping the other two
+  sel = toggleTemplateSelection(sel, 'memorial-card');
+  assert.deepEqual(sel, ['classic-white', 'engraving-transparent']);
+  assert.equal(resolvePreviewTemplate(sel, 'memorial-card', 'memorial-card'), 'classic-white');
+});
+
+test('collectCaseExportFiles exports all selected templates or a custom subset filter', () => {
+  const demoCase: CaseItem = {
+    id: 'case-1',
+    caseNumber: 'FA-2026-001',
+    firstName: 'Johann',
+    lastName: 'Gruber',
+    capturedAt: '2026-12-23',
+    status: 'in_bearbeitung',
+    photos: [
+      {
+        id: 'p1',
+        label: 'Daumen rechts',
+        capturedAt: '2026-12-23',
+        quality: 'Sehr scharf',
+        originalDataUrl: 'data:image/jpeg;base64,orig',
+        selectedForProcessing: true,
+        templateId: 'memorial-card',
+        selectedTemplates: ['classic-white', 'engraving-transparent', 'memorial-card'],
+        fineTune: { ...DEFAULT_FINE_TUNE },
+        finalPreviewDataUrl: 'data:image/png;base64,card',
+        exportJpgDataUrl: 'data:image/jpeg;base64,jpg',
+        exportTransparentPngDataUrl: 'data:image/png;base64,png',
+        exportCardPngDataUrl: 'data:image/png;base64,card',
+      },
+    ],
+  };
+
+  const all = collectCaseExportFiles(demoCase);
+  assert.equal(all.finishedFiles.length, 3);
+  assert.deepEqual(
+    all.finishedFiles.map((f) => f.templateId),
+    ['classic-white', 'engraving-transparent', 'memorial-card'],
+  );
+
+  // Filter down to only 2 chosen files
+  const subsetIds = [all.finishedFiles[0].id, all.finishedFiles[2].id];
+  const subset = collectCaseExportFiles(demoCase, subsetIds);
+  assert.equal(subset.finishedFiles.length, 2);
+  assert.deepEqual(
+    subset.finishedFiles.map((f) => f.templateId),
+    ['classic-white', 'memorial-card'],
+  );
+});

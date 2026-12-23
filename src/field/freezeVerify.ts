@@ -22,8 +22,8 @@ export interface HoldTimerResult {
  * so tiny hand movements don't reset the lock before the freeze-and-verify snapshot.
  */
 export function updateHoldTimer(input: HoldTimerInput): HoldTimerResult {
-  const holdDurationMs = input.holdDurationMs ?? 340;
-  const tremorGraceMs = input.tremorGraceMs ?? 200;
+  const holdDurationMs = input.holdDurationMs ?? 180;
+  const tremorGraceMs = input.tremorGraceMs ?? 420;
 
   if (input.state === 'green') {
     const start = input.greenSince ?? input.now;

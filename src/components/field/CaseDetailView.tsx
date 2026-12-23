@@ -1,8 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CloudUpload,
   Contrast,
   Download,
@@ -51,6 +53,16 @@ export function CaseDetailView({
   const [zipBusy, setZipBusy] = useState(false);
   const [zipNotice, setZipNotice] = useState<string | null>(null);
 
+  // Mobile zero-scroll step state: 0 = Aufnahmen (single-stage carousel), 1 = Übertragen & Export
+  const [mobileTab, setMobileTab] = useState<0 | 1>(0);
+  const [mobileCaptureIdx, setMobileCaptureIdx] = useState(0);
+
+  useEffect(() => {
+    if (mobileCaptureIdx >= fieldCase.captures.length) {
+      setMobileCaptureIdx(Math.max(0, fieldCase.captures.length - 1));
+    }
+  }, [fieldCase.captures.length, mobileCaptureIdx]);
+
   async function handleExportZip() {
     setZipBusy(true);
     setZipNotice(null);
@@ -63,33 +75,369 @@ export function CaseDetailView({
   }
 
   const isSyncing = fieldCase.syncStatus === 'syncing';
+  const activeMobileCapture = fieldCase.captures[mobileCaptureIdx] ?? null;
 
   return (
-    <div className="min-h-screen bg-[#F7F5F0] text-[#23221F]">
-      {/* Compact 56px top bar */}
-      <header className="sticky top-0 z-30 h-14 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md">
+    <div
+      data-testid="case-detail-view"
+      className="flex h-[100dvh] flex-col overflow-hidden bg-[#F7F5F0] text-[#23221F] lg:block lg:h-auto lg:min-h-screen lg:overflow-visible"
+    >
+      {/* Compact top bar */}
+      <header className="shrink-0 h-13 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md lg:sticky lg:top-0 lg:z-30 lg:h-14">
         <div className="mx-auto flex h-full max-w-5xl items-center gap-2 px-3 sm:px-6">
           <button
             type="button"
             onClick={onBack}
             aria-label="Zurück zur Fallgalerie"
-            className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl text-[#3E3C37] hover:bg-[#F2EFE8]"
+            className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl text-[#3E3C37] hover:bg-[#F2EFE8]"
           >
             <ArrowLeft className="h-5 w-5" aria-hidden="true" />
           </button>
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-base font-semibold text-[#23221F]">
+            <h1 className="truncate text-[15px] font-semibold text-[#23221F] lg:text-base">
               {formatSortedPersonName(fieldCase)}
             </h1>
           </div>
-          <span className="shrink-0 font-mono text-xs text-[#78746B] tabular-nums">
+          <span className="shrink-0 font-mono text-[11px] text-[#78746B] tabular-nums lg:text-xs">
             {fieldCase.caseId}
           </span>
         </div>
       </header>
 
-      <main className="mx-auto max-w-5xl space-y-6 px-4 py-5 pb-12 sm:px-6">
-        {/* Case Summary & Actions Card */}
+      {/* Mobile direct step-jump bar (< lg) */}
+      <nav
+        aria-label="Fall-Bereiche"
+        className="shrink-0 grid grid-cols-2 gap-1.5 border-b border-[#E5E0D5] bg-[#FAF8F4] px-3 py-1.5 lg:hidden"
+      >
+        <button
+          type="button"
+          data-testid="mobile-detail-tab-captures"
+          onClick={() => setMobileTab(0)}
+          className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition-colors ${
+            mobileTab === 0
+              ? 'bg-[#4A6B5D] text-white'
+              : 'border border-[#DDD7CA] bg-white text-[#3E3C37]'
+          }`}
+        >
+          <span>1. Aufnahmen ({fieldCase.captures.length})</span>
+        </button>
+        <button
+          type="button"
+          data-testid="mobile-detail-tab-transfer"
+          onClick={() => setMobileTab(1)}
+          className={`flex min-h-[36px] items-center justify-center gap-1.5 rounded-xl text-xs font-semibold transition-colors ${
+            mobileTab === 1
+              ? 'bg-[#4A6B5D] text-white'
+              : 'border border-[#DDD7CA] bg-white text-[#3E3C37]'
+          }`}
+        >
+          <span>2. Senden &amp; Export</span>
+        </button>
+      </nav>
+
+      {/* ==================== MOBILE ZERO-SCROLL BODY (< lg) ==================== */}
+      <main className="flex flex-1 min-h-0 flex-col gap-2.5 px-3.5 py-2.5 lg:hidden">
+        {mobileTab === 0 ? (
+          <>
+            {/* Compact status strip */}
+            <div className="shrink-0 flex items-center justify-between gap-2 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2">
+              <SyncStatusBadge status={fieldCase.syncStatus} />
+              <span className="truncate text-[11px] text-[#6E6A61] tabular-nums">
+                {formatGermanDateTime(fieldCase.createdAt)}
+              </span>
+            </div>
+
+            {/* Single-stage capture viewer */}
+            {activeMobileCapture ? (
+              <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white shadow-xs">
+                <div className="relative flex-1 min-h-0 bg-[#181715]">
+                  <img
+                    src={
+                      showContrastMap[activeMobileCapture.captureId] &&
+                      activeMobileCapture.contrastPreviewDataUrl
+                        ? activeMobileCapture.contrastPreviewDataUrl
+                        : activeMobileCapture.originalDataUrl
+                    }
+                    alt={activeMobileCapture.fingerLabel}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-contain"
+                  />
+                  <span className="absolute top-2.5 left-2.5 rounded-lg bg-black/70 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
+                    {showContrastMap[activeMobileCapture.captureId]
+                      ? 'Linien-Vorschau'
+                      : 'Original'}
+                  </span>
+                  {fieldCase.captures.length > 1 && (
+                    <span className="absolute top-2.5 right-2.5 rounded-lg bg-black/70 px-2 py-0.5 text-[11px] font-semibold text-white tabular-nums backdrop-blur-xs">
+                      {mobileCaptureIdx + 1} / {fieldCase.captures.length}
+                    </span>
+                  )}
+                </div>
+
+                {/* Compact capture metadata & controls */}
+                <div className="shrink-0 space-y-2 border-t border-[#EFEBE2] px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-semibold text-[#23221F]">
+                        {mobileCaptureIdx + 1}. {activeMobileCapture.fingerLabel}
+                      </p>
+                      <p className="truncate text-[11px] font-medium text-[#2E5C42]">
+                        {activeMobileCapture.qualityLabel}
+                      </p>
+                    </div>
+
+                    {fieldCase.captures.length > 1 && (
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={mobileCaptureIdx === 0}
+                          onClick={() => setMobileCaptureIdx((i) => Math.max(0, i - 1))}
+                          aria-label="Vorheriger Abdruck"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#DCD6C9] bg-[#FAF8F4] text-[#3E3C37] disabled:opacity-35"
+                        >
+                          <ChevronLeft className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={mobileCaptureIdx >= fieldCase.captures.length - 1}
+                          onClick={() =>
+                            setMobileCaptureIdx((i) =>
+                              Math.min(fieldCase.captures.length - 1, i + 1),
+                            )
+                          }
+                          aria-label="Nächster Abdruck"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#DCD6C9] bg-[#FAF8F4] text-[#3E3C37] disabled:opacity-35"
+                        >
+                          <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShowContrastMap((prev) => ({
+                          ...prev,
+                          [activeMobileCapture.captureId]: !prev[activeMobileCapture.captureId],
+                        }))
+                      }
+                      className="flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#DDD7CA] bg-[#FAF8F4] px-3 text-xs font-semibold text-[#2F2D29]"
+                    >
+                      {showContrastMap[activeMobileCapture.captureId] ? (
+                        <>
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Original zeigen</span>
+                        </>
+                      ) : (
+                        <>
+                          <Contrast className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Linien-Vorschau</span>
+                        </>
+                      )}
+                    </button>
+
+                    {confirmDeleteId === activeMobileCapture.captureId ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteCapture(activeMobileCapture.captureId);
+                          setConfirmDeleteId(null);
+                        }}
+                        className="min-h-[38px] rounded-xl bg-[#B42318] px-3 text-xs font-semibold text-white"
+                      >
+                        Löschen
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(activeMobileCapture.captureId)}
+                        aria-label={`${activeMobileCapture.fingerLabel} löschen`}
+                        className="flex min-h-[38px] min-w-[38px] items-center justify-center rounded-xl border border-[#EAE4D9] text-[#78746B] hover:text-[#B42318]"
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center rounded-2xl border border-dashed border-[#D8D2C5] bg-white p-6 text-center text-xs text-[#78746B]">
+                Noch keine Abdrücke in diesem Fall. Tippen Sie unten auf „+ Finger“.
+              </div>
+            )}
+          </>
+        ) : (
+          /* Mobile Tab 2: Senden & Export (compact, zero-scroll) */
+          <div className="flex flex-1 min-h-0 flex-col justify-between gap-2.5 overflow-hidden">
+            <div className="space-y-2.5">
+              <div className="rounded-2xl border border-[#E5E0D5] bg-white p-3.5 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h2 className="truncate text-base font-semibold text-[#23221F]">
+                      {formatSortedPersonName(fieldCase)}
+                    </h2>
+                    <p className="text-xs text-[#6E6A61] tabular-nums">
+                      {formatGermanDateTime(fieldCase.createdAt)} · {fieldCase.captures.length}{' '}
+                      {fieldCase.captures.length === 1 ? 'Abdruck' : 'Abdrücke'}
+                    </p>
+                  </div>
+                  <SyncStatusBadge status={fieldCase.syncStatus} />
+                </div>
+
+                {isSyncing && typeof syncProgress === 'number' && (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] font-medium text-[#1D5488]">
+                      <span>Wird ans Büro übertragen…</span>
+                      <span className="tabular-nums">{syncProgress} %</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E3EDF7]">
+                      <div
+                        className="h-full rounded-full bg-[#2563A6]"
+                        style={{ width: `${syncProgress}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {cloudAuthError && (
+                  <p role="alert" className="rounded-xl bg-[#FDF2F2] px-3 py-2 text-xs text-[#8A2220]">
+                    {cloudAuthError}
+                  </p>
+                )}
+
+                {syncNotice && (
+                  <p role="status" className="rounded-xl bg-[#F2F7F4] px-3 py-2 text-xs text-[#244E36]">
+                    {syncNotice}
+                  </p>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={zipBusy || fieldCase.captures.length === 0}
+                onClick={handleExportZip}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl border border-[#DCD6C9] bg-white px-4 text-xs font-semibold text-[#2F2D29] disabled:opacity-50"
+              >
+                {zipBusy ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Übergabe-Paket wird gepackt…</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4 text-[#5F5C55]" aria-hidden="true" />
+                    <span>Übergabe-Paket (ZIP) exportieren</span>
+                  </>
+                )}
+              </button>
+
+              {zipNotice && (
+                <p className="rounded-xl bg-[#EDF5F0] px-3 py-2 text-xs font-medium text-[#215C38]">
+                  {zipNotice}
+                </p>
+              )}
+            </div>
+
+            {onDeleteCase && (
+              <div className="shrink-0">
+                {confirmDeleteCase ? (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E5C1BC] bg-[#FDF2F2] px-3 py-2">
+                    <span className="text-xs font-medium text-[#8A2220]">
+                      Fall endgültig löschen?
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteCase(false)}
+                        className="rounded-lg border border-[#DCD6C9] bg-white px-2.5 py-1.5 text-xs font-medium text-[#46443F]"
+                      >
+                        Abbrechen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteCase(false);
+                          onDeleteCase();
+                        }}
+                        className="rounded-lg bg-[#B42318] px-2.5 py-1.5 text-xs font-semibold text-white"
+                      >
+                        Löschen
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteCase(true)}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl border border-[#EFE2E0] bg-white text-xs font-medium text-[#8B4B4B]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Fall löschen</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Pinned mobile bottom action bar (< lg) */}
+      <footer className="shrink-0 grid grid-cols-[1fr_auto] gap-2 border-t border-[#E5E0D5] bg-white px-3.5 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] lg:hidden">
+        {!cloudUserEmail && onCloudSignInAndSend ? (
+          <button
+            type="button"
+            data-testid="detail-login-and-send-btn"
+            disabled={cloudSigningIn || isSyncing || fieldCase.captures.length === 0}
+            onClick={onCloudSignInAndSend}
+            className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl bg-[#4A6B5D] px-4 text-sm font-semibold text-white disabled:bg-[#C6C2B8]"
+          >
+            {cloudSigningIn || isSyncing ? (
+              <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <LogIn className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="truncate">
+              {cloudSigningIn ? 'Anmelden…' : isSyncing ? 'Sendet…' : 'Anmelden & senden'}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled={isSyncing || fieldCase.captures.length === 0}
+            onClick={onSendToOffice}
+            className="flex min-h-[50px] items-center justify-center gap-2 rounded-2xl bg-[#4A6B5D] px-4 text-sm font-semibold text-white disabled:bg-[#C6C2B8]"
+          >
+            {isSyncing ? (
+              <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+            ) : fieldCase.syncStatus === 'synced' ? (
+              <CheckCircle2 className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <CloudUpload className="h-4.5 w-4.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="truncate">
+              {isSyncing
+                ? 'Wird gesendet…'
+                : fieldCase.syncStatus === 'synced'
+                  ? 'Erneut senden'
+                  : 'Ans Büro übergeben'}
+            </span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onAddMoreFingers}
+          className="flex min-h-[50px] items-center justify-center gap-1.5 rounded-2xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3.5 text-xs font-semibold text-[#2A483B] whitespace-nowrap"
+        >
+          <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>+ Finger</span>
+        </button>
+      </footer>
+
+      {/* ==================== DESKTOP LAYOUT (>= lg) ==================== */}
+      <main className="mx-auto hidden max-w-5xl space-y-6 px-6 py-5 pb-12 lg:block">
         <section className="rounded-2xl border border-[#E5E0D5] bg-white p-5 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
@@ -143,12 +491,10 @@ export function CaseDetailView({
             </div>
           )}
 
-          {/* Primary touch buttons (>= 56px) */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-2 gap-3">
             {!cloudUserEmail && onCloudSignInAndSend ? (
               <button
                 type="button"
-                data-testid="detail-login-and-send-btn"
                 disabled={cloudSigningIn || isSyncing || fieldCase.captures.length === 0}
                 onClick={onCloudSignInAndSend}
                 className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-semibold text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8]"
@@ -201,7 +547,6 @@ export function CaseDetailView({
             </button>
           </div>
 
-          {/* Desktop-compatible ZIP export */}
           <div className="border-t border-[#F0ECE3] pt-3">
             <button
               type="button"
@@ -267,7 +612,6 @@ export function CaseDetailView({
           </div>
         </section>
 
-        {/* Captures gallery */}
         <section aria-labelledby="captures-heading" className="space-y-3">
           <h3 id="captures-heading" className="text-sm font-semibold text-[#5F5C55]">
             Aufgenommene Fingerabdrücke ({fieldCase.captures.length})
@@ -278,7 +622,7 @@ export function CaseDetailView({
               Noch keine Abdrücke in diesem Fall. Tippen Sie auf „Weiteren Finger aufnehmen“.
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid grid-cols-3 gap-4">
               {fieldCase.captures.map((cap, idx) => {
                 const showContrast = Boolean(showContrastMap[cap.captureId]);
                 const isConfirming = confirmDeleteId === cap.captureId;

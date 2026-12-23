@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   Loader2,
   RefreshCw,
+  Share2,
   Usb,
 } from 'lucide-react';
 import type { AdminSettings, CaseItem } from '../types';
@@ -27,6 +28,7 @@ import {
   downloadHandoverZip,
   fetchLocalDesktopCapabilities,
   isDirectoryPickerSupported,
+  shareOrDownloadSelectedFiles,
   writeArchiveToDrive,
   writeArchiveToLocalBackend,
   writeHandoverToLocalBackendUsb,
@@ -64,6 +66,7 @@ export function StepHandover({
   const [usbBusy, setUsbBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [usbMessage, setUsbMessage] = useState<string | null>(null);
   const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
@@ -89,10 +92,46 @@ export function StepHandover({
     void refreshLocalCapabilities();
   }, [refreshLocalCapabilities]);
 
-  const { finishedFiles, originalFiles } = useMemo(
+  const { finishedFiles: allFinishedFiles, originalFiles } = useMemo(
     () => collectCaseExportFiles(caseItem),
     [caseItem],
   );
+
+  // Track which generated variants the user wants to export (defaults to ALL selected)
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>(() =>
+    allFinishedFiles.map((f) => f.id),
+  );
+
+  useEffect(() => {
+    const validIds = new Set(allFinishedFiles.map((f) => f.id));
+    setSelectedFileIds((prev) => {
+      const kept = prev.filter((id) => validIds.has(id));
+      // Automatically include newly generated files so freshly added templates are immediately checked
+      const added = allFinishedFiles
+        .map((f) => f.id)
+        .filter((id) => !prev.includes(id));
+      if (kept.length === 0) return allFinishedFiles.map((f) => f.id);
+      return added.length > 0 ? [...kept, ...added] : kept;
+    });
+  }, [allFinishedFiles]);
+
+  const finishedFiles = useMemo(
+    () => allFinishedFiles.filter((f) => selectedFileIds.includes(f.id)),
+    [allFinishedFiles, selectedFileIds],
+  );
+
+  const allFilesSelected =
+    allFinishedFiles.length > 0 && selectedFileIds.length === allFinishedFiles.length;
+
+  function toggleExportFile(fileId: string) {
+    setSelectedFileIds((prev) =>
+      prev.includes(fileId) ? prev.filter((id) => id !== fileId) : [...prev, fileId],
+    );
+  }
+
+  function handleSelectAllExportFiles() {
+    setSelectedFileIds(allFilesSelected ? [] : allFinishedFiles.map((f) => f.id));
+  }
 
   const selectedAttachments = useMemo(
     () => settings.standardAttachments.filter((a) => selectedAttachmentIds.includes(a.id)),
@@ -123,11 +162,13 @@ export function StepHandover({
               caseItem,
               settings,
               selectedAttachments,
+              selectedFileIds,
             })
           : await writeHandoverToUsb({
               caseItem,
               settings,
               selectedAttachments,
+              selectedFileIds,
             });
       if (res.cancelled) return;
       if (!res.ok) {
@@ -152,10 +193,12 @@ export function StepHandover({
           ? await writeArchiveToLocalBackend({
               caseItem,
               settings,
+              selectedFileIds,
             })
           : await writeArchiveToDrive({
               caseItem,
               settings,
+              selectedFileIds,
             });
       if (res.cancelled) return;
       if (!res.ok) {
@@ -179,6 +222,7 @@ export function StepHandover({
         caseItem,
         settings,
         selectedAttachments,
+        selectedFileIds,
       });
       setZipMessage(`Paket „${res.zipFilename}“ (${res.fileCount} Dateien) wurde heruntergeladen.`);
       onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
@@ -186,6 +230,27 @@ export function StepHandover({
       setFeedbackError('Das Übergabe-Paket konnte nicht erstellt werden. Bitte erneut versuchen.');
     } finally {
       setZipBusy(false);
+    }
+  }
+
+  async function handleShareOrDownloadSelection() {
+    setFeedbackError(null);
+    setShareBusy(true);
+    try {
+      const res = await shareOrDownloadSelectedFiles({
+        caseItem,
+        selectedFileIds,
+      });
+      if (res.cancelled) return;
+      if (res.ok) {
+        setZipMessage(
+          res.method === 'share'
+            ? `${res.fileCount} ausgewählte Dateien wurden übertragen.`
+            : `${res.fileCount} ausgewählte Dateien wurden heruntergeladen.`,
+        );
+      }
+    } finally {
+      setShareBusy(false);
     }
   }
 
@@ -241,6 +306,95 @@ export function StepHandover({
           <div className="space-y-1">
             <p className="font-medium">Direkter Ordnerzugriff nicht möglich</p>
             <p className="text-xs leading-relaxed">{feedbackError}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Visual gallery of ALL generated templates on this case with selective checkboxes */}
+      {allFinishedFiles.length > 0 && (
+        <div
+          data-testid="handover-variant-gallery"
+          className="rounded-2xl border border-[#E5E0D5] bg-white p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-semibold text-[#23221F]">
+                Aufbereitete Vorlagen am Fall ({finishedFiles.length} von {allFinishedFiles.length}{' '}
+                ausgewählt)
+              </h3>
+              <p className="text-xs text-[#6E6A61]">
+                Wählen Sie alle oder gezielt einzelne Vorlagen für USB-Stick, Firmenarchiv oder
+                Direkt-Übertragung aus.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="handover-toggle-all-btn"
+                onClick={handleSelectAllExportFiles}
+                className="rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3 py-1.5 text-xs font-medium text-[#2E5040] transition-colors hover:bg-[#EDF3F0] whitespace-nowrap"
+              >
+                {allFilesSelected ? 'Auswahl aufheben' : 'Alle auswählen'}
+              </button>
+              <button
+                type="button"
+                disabled={shareBusy || finishedFiles.length === 0}
+                onClick={() => void handleShareOrDownloadSelection()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3 py-1.5 text-xs font-semibold text-[#27463A] transition-colors hover:bg-[#DFECE5] disabled:opacity-50 whitespace-nowrap"
+              >
+                {shareBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>Auswahl übertragen</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+            {allFinishedFiles.map((file) => {
+              const checked = selectedFileIds.includes(file.id);
+              return (
+                <button
+                  key={file.id}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={checked}
+                  data-testid={`export-variant-${file.id}`}
+                  onClick={() => toggleExportFile(file.id)}
+                  className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-all ${
+                    checked
+                      ? 'border-[#4A6B5D] bg-[#F6FAF7] ring-1 ring-[#4A6B5D]/25'
+                      : 'border-[#E6E1D7] bg-[#FCFBF9] opacity-65 hover:opacity-100'
+                  }`}
+                >
+                  <div className="relative aspect-[4/4.2] w-full bg-white p-2">
+                    <img
+                      src={file.dataUrl}
+                      alt={file.description}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-contain"
+                    />
+                    <span
+                      className={`absolute top-2 right-2 flex h-6 w-6 items-center justify-center rounded-md border-2 transition-colors ${
+                        checked
+                          ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
+                          : 'border-[#C9C2B5] bg-white/90 text-transparent'
+                      }`}
+                    >
+                      <Check className="h-3.5 w-3.5 stroke-[2.75]" aria-hidden="true" />
+                    </span>
+                  </div>
+                  <div className="border-t border-[#EFECE4] px-3 py-2">
+                    <p className="truncate text-xs font-semibold text-[#23221F]">
+                      {file.templateTitle || file.filename}
+                    </p>
+                    <p className="truncate text-[11px] text-[#6E6A61]">{file.photoLabel}</p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         </div>
       )}

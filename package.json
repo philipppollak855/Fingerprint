@@ -14,7 +14,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-buero dist-mobil server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test firestore.rules.test.ts server/backend.test.ts src/utils/authGateLogic.test.ts src/utils/syncAndImport.test.ts src/utils/caseLogic.test.ts src/utils/fingerprintExtractor.test.ts src/field/fieldLogic.test.ts src/field/freezeVerify.test.ts"
+    "test": "tsx --test firestore.rules.test.ts server/backend.test.ts src/utils/authGateLogic.test.ts src/utils/templateSelection.test.ts src/utils/syncAndImport.test.ts src/utils/caseLogic.test.ts src/utils/fingerprintExtractor.test.ts src/field/fieldLogic.test.ts src/field/freezeVerify.test.ts"
   },
   "dependencies": {
     "@capacitor/cli": "^9.2.1",

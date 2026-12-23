@@ -560,15 +560,15 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
       )}
 
       {screen === 'sent_confirmation' && activeCase && (
-        <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F5F0] px-4 py-10 text-[#23221F]">
-          <div className="w-full max-w-md space-y-6 rounded-3xl border border-[#E5E0D5] bg-white p-6 text-center shadow-sm sm:p-8">
-            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-[#EDF3F0]">
+        <div className="flex h-[100dvh] flex-col items-center justify-center overflow-hidden bg-[#F7F5F0] px-4 py-4 text-[#23221F] lg:h-auto lg:min-h-screen lg:py-10">
+          <div className="w-full max-w-md space-y-4 rounded-3xl border border-[#E5E0D5] bg-white p-5 text-center shadow-sm sm:space-y-6 sm:p-8">
+            <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#EDF3F0] sm:h-16 sm:w-16">
               {activeCase.syncStatus === 'syncing' ? (
-                <Loader2 className="h-8 w-8 animate-spin text-[#2563A6]" aria-hidden="true" />
+                <Loader2 className="h-7 w-7 animate-spin text-[#2563A6] sm:h-8 sm:w-8" aria-hidden="true" />
               ) : activeCase.syncStatus === 'synced' ? (
-                <CheckCircle2 className="h-9 w-9 text-[#215C38]" aria-hidden="true" />
+                <CheckCircle2 className="h-8 w-8 text-[#215C38] sm:h-9 sm:w-9" aria-hidden="true" />
               ) : (
-                <Clock className="h-9 w-9 text-[#8B5A12]" aria-hidden="true" />
+                <Clock className="h-8 w-8 text-[#8B5A12] sm:h-9 sm:w-9" aria-hidden="true" />
               )}
             </div>
 
