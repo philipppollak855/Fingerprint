@@ -1,0 +1,520 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, CheckCircle2, Clock, FolderOpen, Loader2 } from 'lucide-react';
+import type {
+  FieldCapture,
+  FieldCase,
+  FieldSettings,
+  FingerSide,
+  FingerType,
+} from '../../field/types';
+import { DEFAULT_FIELD_SETTINGS } from '../../field/types';
+import { formatSortedPersonName, type ParsedFieldName } from '../../field/nameParser';
+import {
+  createSeedFieldCases,
+  loadFieldSettings,
+  loadVaultCases,
+  saveFieldSettings,
+  saveVaultCases,
+} from '../../field/vaultStorage';
+import { syncCaseToOffice } from '../../services/syncService';
+import { VaultHome } from '../../components/field/VaultHome';
+import { NameEntryView } from '../../components/field/NameEntryView';
+import {
+  CameraAssistantView,
+  type RawCapturedShot,
+} from '../../components/field/CameraAssistantView';
+import { CaptureReviewView } from '../../components/field/CaptureReviewView';
+import { CaseDetailView } from '../../components/field/CaseDetailView';
+import { FieldSettingsSheet } from '../../components/field/FieldSettingsSheet';
+
+type AppScreen = 'vault' | 'name_entry' | 'camera' | 'review' | 'detail' | 'sent_confirmation';
+
+interface MobileFieldAppProps {
+  onOpenDesktopApp?: () => void;
+  onOpenHome?: () => void;
+}
+
+function buildNextCaseId(existing: FieldCase[]): string {
+  const year = new Date().getFullYear();
+  let maxNum = 101;
+  for (const item of existing) {
+    const match = /-(\d+)$/.exec(item.caseId);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `FA-${year}-${maxNum + 1}`;
+}
+
+export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {
+  const [hydrated, setHydrated] = useState(false);
+  const [cases, setCases] = useState<FieldCase[]>([]);
+  const [settings, setSettings] = useState<FieldSettings>(DEFAULT_FIELD_SETTINGS);
+
+  const [screen, setScreen] = useState<AppScreen>('vault');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
+  const [draftPerson, setDraftPerson] = useState<ParsedFieldName | null>(null);
+  const [pendingShot, setPendingShot] = useState<RawCapturedShot | null>(null);
+
+  const [syncProgressMap, setSyncProgressMap] = useState<Record<string, number>>({});
+  const [syncNoticeMap, setSyncNoticeMap] = useState<Record<string, string>>({});
+
+  const casesRef = useRef<FieldCase[]>(cases);
+  const settingsRef = useRef<FieldSettings>(settings);
+  casesRef.current = cases;
+  settingsRef.current = settings;
+
+  // Hydrate vault & settings from IndexedDB on startup
+  useEffect(() => {
+    let active = true;
+    async function hydrate() {
+      const [storedCases, storedSettings] = await Promise.all([
+        loadVaultCases(),
+        loadFieldSettings(),
+      ]);
+
+      let initialCases = storedCases;
+      if (!initialCases) {
+        initialCases = await createSeedFieldCases();
+        await saveVaultCases(initialCases);
+      }
+
+      if (!active) return;
+      setCases(initialCases);
+      setSettings(storedSettings);
+      setHydrated(true);
+    }
+
+    hydrate();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Persist cases to IndexedDB whenever they change after hydration
+  useEffect(() => {
+    if (!hydrated) return;
+    saveVaultCases(cases);
+  }, [cases, hydrated]);
+
+  // Persist settings to IndexedDB whenever they change after hydration
+  useEffect(() => {
+    if (!hydrated) return;
+    saveFieldSettings(settings);
+  }, [settings, hydrated]);
+
+  // Scroll to top cleanly when navigating between screens
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, [screen]);
+
+  const activeCase = useMemo(
+    () => (activeCaseId ? cases.find((c) => c.caseId === activeCaseId) ?? null : null),
+    [activeCaseId, cases],
+  );
+
+  // Encapsulated transfer runner using syncService
+  const runSyncForCase = useCallback(
+    async (caseId: string, overrideSettings?: FieldSettings) => {
+      const target = casesRef.current.find((c) => c.caseId === caseId);
+      if (!target || target.captures.length === 0) return;
+
+      const effectiveSettings = overrideSettings ?? settingsRef.current;
+
+      setCases((prev) =>
+        prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'syncing' } : c)),
+      );
+      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 12 }));
+      setSyncNoticeMap((prev) => {
+        const next = { ...prev };
+        delete next[caseId];
+        return next;
+      });
+
+      const result = await syncCaseToOffice({
+        fieldCase: target,
+        settings: effectiveSettings,
+        onProgress: (percent) => {
+          setSyncProgressMap((prev) => ({ ...prev, [caseId]: percent }));
+        },
+      });
+
+      if (result.ok) {
+        setCases((prev) =>
+          prev.map((c) =>
+            c.caseId === caseId
+              ? {
+                  ...c,
+                  status: 'completed',
+                  syncStatus: 'synced',
+                  syncedAt: result.syncedAt,
+                }
+              : c,
+          ),
+        );
+      } else {
+        setCases((prev) =>
+          prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
+        );
+      }
+
+      setSyncNoticeMap((prev) => ({ ...prev, [caseId]: result.message }));
+      setSyncProgressMap((prev) => {
+        const next = { ...prev };
+        delete next[caseId];
+        return next;
+      });
+    },
+    [],
+  );
+
+  const syncAllPending = useCallback(
+    async (overrideSettings?: FieldSettings) => {
+      const effectiveSettings = overrideSettings ?? settingsRef.current;
+      if (effectiveSettings.offlineSimulation) return;
+      const pending = casesRef.current.filter(
+        (c) => c.syncStatus === 'local_saved' && c.captures.length > 0,
+      );
+      for (const item of pending) {
+        await runSyncForCase(item.caseId, effectiveSettings);
+      }
+    },
+    [runSyncForCase],
+  );
+
+  // Auto-sync when browser reconnects online and autoSyncOnWifi is enabled
+  useEffect(() => {
+    const handleOnline = () => {
+      if (settingsRef.current.autoSyncOnWifi && !settingsRef.current.offlineSimulation) {
+        syncAllPending(settingsRef.current);
+      }
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [syncAllPending]);
+
+  function commitPendingShot(meta: {
+    fingerType?: FingerType;
+    fingerSide?: FingerSide;
+    fingerLabel: string;
+  }): FieldCase | null {
+    if (!pendingShot) return null;
+
+    const newCapture: FieldCapture = {
+      captureId: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      originalDataUrl: pendingShot.originalDataUrl,
+      contrastPreviewDataUrl: pendingShot.contrastPreviewDataUrl,
+      fingerType: meta.fingerType,
+      fingerSide: meta.fingerSide,
+      fingerLabel: meta.fingerLabel,
+      qualityScore: pendingShot.qualityScore,
+      qualityLabel: pendingShot.qualityLabel,
+      capturedAt: new Date().toISOString(),
+      width: pendingShot.width,
+      height: pendingShot.height,
+    };
+
+    if (activeCaseId) {
+      let updatedCase: FieldCase | null = null;
+      const nextCases = casesRef.current.map((c) => {
+        if (c.caseId !== activeCaseId) return c;
+        updatedCase = {
+          ...c,
+          syncStatus: 'local_saved',
+          captures: [...c.captures, newCapture],
+        };
+        return updatedCase;
+      });
+      casesRef.current = nextCases;
+      setCases(nextCases);
+      setPendingShot(null);
+      return updatedCase;
+    }
+
+    const person = draftPerson ?? { title: '', firstName: '', lastName: 'Unbekannt' };
+    const created: FieldCase = {
+      caseId: buildNextCaseId(casesRef.current),
+      lastName: person.lastName,
+      firstName: person.firstName,
+      title: person.title || undefined,
+      createdAt: new Date().toISOString(),
+      status: 'draft',
+      syncStatus: 'local_saved',
+      captures: [newCapture],
+    };
+    const nextCases = [created, ...casesRef.current];
+    casesRef.current = nextCases;
+    setCases(nextCases);
+    setActiveCaseId(created.caseId);
+    setDraftPerson(null);
+    setPendingShot(null);
+    return created;
+  }
+
+  function handleSaveAndNextFinger(meta: {
+    fingerType?: FingerType;
+    fingerSide?: FingerSide;
+    fingerLabel: string;
+  }) {
+    commitPendingShot(meta);
+    setScreen('camera');
+  }
+
+  function handleFinishAndSend(meta: {
+    fingerType?: FingerType;
+    fingerSide?: FingerSide;
+    fingerLabel: string;
+  }) {
+    const saved = commitPendingShot(meta);
+    if (!saved) return;
+
+    const nextCases = casesRef.current.map((c) =>
+      c.caseId === saved.caseId ? { ...c, status: 'completed' as const } : c,
+    );
+    casesRef.current = nextCases;
+    setCases(nextCases);
+
+    setScreen('sent_confirmation');
+    void runSyncForCase(saved.caseId);
+  }
+
+  function handleDeleteCapture(captureId: string) {
+    if (!activeCaseId) return;
+    setCases((prev) =>
+      prev.map((c) => {
+        if (c.caseId !== activeCaseId) return c;
+        return {
+          ...c,
+          captures: c.captures.filter((cap) => cap.captureId !== captureId),
+        };
+      }),
+    );
+  }
+
+  function handleSaveSettings(next: FieldSettings) {
+    const wasOffline = settings.offlineSimulation;
+    setSettings(next);
+    settingsRef.current = next;
+
+    if (wasOffline && !next.offlineSimulation && next.autoSyncOnWifi) {
+      void syncAllPending(next);
+    }
+  }
+
+  function handleDisableOfflineSim() {
+    const next: FieldSettings = { ...settings, offlineSimulation: false };
+    setSettings(next);
+    settingsRef.current = next;
+    if (next.autoSyncOnWifi) {
+      void syncAllPending(next);
+    }
+  }
+
+  const currentPersonDisplayName = activeCase
+    ? formatSortedPersonName(activeCase)
+    : draftPerson
+      ? formatSortedPersonName(draftPerson)
+      : 'Neuer Fall';
+
+  const currentCaptureCount = activeCase ? activeCase.captures.length : 0;
+
+  if (!hydrated) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#F7F5F0] text-[#4A6B5D]">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="h-7 w-7 animate-spin" aria-hidden="true" />
+          <p className="text-sm font-medium text-[#5F5C55]">Lokaler Tresor wird geladen…</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {screen === 'vault' && (
+        <VaultHome
+          cases={cases}
+          settings={settings}
+          syncProgressMap={syncProgressMap}
+          onStartNewCase={() => {
+            setActiveCaseId(null);
+            setDraftPerson(null);
+            setPendingShot(null);
+            setScreen('name_entry');
+          }}
+          onOpenCase={(caseId) => {
+            setActiveCaseId(caseId);
+            setDraftPerson(null);
+            setPendingShot(null);
+            setScreen('detail');
+          }}
+          onSyncAllPending={() => void syncAllPending()}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onDisableOfflineSim={handleDisableOfflineSim}
+        />
+      )}
+
+      {screen === 'name_entry' && (
+        <NameEntryView
+          onBack={() => setScreen('vault')}
+          onContinueToCamera={(person) => {
+            setDraftPerson(person);
+            setActiveCaseId(null);
+            setScreen('camera');
+          }}
+        />
+      )}
+
+      {screen === 'camera' && (
+        <CameraAssistantView
+          personDisplayName={currentPersonDisplayName}
+          existingCaptureCount={currentCaptureCount}
+          sensitivity={settings.triggerSensitivity}
+          onCancel={() => {
+            if (activeCaseId) {
+              setScreen('detail');
+            } else {
+              setScreen('name_entry');
+            }
+          }}
+          onCaptured={(shot) => {
+            setPendingShot(shot);
+            setScreen('review');
+          }}
+        />
+      )}
+
+      {screen === 'review' && pendingShot && (
+        <CaptureReviewView
+          personDisplayName={currentPersonDisplayName}
+          existingCaptureCount={currentCaptureCount}
+          shot={pendingShot}
+          onRetake={() => {
+            setPendingShot(null);
+            setScreen('camera');
+          }}
+          onSaveAndNextFinger={handleSaveAndNextFinger}
+          onFinishAndSend={handleFinishAndSend}
+        />
+      )}
+
+      {screen === 'detail' && activeCase && (
+        <CaseDetailView
+          fieldCase={activeCase}
+          syncProgress={syncProgressMap[activeCase.caseId]}
+          syncNotice={syncNoticeMap[activeCase.caseId] ?? null}
+          onBack={() => {
+            setActiveCaseId(null);
+            setScreen('vault');
+          }}
+          onAddMoreFingers={() => {
+            setPendingShot(null);
+            setScreen('camera');
+          }}
+          onDeleteCapture={handleDeleteCapture}
+          onSendToOffice={() => void runSyncForCase(activeCase.caseId)}
+        />
+      )}
+
+      {screen === 'sent_confirmation' && activeCase && (
+        <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F5F0] px-4 py-10 text-[#23221F]">
+          <div className="w-full max-w-md space-y-6 rounded-3xl border border-[#E5E0D5] bg-white p-6 text-center shadow-sm sm:p-8">
+            <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-[#EDF3F0]">
+              {activeCase.syncStatus === 'syncing' ? (
+                <Loader2 className="h-8 w-8 animate-spin text-[#2563A6]" aria-hidden="true" />
+              ) : activeCase.syncStatus === 'synced' ? (
+                <CheckCircle2 className="h-9 w-9 text-[#215C38]" aria-hidden="true" />
+              ) : (
+                <Clock className="h-9 w-9 text-[#8B5A12]" aria-hidden="true" />
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <h1 className="text-2xl font-semibold tracking-tight text-[#23221F]">
+                {activeCase.syncStatus === 'syncing'
+                  ? 'Wird ans Büro gesendet…'
+                  : activeCase.syncStatus === 'synced'
+                    ? 'Im Büro angekommen'
+                    : 'Sicher lokal gesichert'}
+              </h1>
+              <p className="text-sm leading-relaxed text-[#5F5C55]">
+                {activeCase.syncStatus === 'syncing'
+                  ? `Die Aufnahmen für ${formatSortedPersonName(activeCase)} werden gerade übertragen.`
+                  : syncNoticeMap[activeCase.caseId] ||
+                    `Alle ${activeCase.captures.length} ${
+                      activeCase.captures.length === 1 ? 'Abdruck' : 'Abdrücke'
+                    } für ${formatSortedPersonName(activeCase)} sind sicher hinterlegt.`}
+              </p>
+            </div>
+
+            {activeCase.syncStatus === 'syncing' &&
+              typeof syncProgressMap[activeCase.caseId] === 'number' && (
+                <div className="space-y-1.5">
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-[#E3EDF7]">
+                    <div
+                      className="h-full rounded-full bg-[#2563A6] transition-all duration-200"
+                      style={{ width: `${syncProgressMap[activeCase.caseId]}%` }}
+                    />
+                  </div>
+                  <p className="text-xs font-medium text-[#1D5488] tabular-nums">
+                    {syncProgressMap[activeCase.caseId]} %
+                  </p>
+                </div>
+              )}
+
+            <div className="rounded-2xl bg-[#FAF8F4] px-4 py-3 text-left text-sm">
+              <div className="flex items-center justify-between">
+                <span className="text-[#6E6A61]">Person</span>
+                <span className="font-semibold text-[#23221F]">
+                  {formatSortedPersonName(activeCase)}
+                </span>
+              </div>
+              <div className="mt-1.5 flex items-center justify-between">
+                <span className="text-[#6E6A61]">Aufnahmen</span>
+                <span className="font-semibold text-[#23221F] tabular-nums">
+                  {activeCase.captures.length}{' '}
+                  {activeCase.captures.length === 1 ? 'Abdruck' : 'Abdrücke'}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-3 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveCaseId(null);
+                  setScreen('vault');
+                }}
+                className="flex min-h-[58px] w-full items-center justify-center gap-2 rounded-2xl bg-[#4A6B5D] px-5 text-base font-semibold text-white transition-colors hover:bg-[#3B574B]"
+              >
+                <span>Zurück zur Fallgalerie</span>
+                <ArrowRight className="h-5 w-5" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setScreen('detail')}
+                className="flex min-h-[54px] w-full items-center justify-center gap-2 rounded-2xl border border-[#DDD7CA] bg-[#FAF8F4] px-5 text-sm font-semibold text-[#2F2D29] hover:bg-[#EFEBE2]"
+              >
+                <FolderOpen className="h-4 w-4 text-[#4A6B5D]" aria-hidden="true" />
+                <span>Fall im Detail ansehen</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <FieldSettingsSheet
+        open={settingsOpen}
+        settings={settings}
+        onClose={() => setSettingsOpen(false)}
+        onSave={handleSaveSettings}
+        onOpenDesktopApp={onOpenDesktopApp}
+        onOpenHome={onOpenHome}
+      />
+    </>
+  );
+}

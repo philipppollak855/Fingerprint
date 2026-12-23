@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Server, SlidersHorizontal, Wifi, WifiOff, X } from 'lucide-react';
+import { Check, Monitor, Server, SlidersHorizontal, Wifi, WifiOff, X } from 'lucide-react';
 import type { FieldSettings, TriggerSensitivity } from '../../field/types';
 
 interface FieldSettingsSheetProps {
@@ -7,6 +7,8 @@ interface FieldSettingsSheetProps {
   settings: FieldSettings;
   onClose: () => void;
   onSave: (next: FieldSettings) => void;
+  onOpenDesktopApp?: () => void;
+  onOpenHome?: () => void;
 }
 
 export function FieldSettingsSheet({
@@ -14,6 +16,8 @@ export function FieldSettingsSheet({
   settings,
   onClose,
   onSave,
+  onOpenDesktopApp,
+  onOpenHome,
 }: FieldSettingsSheetProps) {
   const [draft, setDraft] = useState<FieldSettings>(settings);
 
@@ -256,6 +260,39 @@ export function FieldSettingsSheet({
               </div>
             )}
           </div>
+
+          {(onOpenDesktopApp || onOpenHome) && (
+            <div className="space-y-2 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">
+              <p className="text-xs font-semibold text-[#5F5C55]">Anwendung wechseln</p>
+              <div className="flex flex-wrap gap-2">
+                {onOpenDesktopApp && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenDesktopApp();
+                    }}
+                    className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl border border-[#D8D1C3] bg-white px-3.5 text-xs font-semibold text-[#23221F] hover:bg-[#EFEBE2] whitespace-nowrap"
+                  >
+                    <Monitor className="h-4 w-4 text-[#4A6B5D]" aria-hidden="true" />
+                    <span>Büro-App (Desktop) öffnen</span>
+                  </button>
+                )}
+                {onOpenHome && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenHome();
+                    }}
+                    className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-[#D8D1C3] bg-white px-3.5 text-xs font-medium text-[#5F5C55] hover:bg-[#EFEBE2] whitespace-nowrap"
+                  >
+                    Startauswahl
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Footer */}

@@ -94,8 +94,22 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
+  const syncedCases: Array<{
+    caseId: string;
+    lastName: string;
+    firstName: string;
+    title?: string;
+    createdAt: string;
+    captures: unknown[];
+    receivedAt: string;
+  }> = [];
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get('/api/synced-cases', (_req, res) => {
+    res.json({ cases: syncedCases });
   });
 
   app.post('/api/sync-case', (req, res) => {
@@ -103,6 +117,8 @@ async function startServer() {
       caseId?: string;
       lastName?: string;
       firstName?: string;
+      title?: string;
+      createdAt?: string;
       captures?: unknown[];
     };
     if (!body?.caseId || typeof body.caseId !== 'string' || !body?.lastName) {
@@ -112,11 +128,31 @@ async function startServer() {
       });
       return;
     }
+
+    const receivedAt = new Date().toISOString();
+    const record = {
+      caseId: body.caseId,
+      lastName: body.lastName,
+      firstName: body.firstName || '',
+      title: body.title,
+      createdAt: body.createdAt || receivedAt,
+      captures: Array.isArray(body.captures) ? body.captures : [],
+      receivedAt,
+    };
+
+    const existingIdx = syncedCases.findIndex((c) => c.caseId === record.caseId);
+    if (existingIdx >= 0) {
+      syncedCases[existingIdx] = record;
+    } else {
+      syncedCases.unshift(record);
+      if (syncedCases.length > 50) syncedCases.pop();
+    }
+
     res.json({
       ok: true,
-      caseId: body.caseId,
-      receivedCaptures: Array.isArray(body.captures) ? body.captures.length : 0,
-      receivedAt: new Date().toISOString(),
+      caseId: record.caseId,
+      receivedCaptures: record.captures.length,
+      receivedAt,
     });
   });
 

@@ -110,13 +110,30 @@ export async function syncCaseToOffice(params: {
     }
   }
 
-  // Clean Demo-Sync progression
+  // Clean Demo-Sync progression (also mirrors to local office server so AbdruckAtelier receives the case live)
   onProgress?.(18);
-  await wait(240);
-  onProgress?.(54);
-  await wait(280);
-  onProgress?.(86);
   await wait(220);
+  onProgress?.(54);
+  try {
+    await fetch('/api/sync-case', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        caseId: fieldCase.caseId,
+        lastName: fieldCase.lastName,
+        firstName: fieldCase.firstName,
+        title: fieldCase.title,
+        createdAt: fieldCase.createdAt,
+        status: 'completed',
+        syncStatus: 'synced',
+        captures: fieldCase.captures,
+      }),
+    });
+  } catch {
+    // Keep Demo-Sync working smoothly even if running purely static
+  }
+  onProgress?.(86);
+  await wait(200);
   onProgress?.(100);
 
   return {
