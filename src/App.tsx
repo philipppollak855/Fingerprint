@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Fingerprint, Monitor, Smartphone } from 'lucide-react';
+import { ArrowRight, Cloud, Fingerprint, LogOut, Monitor, Smartphone } from 'lucide-react';
 import { DesktopOfficeApp } from './apps/desktop/DesktopOfficeApp';
 import { MobileFieldApp } from './apps/mobile/MobileFieldApp';
+import { DeviceLoginGate } from './components/DeviceLoginGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FirebaseAuthProvider } from './context/FirebaseAuthContext';
+import { FirebaseAuthProvider, useFirebaseAuth } from './context/FirebaseAuthContext';
 
 type AppRoute = 'home' | 'buero' | 'mobil';
 
@@ -30,6 +31,7 @@ function readRouteFromLocation(): AppRoute {
 }
 
 function AppRouter() {
+  const { user, signOutUser } = useFirebaseAuth();
   const [route, setRoute] = useState<AppRoute>(() => readRouteFromLocation());
 
   useEffect(() => {
@@ -88,49 +90,45 @@ function AppRouter() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }
 
-  if (LOCKED_APP_TARGET === 'buero') {
-    return <DesktopOfficeApp />;
-  }
+  const activeTarget: AppRoute = LOCKED_APP_TARGET ?? route;
 
-  if (LOCKED_APP_TARGET === 'mobil') {
-    return <MobileFieldApp />;
-  }
-
-  if (route === 'buero') {
-    return (
-      <DesktopOfficeApp
-        onOpenMobileApp={() => navigate('mobil')}
-        onOpenHome={() => navigate('home')}
-      />
-    );
-  }
-
-  if (route === 'mobil') {
-    return (
-      <MobileFieldApp
-        onOpenDesktopApp={() => navigate('buero')}
-        onOpenHome={() => navigate('home')}
-      />
-    );
-  }
-
-  return (
+  let content = (
     <div className="flex min-h-screen flex-col bg-[#F8F6F1] text-[#23221F]">
       <header className="border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between px-5 sm:px-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#4A6B5D] text-white">
+        <div className="mx-auto flex h-16 max-w-5xl items-center justify-between gap-3 px-5 sm:px-8">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#4A6B5D] text-white">
               <Fingerprint className="h-5 w-5" aria-hidden="true" />
             </div>
-            <div>
-              <h1 className="text-base font-semibold tracking-tight text-[#23221F]">
+            <div className="min-w-0">
+              <h1 className="truncate text-base font-semibold tracking-tight text-[#23221F]">
                 AbdruckAtelier Suite
               </h1>
-              <p className="text-xs text-[#6E6A61]">
-                Büro-Desktop-App & Außenteam-Smartphone-App
+              <p className="truncate text-xs text-[#6E6A61]">
+                Büro-Desktop-App &amp; Außenteam-Smartphone-App
               </p>
             </div>
           </div>
+
+          {user?.email && (
+            <div className="flex items-center gap-2 shrink-0">
+              <span
+                title={`Angemeldet als ${user.email}`}
+                className="hidden items-center gap-1.5 rounded-xl border border-[#C0E0CB] bg-[#E9F4ED] px-3 py-1.5 text-xs font-medium text-[#215C38] sm:inline-flex"
+              >
+                <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                <span className="max-w-[200px] truncate">{user.email}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void signOutUser()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#DDD7CA] bg-[#FAF8F4] px-3 text-xs font-medium text-[#4D4A44] transition-colors hover:bg-[#EFEBE2]"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Abmelden</span>
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -221,6 +219,28 @@ function AppRouter() {
       </main>
     </div>
   );
+
+  if (LOCKED_APP_TARGET === 'buero') {
+    content = <DesktopOfficeApp />;
+  } else if (LOCKED_APP_TARGET === 'mobil') {
+    content = <MobileFieldApp />;
+  } else if (route === 'buero') {
+    content = (
+      <DesktopOfficeApp
+        onOpenMobileApp={() => navigate('mobil')}
+        onOpenHome={() => navigate('home')}
+      />
+    );
+  } else if (route === 'mobil') {
+    content = (
+      <MobileFieldApp
+        onOpenDesktopApp={() => navigate('buero')}
+        onOpenHome={() => navigate('home')}
+      />
+    );
+  }
+
+  return <DeviceLoginGate appTarget={activeTarget}>{content}</DeviceLoginGate>;
 }
 
 export default function App() {

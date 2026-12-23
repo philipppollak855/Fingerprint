@@ -5,7 +5,6 @@ import {
   ArrowLeftRight,
   Check,
   Cloud,
-  KeyRound,
   Loader2,
   LogIn,
   LogOut,
@@ -61,7 +60,7 @@ import {
   upsertDesktopCaseToCloud,
 } from '../../services/firebaseSyncService';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
-import { buildAuthHeaders, setSessionSyncToken } from '../../services/authTokenStore';
+import { buildAuthHeaders } from '../../services/authTokenStore';
 import { CaseSidebar, StatusBadge } from '../../components/CaseSidebar';
 import { StepSelect } from '../../components/StepSelect';
 import { StepProcess } from '../../components/StepProcess';
@@ -113,7 +112,6 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const [syncChecking, setSyncChecking] = useState(false);
   const [incomingBanner, setIncomingBanner] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
-  const [authKeyInput, setAuthKeyInput] = useState('');
 
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const casesRef = useRef<CaseItem[]>([]);
@@ -567,15 +565,6 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
   const nextCaseNumber = useMemo(() => generateNextCaseNumber(cases), [cases]);
 
-  async function handleUnlockWithSecurityKey(e: React.FormEvent) {
-    e.preventDefault();
-    if (!authKeyInput.trim()) return;
-    setSessionSyncToken(authKeyInput);
-    setAuthKeyInput('');
-    setAuthRequired(false);
-    await hydrateWorkspace();
-  }
-
   function updateSelectedCase(updater: (item: CaseItem) => CaseItem) {
     if (!selectedCase) return;
     const targetId = selectedCase.id;
@@ -911,39 +900,38 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-              {authReady && (
-                user ? (
-                  <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#C0E0CB] bg-[#E9F4ED] px-2.5 py-1.5 text-xs font-medium text-[#215C38]">
-                    <Cloud className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    <span className="max-w-[120px] truncate" title={`Cloud-Sync aktiv (${user.email ?? ''})`}>
-                      Cloud aktiv
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void signOutUser()}
-                      title={`Abmelden (${user.email ?? ''})`}
-                      aria-label="Von Cloud abmelden"
-                      className="ml-0.5 rounded-lg p-1 text-[#215C38]/80 transition-colors hover:bg-[#D7ECDF] hover:text-[#164227]"
-                    >
-                      <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                ) : (
+              {user ? (
+                <div className="inline-flex items-center gap-1.5 rounded-xl border border-[#C0E0CB] bg-[#E9F4ED] px-2.5 py-1.5 text-xs font-medium text-[#215C38]">
+                  <Cloud className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span className="max-w-[120px] truncate" title={`Cloud-Sync aktiv (${user.email ?? ''})`}>
+                    Cloud aktiv
+                  </span>
                   <button
                     type="button"
-                    disabled={isSigningIn}
-                    onClick={() => void signInWithGoogle()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3 py-1.5 text-xs font-semibold text-[#233E33] transition-colors hover:bg-[#DFEBE4] disabled:opacity-60 whitespace-nowrap"
-                    title="Mit Google anmelden für automatische Cloud-Synchronisation (24/7 ohne lokalen Server)"
+                    onClick={() => void signOutUser()}
+                    title={`Abmelden (${user.email ?? ''})`}
+                    aria-label="Von Cloud abmelden"
+                    className="ml-0.5 rounded-lg p-1 text-[#215C38]/80 transition-colors hover:bg-[#D7ECDF] hover:text-[#164227]"
                   >
-                    {isSigningIn ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
-                    )}
-                    <span>{isSigningIn ? 'Anmeldung…' : 'Cloud anmelden'}</span>
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-                )
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="office-cloud-login-btn"
+                  disabled={isSigningIn}
+                  onClick={() => void signInWithGoogle()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#4A6B5D] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#3B574B] disabled:opacity-60 whitespace-nowrap"
+                  title="Mit Google anmelden für automatische Cloud-Synchronisation (24/7)"
+                >
+                  {isSigningIn ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{isSigningIn ? 'Anmeldung…' : 'Mit Google anmelden'}</span>
+                </button>
               )}
 
               <button
@@ -1051,39 +1039,30 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             </div>
           )}
 
-          {authRequired && !user && (
-            <form
-              onSubmit={(e) => void handleUnlockWithSecurityKey(e)}
-              className="flex flex-col gap-3 rounded-2xl border border-[#E5D7B9] bg-[#FDF9F0] p-4 text-sm text-[#4B3914] sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div className="flex items-start gap-2.5">
-                <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-[#8B6419]" aria-hidden="true" />
-                <div>
-                  <p className="font-semibold">Büro-Server ist mit einem Sicherheitsschlüssel geschützt</p>
-                  <p className="text-xs text-[#6E5626]">
-                    Bitte geben Sie den Geräte-Sicherheitsschlüssel ein, um neue Außenteam-Fälle und
-                    den gemeinsamen Büro-Stand abzurufen.
-                  </p>
-                </div>
+          {!user && (
+            <div className="flex flex-col gap-3 rounded-2xl border border-[#DCE5DF] bg-[#F4F8F5] px-4 py-3 text-sm text-[#233E33] sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-2.5">
+                <Cloud className="h-4.5 w-4.5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+                <p className="text-xs leading-relaxed text-[#355044]">
+                  <span className="font-semibold text-[#1E352B]">Cloud-Empfang pausiert:</span>{' '}
+                  Melden Sie sich mit Google an, damit Fälle aus der Handy-App automatisch hier
+                  erscheinen.
+                </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={authKeyInput}
-                  onChange={(e) => setAuthKeyInput(e.target.value)}
-                  placeholder="Sicherheitsschlüssel"
-                  aria-label="Geräte-Sicherheitsschlüssel"
-                  className="rounded-xl border border-[#D9C8A2] bg-white px-3 py-2 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="rounded-xl bg-[#4A6B5D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3B574B] whitespace-nowrap"
-                >
-                  Freischalten
-                </button>
-              </div>
-            </form>
+              <button
+                type="button"
+                disabled={isSigningIn}
+                onClick={() => void signInWithGoogle()}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#4A6B5D] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3B574B] disabled:opacity-60 whitespace-nowrap"
+              >
+                {isSigningIn ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{isSigningIn ? 'Anmelden…' : 'Mit Google anmelden'}</span>
+              </button>
+            </div>
           )}
 
           {incomingBanner && (
@@ -1106,7 +1085,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             <div className="rounded-2xl border border-dashed border-[#D8D1C3] bg-white p-12 text-center">
               <p className="text-base font-medium text-[#23221F]">Noch kein Fall ausgewählt</p>
               <p className="mt-1 text-sm text-[#6E6A61]">
-                Wählen Sie links einen Fall aus oder legen Sie über „Testfall / Foto importieren“
+                Wählen Sie links einen Fall aus oder legen Sie über „Neuer Fall / Foto importieren“
                 einen neuen Fall an.
               </p>
             </div>

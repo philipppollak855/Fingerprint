@@ -104,7 +104,7 @@ export function CaseSidebar({
           className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#4A6B5D]/30 bg-[#EDF3F0] px-4 py-2.5 text-sm font-medium text-[#2E4A3E] transition-colors hover:bg-[#E1ECE6] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D] whitespace-nowrap"
         >
           <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>Testfall / Foto importieren</span>
+          <span>Neuer Fall / Foto importieren</span>
         </button>
 
         {/* Search input */}

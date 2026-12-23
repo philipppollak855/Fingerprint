@@ -16,7 +16,7 @@ import {
   saveFieldSettings,
   saveVaultCases,
 } from '../../field/vaultStorage';
-import { syncCaseToOffice } from '../../services/syncService';
+import type { User } from 'firebase/auth';
 import {
   deleteCaseFromCloud,
   formatCloudSyncError,
@@ -68,7 +68,7 @@ function buildNextCaseId(existing: FieldCase[]): string {
 }
 
 export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {
-  const { user, authReady, isSigningIn, authError, signInWithGoogle, signOutUser } =
+  const { user, isSigningIn, authError, signInWithGoogle, signOutUser } =
     useFirebaseAuth();
 
   const [hydrated, setHydrated] = useState(false);
@@ -189,74 +189,53 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     [activeCaseId, cases],
   );
 
-  // Encapsulated transfer runner: prefers 24/7 Firebase Cloud Sync when signed in,
-  // falls back to local office server (/api/sync-case) otherwise.
+  // Cloud-first production transfer runner (24/7 Firebase Cloud Sync without needing a running office PC)
   const runSyncForCase = useCallback(
-    async (caseId: string, overrideSettings?: FieldSettings) => {
+    async (caseId: string, overrideUser?: User | null) => {
       const target = casesRef.current.find((c) => c.caseId === caseId);
       if (!target || target.captures.length === 0) return;
 
-      const effectiveSettings = overrideSettings ?? settingsRef.current;
-      const cloudUser = userRef.current;
+      const cloudUser = overrideUser ?? userRef.current;
+
+      if (!cloudUser) {
+        setCases((prev) =>
+          prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
+        );
+        setSyncNoticeMap((prev) => ({
+          ...prev,
+          [caseId]:
+            'Bitte tippen Sie auf „Mit Google anmelden“ – danach wird der Fall sofort über die Cloud ins Büro übertragen.',
+        }));
+        return;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setCases((prev) =>
+          prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
+        );
+        setSyncNoticeMap((prev) => ({
+          ...prev,
+          [caseId]:
+            'Aktuell keine Internetverbindung – der Fall bleibt sicher im Tresor und wird gesendet, sobald wieder Netz besteht.',
+        }));
+        return;
+      }
 
       setCases((prev) =>
         prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'syncing' } : c)),
       );
-      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 18 }));
+      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 24 }));
       setSyncNoticeMap((prev) => {
         const next = { ...prev };
         delete next[caseId];
         return next;
       });
 
-      // Path A: 24/7 Firebase Cloud Sync (works even when the office PC is switched off)
-      if (!effectiveSettings.offlineSimulation && cloudUser) {
-        try {
-          setSyncProgressMap((prev) => ({ ...prev, [caseId]: 48 }));
-          const cloudRes = await uploadFieldCaseToCloud(target, cloudUser);
-          setSyncProgressMap((prev) => ({ ...prev, [caseId]: 100 }));
-          const syncedAt = new Date().toISOString();
-          setCases((prev) =>
-            prev.map((c) =>
-              c.caseId === caseId
-                ? {
-                    ...c,
-                    status: 'completed',
-                    syncStatus: 'synced',
-                    syncedAt,
-                  }
-                : c,
-            ),
-          );
-          setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
-        } catch (err) {
-          setCases((prev) =>
-            prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
-          );
-          setSyncNoticeMap((prev) => ({
-            ...prev,
-            [caseId]: formatCloudSyncError(err),
-          }));
-        } finally {
-          setSyncProgressMap((prev) => {
-            const next = { ...prev };
-            delete next[caseId];
-            return next;
-          });
-        }
-        return;
-      }
-
-      // Path B: Local Office Server (/api/sync-case) or Offline Simulation
-      const result = await syncCaseToOffice({
-        fieldCase: target,
-        settings: effectiveSettings,
-        onProgress: (percent) => {
-          setSyncProgressMap((prev) => ({ ...prev, [caseId]: percent }));
-        },
-      });
-
-      if (result.ok) {
+      try {
+        setSyncProgressMap((prev) => ({ ...prev, [caseId]: 55 }));
+        const cloudRes = await uploadFieldCaseToCloud(target, cloudUser);
+        setSyncProgressMap((prev) => ({ ...prev, [caseId]: 100 }));
+        const syncedAt = new Date().toISOString();
         setCases((prev) =>
           prev.map((c) =>
             c.caseId === caseId
@@ -264,51 +243,62 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
                   ...c,
                   status: 'completed',
                   syncStatus: 'synced',
-                  syncedAt: result.syncedAt,
+                  syncedAt,
                 }
               : c,
           ),
         );
-      } else {
+        setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
+      } catch (err) {
         setCases((prev) =>
           prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
         );
+        setSyncNoticeMap((prev) => ({
+          ...prev,
+          [caseId]: formatCloudSyncError(err),
+        }));
+      } finally {
+        setSyncProgressMap((prev) => {
+          const next = { ...prev };
+          delete next[caseId];
+          return next;
+        });
       }
-
-      const fallbackMessage =
-        !result.ok && !effectiveSettings.offlineSimulation && !cloudUser
-          ? `${result.message} Tipp: Melden Sie sich oben mit Google an, um jederzeit auch ohne laufenden Büro-PC über die Cloud zu senden.`
-          : result.message;
-
-      setSyncNoticeMap((prev) => ({ ...prev, [caseId]: fallbackMessage }));
-      setSyncProgressMap((prev) => {
-        const next = { ...prev };
-        delete next[caseId];
-        return next;
-      });
     },
     [],
   );
 
   const syncAllPending = useCallback(
-    async (overrideSettings?: FieldSettings) => {
-      const effectiveSettings = overrideSettings ?? settingsRef.current;
-      if (effectiveSettings.offlineSimulation) return;
+    async (overrideUser?: User | null) => {
       const pending = casesRef.current.filter(
         (c) => c.syncStatus === 'local_saved' && c.captures.length > 0,
       );
       for (const item of pending) {
-        await runSyncForCase(item.caseId, effectiveSettings);
+        await runSyncForCase(item.caseId, overrideUser);
       }
     },
     [runSyncForCase],
   );
 
+  const handleSignInAndSendCase = useCallback(
+    async (caseId?: string) => {
+      const signedInUser = await signInWithGoogle();
+      if (!signedInUser) return;
+      userRef.current = signedInUser;
+      if (caseId) {
+        await runSyncForCase(caseId, signedInUser);
+      } else {
+        await syncAllPending(signedInUser);
+      }
+    },
+    [signInWithGoogle, runSyncForCase, syncAllPending],
+  );
+
   // Auto-sync when browser reconnects online and autoSyncOnWifi is enabled
   useEffect(() => {
     const handleOnline = () => {
-      if (settingsRef.current.autoSyncOnWifi && !settingsRef.current.offlineSimulation) {
-        syncAllPending(settingsRef.current);
+      if (settingsRef.current.autoSyncOnWifi && userRef.current) {
+        void syncAllPending(userRef.current);
       }
     };
     window.addEventListener('online', handleOnline);
@@ -318,8 +308,8 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
   // Auto-sync pending captures once user signs into Cloud Sync
   useEffect(() => {
     if (!hydrated || !user) return;
-    if (settingsRef.current.autoSyncOnWifi && !settingsRef.current.offlineSimulation) {
-      void syncAllPending(settingsRef.current);
+    if (settingsRef.current.autoSyncOnWifi) {
+      void syncAllPending(user);
     }
   }, [hydrated, user, syncAllPending]);
 
@@ -438,21 +428,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
   }
 
   function handleSaveSettings(next: FieldSettings) {
-    const wasOffline = settings.offlineSimulation;
-    setSettings(next);
-    settingsRef.current = next;
+    const clean: FieldSettings = { ...next, offlineSimulation: false };
+    setSettings(clean);
+    settingsRef.current = clean;
 
-    if (wasOffline && !next.offlineSimulation && next.autoSyncOnWifi) {
-      void syncAllPending(next);
-    }
-  }
-
-  function handleDisableOfflineSim() {
-    const next: FieldSettings = { ...settings, offlineSimulation: false };
-    setSettings(next);
-    settingsRef.current = next;
-    if (next.autoSyncOnWifi) {
-      void syncAllPending(next);
+    if (clean.autoSyncOnWifi && userRef.current) {
+      void syncAllPending(userRef.current);
     }
   }
 
@@ -480,14 +461,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
       {screen === 'vault' && (
         <VaultHome
           cases={cases}
-          settings={settings}
           syncProgressMap={syncProgressMap}
           syncNoticeMap={syncNoticeMap}
           cloudUserEmail={user?.email ?? null}
-          cloudAuthReady={authReady}
           cloudSigningIn={isSigningIn}
           cloudAuthError={authError}
-          onCloudSignIn={() => void signInWithGoogle()}
+          onCloudSignIn={() => void handleSignInAndSendCase()}
           onCloudSignOut={() => void signOutUser()}
           onStartNewCase={() => {
             setActiveCaseId(null);
@@ -510,7 +489,6 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
             );
             setSettingsOpen(true);
           }}
-          onDisableOfflineSim={handleDisableOfflineSim}
         />
       )}
 
@@ -563,6 +541,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
           fieldCase={activeCase}
           syncProgress={syncProgressMap[activeCase.caseId]}
           syncNotice={syncNoticeMap[activeCase.caseId] ?? null}
+          cloudUserEmail={user?.email ?? null}
+          cloudSigningIn={isSigningIn}
+          cloudAuthError={authError}
+          onCloudSignInAndSend={() => void handleSignInAndSendCase(activeCase.caseId)}
           onBack={() => {
             setActiveCaseId(null);
             setScreen('vault');
@@ -640,11 +622,11 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
             </div>
 
             <div className="space-y-3 pt-1">
-              {activeCase.syncStatus === 'local_saved' && !user && authReady && (
+              {activeCase.syncStatus === 'local_saved' && !user && (
                 <button
                   type="button"
                   disabled={isSigningIn}
-                  onClick={() => void signInWithGoogle()}
+                  onClick={() => void handleSignInAndSendCase(activeCase.caseId)}
                   className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl border border-[#4A6B5D] bg-[#EDF3F0] px-5 text-sm font-semibold text-[#233E33] transition-colors hover:bg-[#DFECE5] disabled:opacity-60"
                 >
                   {isSigningIn ? (
@@ -654,6 +636,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
                   )}
                   <span>Mit Google anmelden &amp; sofort ans Büro senden</span>
                 </button>
+              )}
+
+              {authError && (
+                <p className="rounded-xl bg-[#FDF2F2] px-3 py-2 text-xs font-medium text-[#9B2C2C]">
+                  {authError}
+                </p>
               )}
 
               <button
@@ -684,6 +672,11 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
       <FieldSettingsSheet
         open={settingsOpen}
         settings={settings}
+        cloudUserEmail={user?.email ?? null}
+        cloudSigningIn={isSigningIn}
+        cloudAuthError={authError}
+        onCloudSignIn={() => void handleSignInAndSendCase()}
+        onCloudSignOut={() => void signOutUser()}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
         onOpenDesktopApp={onOpenDesktopApp}

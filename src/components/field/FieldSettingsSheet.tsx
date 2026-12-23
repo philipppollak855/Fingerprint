@@ -1,15 +1,25 @@
 import { useEffect, useState } from 'react';
-import { Check, KeyRound, Monitor, Server, SlidersHorizontal, Wifi, WifiOff, X } from 'lucide-react';
 import {
-  HAS_FIXED_OFFICE_SERVER,
-  type FieldSettings,
-  type TriggerSensitivity,
-} from '../../field/types';
-import { getSessionSyncToken, setSessionSyncToken } from '../../services/authTokenStore';
+  Check,
+  Cloud,
+  Loader2,
+  LogIn,
+  LogOut,
+  Monitor,
+  SlidersHorizontal,
+  Wifi,
+  X,
+} from 'lucide-react';
+import type { FieldSettings, TriggerSensitivity } from '../../field/types';
 
 interface FieldSettingsSheetProps {
   open: boolean;
   settings: FieldSettings;
+  cloudUserEmail?: string | null;
+  cloudSigningIn?: boolean;
+  cloudAuthError?: string | null;
+  onCloudSignIn?: () => void;
+  onCloudSignOut?: () => void;
   onClose: () => void;
   onSave: (next: FieldSettings) => void;
   onOpenDesktopApp?: () => void;
@@ -19,18 +29,21 @@ interface FieldSettingsSheetProps {
 export function FieldSettingsSheet({
   open,
   settings,
+  cloudUserEmail,
+  cloudSigningIn = false,
+  cloudAuthError,
+  onCloudSignIn,
+  onCloudSignOut,
   onClose,
   onSave,
   onOpenDesktopApp,
   onOpenHome,
 }: FieldSettingsSheetProps) {
   const [draft, setDraft] = useState<FieldSettings>(settings);
-  const [tokenDraft, setTokenDraft] = useState<string>(() => getSessionSyncToken());
 
   useEffect(() => {
     if (open) {
-      setDraft(settings);
-      setTokenDraft(getSessionSyncToken());
+      setDraft({ ...settings, offlineSimulation: false });
     }
   }, [open, settings]);
 
@@ -46,8 +59,7 @@ export function FieldSettingsSheet({
   if (!open) return null;
 
   function handleSave() {
-    setSessionSyncToken(tokenDraft);
-    onSave(draft);
+    onSave({ ...draft, offlineSimulation: false });
     onClose();
   }
 
@@ -72,7 +84,7 @@ export function FieldSettingsSheet({
               <h2 id="field-settings-title" className="text-base font-semibold text-[#23221F]">
                 Einstellungen
               </h2>
-              <p className="text-xs text-[#6E6A61]">Übertragung & Kamera-Assistent</p>
+              <p className="text-xs text-[#6E6A61]">Cloud-Konto &amp; Kamera-Assistent</p>
             </div>
           </div>
 
@@ -88,17 +100,70 @@ export function FieldSettingsSheet({
 
         {/* Scrollable Content */}
         <div className="space-y-5 overflow-y-auto px-5 py-5">
-          {/* 1. Auto-Sync on Wi-Fi/Network */}
+          {/* 1. Production Cloud Account */}
+          <div className="space-y-3 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">
+            <div className="flex items-start gap-3">
+              <div
+                className={`mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  cloudUserEmail
+                    ? 'bg-[#E9F4ED] text-[#215C38]'
+                    : 'bg-[#EDF3F0] text-[#4A6B5D]'
+                }`}
+              >
+                <Cloud className="h-4.5 w-4.5" aria-hidden="true" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-semibold text-[#23221F]">
+                  {cloudUserEmail ? 'Cloud-Konto verbunden' : 'Cloud-Konto anmelden'}
+                </p>
+                <p className="mt-0.5 text-xs leading-relaxed text-[#6E6A61]">
+                  {cloudUserEmail
+                    ? `Angemeldet als ${cloudUserEmail}. Alle Aufnahmen werden sicher ans Büro übertragen.`
+                    : 'Melden Sie sich einmalig mit Google an, damit Fälle rund um die Uhr direkt im Büro ankommen.'}
+                </p>
+                {cloudAuthError && (
+                  <p className="mt-1.5 text-xs font-medium text-[#9B2C2C]">{cloudAuthError}</p>
+                )}
+              </div>
+            </div>
+
+            {cloudUserEmail ? (
+              <button
+                type="button"
+                onClick={onCloudSignOut}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#D8D1C3] bg-white px-4 text-xs font-semibold text-[#46443F] hover:bg-[#EFEBE2]"
+              >
+                <LogOut className="h-4 w-4" aria-hidden="true" />
+                <span>Von Cloud abmelden</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={cloudSigningIn}
+                onClick={onCloudSignIn}
+                className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-4 text-xs font-semibold text-white hover:bg-[#3B574B] disabled:opacity-60"
+              >
+                {cloudSigningIn ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <LogIn className="h-4 w-4" aria-hidden="true" />
+                )}
+                <span>{cloudSigningIn ? 'Anmeldung läuft…' : 'Mit Google anmelden'}</span>
+              </button>
+            )}
+          </div>
+
+          {/* 2. Auto-Sync on Wi-Fi/Network */}
           <div className="flex items-center justify-between gap-4 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">
             <div className="flex items-start gap-3">
               <Wifi className="mt-0.5 h-5 w-5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
               <div>
                 <p className="text-sm font-semibold text-[#23221F]">
-                  Automatische Übertragung bei WLAN/Netz
+                  Automatische Übertragung bei Empfang
                 </p>
                 <p className="mt-0.5 text-xs leading-relaxed text-[#6E6A61]">
-                  Gespeicherte Fälle werden automatisch ans Büro gesendet, sobald wieder Empfang
-                  besteht.
+                  Gespeicherte Fälle werden automatisch über die Cloud ans Büro gesendet, sobald
+                  Netz verfügbar ist.
                 </p>
               </div>
             </div>
@@ -106,7 +171,7 @@ export function FieldSettingsSheet({
               type="button"
               role="switch"
               aria-checked={draft.autoSyncOnWifi}
-              aria-label="Automatische Übertragung bei WLAN oder Netz"
+              aria-label="Automatische Übertragung bei Empfang"
               onClick={() =>
                 setDraft((prev) => ({ ...prev, autoSyncOnWifi: !prev.autoSyncOnWifi }))
               }
@@ -117,40 +182,6 @@ export function FieldSettingsSheet({
               <span
                 className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
                   draft.autoSyncOnWifi ? 'translate-x-6' : 'translate-x-0'
-                }`}
-              />
-            </button>
-          </div>
-
-          {/* 2. Offline simulation toggle */}
-          <div className="flex items-center justify-between gap-4 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">
-            <div className="flex items-start gap-3">
-              <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-[#8B5A12]" aria-hidden="true" />
-              <div>
-                <p className="text-sm font-semibold text-[#23221F]">
-                  Offline-Modus simulieren
-                </p>
-                <p className="mt-0.5 text-xs leading-relaxed text-[#6E6A61]">
-                  Testet das Arbeiten ohne Empfang: Fälle bleiben sicher im Tresor und senden erst
-                  später.
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.offlineSimulation}
-              aria-label="Offline-Modus simulieren"
-              onClick={() =>
-                setDraft((prev) => ({ ...prev, offlineSimulation: !prev.offlineSimulation }))
-              }
-              className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full p-1 transition-colors ${
-                draft.offlineSimulation ? 'bg-[#9B6919]' : 'bg-[#CFC9BC]'
-              }`}
-            >
-              <span
-                className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
-                  draft.offlineSimulation ? 'translate-x-6' : 'translate-x-0'
                 }`}
               />
             </button>
@@ -170,12 +201,12 @@ export function FieldSettingsSheet({
                   {
                     id: 'normal' as TriggerSensitivity,
                     title: 'Normal',
-                    desc: 'Sehr strenge Schärfeprüfung',
+                    desc: 'Ausgewogene Schärfeprüfung',
                   },
                   {
                     id: 'gentle' as TriggerSensitivity,
                     title: 'Sanft',
-                    desc: 'Löst auch bei feinen Linien leichter aus',
+                    desc: 'Löst auch bei sehr feinen Linien leichter aus',
                   },
                 ]
               ).map((option) => {
@@ -201,97 +232,6 @@ export function FieldSettingsSheet({
                   </button>
                 );
               })}
-            </div>
-          </div>
-
-          {/* 4. Office Connection */}
-          <div className="space-y-3 rounded-2xl border border-[#E7E2D7] bg-white p-4">
-            <div className="flex items-start gap-2.5">
-              <Server className="mt-0.5 h-5 w-5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
-              <div>
-                <p className="text-sm font-semibold text-[#23221F]">Büro-Verbindung</p>
-                <p className="mt-0.5 text-xs text-[#6E6A61]">
-                  {HAS_FIXED_OFFICE_SERVER
-                    ? 'Diese Firmen-App ist bereits fest mit Ihrem Büro-Empfang verbunden.'
-                    : 'Wählen Sie zwischen Demo-Übertragung oder einer eigenen Büro-Adresse.'}
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                aria-pressed={draft.syncMode === 'demo'}
-                onClick={() => setDraft((prev) => ({ ...prev, syncMode: 'demo' }))}
-                className={`min-h-[46px] rounded-xl border px-3 text-sm font-medium transition-colors ${
-                  draft.syncMode === 'demo'
-                    ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#213B30]'
-                    : 'border-[#E2DCD0] bg-[#FAF8F4] text-[#3E3C37]'
-                }`}
-              >
-                Demo-Modus
-              </button>
-              <button
-                type="button"
-                aria-pressed={draft.syncMode === 'custom'}
-                onClick={() => setDraft((prev) => ({ ...prev, syncMode: 'custom' }))}
-                className={`min-h-[46px] rounded-xl border px-3 text-sm font-medium transition-colors ${
-                  draft.syncMode === 'custom'
-                    ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#213B30]'
-                    : 'border-[#E2DCD0] bg-[#FAF8F4] text-[#3E3C37]'
-                }`}
-              >
-                Eigene Büro-Adresse
-              </button>
-            </div>
-
-            {draft.syncMode === 'custom' && (
-              <div className="space-y-1.5 pt-1">
-                <label
-                  htmlFor="office-server-url"
-                  className="block text-xs font-medium text-[#46443F]"
-                >
-                  Adresse des Büro-Empfangs
-                </label>
-                <input
-                  id="office-server-url"
-                  type="url"
-                  value={draft.officeServerUrl}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, officeServerUrl: e.target.value }))
-                  }
-                  placeholder="https://buero.ihre-firma.de"
-                  className="min-h-[48px] w-full rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3.5 text-sm text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
-                />
-                <p className="text-[11px] text-[#78746B]">
-                  Es genügt die Büro-Adresse (z. B. <span className="font-mono">https://buero.firma.de</span>) –
-                  der Empfangspfad wird automatisch ergänzt.
-                </p>
-              </div>
-            )}
-
-            {/* Optional in-memory device security key */}
-            <div className="space-y-1.5 border-t border-[#EFEBE2] pt-3">
-              <label
-                htmlFor="field-security-key"
-                className="flex items-center gap-1.5 text-xs font-medium text-[#46443F]"
-              >
-                <KeyRound className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
-                <span>Geräte-Sicherheitsschlüssel (optional)</span>
-              </label>
-              <input
-                id="field-security-key"
-                type="password"
-                autoComplete="off"
-                value={tokenDraft}
-                onChange={(e) => setTokenDraft(e.target.value)}
-                placeholder="Nur nötig, wenn das Büro einen Schutzschlüssel aktiviert hat"
-                className="min-h-[46px] w-full rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3.5 text-sm text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
-              />
-              <p className="text-[11px] text-[#78746B]">
-                Bleibt ausschließlich während dieser Sitzung im Arbeitsspeicher und schützt die
-                Übertragung sensibler Aufnahmen.
-              </p>
             </div>
           </div>
 

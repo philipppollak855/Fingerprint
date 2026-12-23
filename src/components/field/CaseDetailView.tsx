@@ -8,6 +8,7 @@ import {
   Download,
   Eye,
   Loader2,
+  LogIn,
   Trash2,
 } from 'lucide-react';
 import type { FieldCase } from '../../field/types';
@@ -19,6 +20,10 @@ interface CaseDetailViewProps {
   fieldCase: FieldCase;
   syncProgress?: number;
   syncNotice?: string | null;
+  cloudUserEmail?: string | null;
+  cloudSigningIn?: boolean;
+  cloudAuthError?: string | null;
+  onCloudSignInAndSend?: () => void;
   onBack: () => void;
   onAddMoreFingers: () => void;
   onDeleteCapture: (captureId: string) => void;
@@ -30,6 +35,10 @@ export function CaseDetailView({
   fieldCase,
   syncProgress,
   syncNotice,
+  cloudUserEmail,
+  cloudSigningIn = false,
+  cloudAuthError,
+  onCloudSignInAndSend,
   onBack,
   onAddMoreFingers,
   onDeleteCapture,
@@ -116,6 +125,15 @@ export function CaseDetailView({
             </div>
           )}
 
+          {cloudAuthError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-[#E5C1BC] bg-[#FDF2F2] px-4 py-3 text-sm text-[#8A2220]"
+            >
+              {cloudAuthError}
+            </div>
+          )}
+
           {syncNotice && (
             <div
               role="status"
@@ -127,29 +145,51 @@ export function CaseDetailView({
 
           {/* Primary touch buttons (>= 56px) */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <button
-              type="button"
-              disabled={isSyncing || fieldCase.captures.length === 0}
-              onClick={onSendToOffice}
-              className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-semibold text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8]"
-            >
-              {isSyncing ? (
-                <>
-                  <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
-                  <span>Wird gesendet…</span>
-                </>
-              ) : fieldCase.syncStatus === 'synced' ? (
-                <>
-                  <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
-                  <span>Erneut ans Büro senden</span>
-                </>
-              ) : (
-                <>
-                  <CloudUpload className="h-5 w-5 shrink-0" aria-hidden="true" />
-                  <span>Ans Büro übergeben</span>
-                </>
-              )}
-            </button>
+            {!cloudUserEmail && onCloudSignInAndSend ? (
+              <button
+                type="button"
+                data-testid="detail-login-and-send-btn"
+                disabled={cloudSigningIn || isSyncing || fieldCase.captures.length === 0}
+                onClick={onCloudSignInAndSend}
+                className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-semibold text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8]"
+              >
+                {cloudSigningIn || isSyncing ? (
+                  <>
+                    <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                    <span>{cloudSigningIn ? 'Anmeldung läuft…' : 'Wird gesendet…'}</span>
+                  </>
+                ) : (
+                  <>
+                    <LogIn className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>Mit Google anmelden &amp; senden</span>
+                  </>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isSyncing || fieldCase.captures.length === 0}
+                onClick={onSendToOffice}
+                className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-semibold text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8]"
+              >
+                {isSyncing ? (
+                  <>
+                    <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                    <span>Wird gesendet…</span>
+                  </>
+                ) : fieldCase.syncStatus === 'synced' ? (
+                  <>
+                    <CheckCircle2 className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>Erneut ans Büro senden</span>
+                  </>
+                ) : (
+                  <>
+                    <CloudUpload className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    <span>Ans Büro übergeben</span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
