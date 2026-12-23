@@ -135,10 +135,10 @@ export function createContrastPreviewDataUrl(
       }
       sctx.drawImage(img, 0, 0, pw, ph);
 
-      // Evaluate actual ridge visibility on the centered fingertip oval at 280x350
+      // Evaluate actual ridge visibility on the centered fingertip oval at 360x450
       const evalCanvas = document.createElement('canvas');
-      evalCanvas.width = 280;
-      evalCanvas.height = 350;
+      evalCanvas.width = 360;
+      evalCanvas.height = 450;
       const ectx = evalCanvas.getContext('2d', { willReadFrequently: true })!;
       const targetAspect = evalCanvas.width / evalCanvas.height;
       const imgAspect = origW / Math.max(1, origH);
@@ -149,8 +149,8 @@ export function createContrastPreviewDataUrl(
       } else {
         baseH = origW / targetAspect;
       }
-      const roiW = baseW * 0.72;
-      const roiH = baseH * 0.72;
+      const roiW = baseW * 0.64;
+      const roiH = baseH * 0.64;
       ectx.drawImage(
         img,
         (origW - roiW) / 2,

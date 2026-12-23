@@ -655,8 +655,8 @@ export function CameraAssistantView({
     if (cameraMode === 'initializing') return;
 
     const analysisCanvas = document.createElement('canvas');
-    analysisCanvas.width = 280;
-    analysisCanvas.height = 350;
+    analysisCanvas.width = 360;
+    analysisCanvas.height = 450;
     analysisCanvasRef.current = analysisCanvas;
     const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -765,13 +765,14 @@ export function CameraAssistantView({
           const vw = video.videoWidth;
           const vh = video.videoHeight;
           const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
-          // Crop strictly the central oval zone (62% of viewport) at native camera pixels
+          // Crop strictly the central oval zone (56% of viewport) at high native camera pixels
+          // so crisp ridges remain clearly resolved even at comfortable 12-18cm focus distance
           const { sx, sy, sw, sh } = computeVideoCrop(
             vw,
             vh,
             analysisCanvas.width / analysisCanvas.height,
             digitalZoom,
-            0.62,
+            0.56,
           );
           analysisCtx.drawImage(
             video,
@@ -1047,13 +1048,13 @@ export function CameraAssistantView({
         </div>
       </header>
 
-      {/* TOP 1-LINE GUIDANCE BANNER (shows Freeze-Verify status while inspecting still frame) */}
-      <div className="relative z-20 flex flex-col items-center gap-2 px-4 pt-1">
+      {/* COMPACT 1-LINE GUIDANCE + SLIM SINGLE-ROW ICON CONTROLS */}
+      <div className="relative z-20 flex flex-col items-center gap-1.5 px-3 pt-0.5">
         <div
           role="status"
           aria-live="polite"
           data-testid="camera-guidance"
-          className={`rounded-full border px-4 py-2 text-center text-sm font-semibold shadow-md backdrop-blur-md transition-colors ${
+          className={`rounded-full border px-3 py-1 text-center text-xs font-semibold shadow-sm backdrop-blur-md transition-colors ${
             freezeStatus === 'verifying'
               ? 'border-white/50 bg-[#1F2421]/92 text-white'
               : freezeStatus === 'accepted'
@@ -1066,22 +1067,28 @@ export function CameraAssistantView({
           {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
         </div>
 
-        {/* Rear Lens, 3-Level Stillness Toggle & One-Tap Autofocus Controls */}
-        <div className="flex flex-wrap items-center justify-center gap-2">
+        {/* Ultra-compact single-row icon bar for Lens, 3-Level Stillness & Autofocus */}
+        <div
+          data-testid="camera-compact-toolbar"
+          className="inline-flex flex-nowrap items-center gap-1 rounded-full border border-white/15 bg-black/45 p-0.5 backdrop-blur-md"
+        >
           {cameraMode === 'live' && rearLenses.length > 1 && (
             <button
               type="button"
               onClick={() => void handleCycleRearLens()}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-colors hover:bg-black/80 active:scale-95"
+              title={
+                rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel ||
+                'Linse wechseln'
+              }
+              aria-label={`Linse wechseln (${
+                rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel || 'Kamera'
+              })`}
+              className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-semibold text-white/90 transition-colors hover:bg-white/15 active:scale-95 whitespace-nowrap"
             >
-              <SwitchCamera className="h-3.5 w-3.5 text-[#86EFAC]" aria-hidden="true" />
-              <span>
-                {rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel ||
-                  'Linse wechseln'}
-              </span>
-              <span className="text-[10px] text-white/65">
-                ({Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/
-                {rearLenses.length})
+              <SwitchCamera className="h-3.5 w-3.5 shrink-0 text-[#86EFAC]" aria-hidden="true" />
+              <span className="tabular-nums">
+                {Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/
+                {rearLenses.length}
               </span>
             </button>
           )}
@@ -1091,31 +1098,33 @@ export function CameraAssistantView({
             type="button"
             data-testid="camera-stillness-cycle-btn"
             onClick={handleCycleStillnessLevel}
+            title={`Ruhighalten: ${activeStillnessConfig.shortLabel} (Tippen zum Umschalten)`}
             aria-label={`Ruhighalten-Stufe umschalten, aktuell ${activeStillnessConfig.label}`}
-            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+            className={`inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-semibold transition-colors active:scale-95 whitespace-nowrap ${
               stillnessLevel === 'relaxed'
-                ? 'border-[#86EFAC]/55 bg-[#155E34]/75 text-white hover:bg-[#155E34]/90'
+                ? 'bg-[#155E34]/80 text-[#DCFCE7] hover:bg-[#155E34]'
                 : stillnessLevel === 'strict'
-                  ? 'border-[#FBBF24]/60 bg-[#784A0A]/80 text-white hover:bg-[#784A0A]/95'
-                  : 'border-white/25 bg-black/65 text-white hover:bg-black/80'
+                  ? 'bg-[#784A0A]/85 text-[#FEF3C7] hover:bg-[#784A0A]'
+                  : 'text-white/90 hover:bg-white/15'
             }`}
           >
             <Hand className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{activeStillnessConfig.label}</span>
+            <span>{activeStillnessConfig.shortLabel}</span>
           </button>
 
           {cameraMode === 'live' && autofocusSupported && (
             <button
               type="button"
               onClick={handleTapToFocus}
-              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+              title="Scharfstellen"
+              aria-label="Scharfstellen"
+              className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors active:scale-95 ${
                 focusPulseActive
-                  ? 'border-[#4ADE80]/70 bg-[#166534]/85 text-white'
-                  : 'border-white/20 bg-black/60 text-white/90 hover:bg-black/80'
+                  ? 'bg-[#166534]/90 text-[#86EFAC]'
+                  : 'text-white/90 hover:bg-white/15'
               }`}
             >
               <Focus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{focusPulseActive ? 'Fokussiert…' : 'Scharfstellen'}</span>
             </button>
           )}
         </div>

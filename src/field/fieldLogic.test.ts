@@ -450,6 +450,79 @@ test('analyzeOvalFrame strictly rejects side-lit textured plaster walls (Raufase
   assert.ok(res.sharpnessScore < 18, `Expected plaster wall score < 18, got ${res.sharpnessScore}`);
 });
 
+test('analyzeOvalFrame recognizes crisp fine ridges at farther distance and rejects too-close blurry ridges', () => {
+  const w = 360;
+  const h = 450;
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+
+  // 1. Farther-distance sharp finger: smaller in oval, fine 3.5px crisp ridges!
+  const farSharp = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x - cx) / (w * 0.17);
+      const ny = (y - cy) / (h * 0.24);
+      const p = (y * w + x) * 4;
+      if (nx * nx + ny * ny <= 1) {
+        const shading = -16 * nx;
+        const dist = Math.hypot((x - cx) * 1.1, (y - cy) * 0.9);
+        const ridge = Math.sin((dist * 2 * Math.PI) / 3.6) * 7.5;
+        farSharp[p] = Math.max(0, Math.min(255, Math.round(200 + shading + ridge * 0.5)));
+        farSharp[p + 1] = Math.max(0, Math.min(255, Math.round(145 + shading + ridge)));
+        farSharp[p + 2] = Math.max(0, Math.min(255, Math.round(130 + shading + ridge)));
+      } else {
+        farSharp[p] = 175;
+        farSharp[p + 1] = 160;
+        farSharp[p + 2] = 142;
+      }
+      farSharp[p + 3] = 255;
+    }
+  }
+
+  const farRes = analyzeOvalFrame({
+    rgba: farSharp,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+  assert.equal(
+    farRes.sharpnessOk,
+    true,
+    `Expected sharp farther finger to pass, got state=${farRes.state} score=${farRes.sharpnessScore} cov=${farRes.ridgeCoverage}`,
+  );
+  assert.equal(farRes.state, 'green');
+
+  // 2. Too-close blurry finger: fills entire oval with magnified 12px optically defocused waves
+  const closeBlurry = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = (y * w + x) * 4;
+      const dist = Math.hypot((x - cx) * 1.05, (y - cy) * 0.95);
+      // Wide 12px wave smoothed heavily by optical defocus (low Laplacian acutance)
+      const ridge = Math.sin((dist * 2 * Math.PI) / 12.5) * 8.0;
+      closeBlurry[p] = Math.max(0, Math.min(255, Math.round(196 + ridge * 0.5)));
+      closeBlurry[p + 1] = Math.max(0, Math.min(255, Math.round(145 + ridge)));
+      closeBlurry[p + 2] = Math.max(0, Math.min(255, Math.round(132 + ridge)));
+      closeBlurry[p + 3] = 255;
+    }
+  }
+
+  const closeRes = analyzeOvalFrame({
+    rgba: closeBlurry,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+  assert.equal(
+    closeRes.sharpnessOk,
+    false,
+    `Expected too-close blurry wide ridges to be rejected, got state=${closeRes.state} score=${closeRes.sharpnessScore} cov=${closeRes.ridgeCoverage}`,
+  );
+  assert.notEqual(closeRes.state, 'green');
+});
+
 
 
 

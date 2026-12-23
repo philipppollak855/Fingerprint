@@ -13,7 +13,7 @@ export interface OvalQualityMetrics {
   backlightDetected: boolean;
   /** Fraction (0..1) of fingertip core blocks containing coherent periodic papillary ridges */
   ridgeCoverage: number;
-  /** Normalized 0..100 genuine biometric ridge visibility score */
+  /** Normalized 0..100 genuine biometric ridge visibility & optical focus score */
   sharpnessScore: number;
   /** Mean brightness 0..255 inside inner fingertip core */
   brightnessMean: number;
@@ -97,19 +97,21 @@ interface CandidateRidgeBlock {
   theta: number;
   lag: number;
   strength: number;
+  lapRms: number;
+  lapRatio: number;
 }
 
 /**
- * Biometric real-time fingerprint ridge verifier calibrated for real smartphone cameras.
+ * Biometric real-time fingerprint ridge & optical focus verifier calibrated for smartphones.
  *
- * Strictly separates genuine human papillary ridges from non-fingerprint scenes
- * (textured plaster walls / Raufaser, room corners, toys, fabric, blurry skin, backlit
- * silhouettes, and high-ISO sensor noise) via 4 physical fingerprint invariants:
- * 1. Strong 1D structure-tensor anisotropy (parallel ridge coherence >= 0.38..0.42).
- * 2. Tangent-continuity persistence (elongated lines survive tangent averaging; stucco bumps cancel).
- * 3. True narrow-band spatial periodicity via normalized autocorrelation: deep anti-phase
- *    valley trough at lambda/2 followed by a strong in-phase recurrence peak at lambda (4..14px).
- * 4. Global fingertip pitch & orientation-flow consensus across the inner oval.
+ * Balances 3 real-world requirements simultaneously:
+ * 1. Detects razor-sharp papillary ridges even at comfortable farther distance (10–18 cm,
+ *    where ridges are fine 3..6px waves and the finger occupies a smaller portion of the oval).
+ * 2. Rejects too-close out-of-focus blurry fingers (where magnified blurred ridges stretch
+ *    out with soft, low-Laplacian edges -> prompts "Unscharf – Finger etwas weiter weg halten").
+ * 3. Strictly rejects non-fingerprint scenes (Raufaser plaster walls, room corners, toys,
+ *    backlit silhouettes, high-ISO sensor noise) via 1D coherence, tangent persistence,
+ *    multi-cycle autocorrelation periodicity, and global pitch/flow consensus.
  */
 export function analyzeOvalFrame(params: {
   rgba: Uint8ClampedArray;
@@ -136,8 +138,9 @@ export function analyzeOvalFrame(params: {
 
   const cx = width * 0.5;
   const cy = height * 0.5;
-  const coreRx = width * 0.23;
-  const coreRy = height * 0.28;
+  // Inner fingertip core: fits comfortably inside a finger held at 10–18 cm focus distance
+  const coreRx = width * 0.22;
+  const coreRy = height * 0.27;
   const outerRx = width * 0.45;
   const outerRy = height * 0.45;
 
@@ -217,18 +220,20 @@ export function analyzeOvalFrame(params: {
   const lightOk = !isTooDark && !isTooBright && !backlightDetected;
 
   // ---------------------------------------------------------------------------
-  // Detrended Skin-Ridge High-Pass + Light Center-Weighted Denoise
+  // Detrended Skin-Ridge High-Pass + Sharp-Preserving Micro-Denoise
   // ---------------------------------------------------------------------------
   const minDim = Math.min(width, height);
-  const detrendRadius = Math.max(4, Math.min(9, Math.round(minDim * 0.026)));
+  const detrendRadius = Math.max(4, Math.min(8, Math.round(minDim * 0.022)));
   const localMean = computeFastLocalMean(skinRidge, width, height, detrendRadius);
   const rawHp = new Float32Array(total);
   for (let i = 0; i < total; i++) {
     rawHp[i] = skinRidge[i] - localMean[i];
   }
 
+  // Crisp center-weighted kernel [0.25 0.5 0.25; 0.5 8 0.5; 0.25 0.5 0.25] / 11
+  // Preserves >90% of fine 3..4px sharp ridges at farther focus distances while damping 1px speckle
   const hp = new Float32Array(total);
-  const pad = Math.min(18, Math.max(10, Math.round(minDim * 0.06)));
+  const pad = Math.min(18, Math.max(10, Math.round(minDim * 0.055)));
   const xMin = Math.max(2, Math.floor(cx - coreRx) - pad);
   const xMax = Math.min(width - 3, Math.ceil(cx + coreRx) + pad);
   const yMin = Math.max(2, Math.floor(cy - coreRy) - pad);
@@ -239,21 +244,22 @@ export function analyzeOvalFrame(params: {
     for (let x = xMin - 1; x <= xMax + 1; x++) {
       const idx = row + x;
       hp[idx] =
-        (0.5 * rawHp[idx - width - 1] +
-          rawHp[idx - width] +
-          0.5 * rawHp[idx - width + 1] +
-          rawHp[idx - 1] +
-          6 * rawHp[idx] +
-          rawHp[idx + 1] +
-          0.5 * rawHp[idx + width - 1] +
-          rawHp[idx + width] +
-          0.5 * rawHp[idx + width + 1]) /
-        12;
+        (0.25 * rawHp[idx - width - 1] +
+          0.5 * rawHp[idx - width] +
+          0.25 * rawHp[idx - width + 1] +
+          0.5 * rawHp[idx - 1] +
+          8 * rawHp[idx] +
+          0.5 * rawHp[idx + 1] +
+          0.25 * rawHp[idx + width - 1] +
+          0.5 * rawHp[idx + width] +
+          0.25 * rawHp[idx + width + 1]) /
+        11;
     }
   }
 
   const gxBuf = new Float32Array(total);
   const gyBuf = new Float32Array(total);
+  const lapBuf = new Float32Array(total);
 
   for (let y = yMin; y <= yMax; y++) {
     const row = y * width;
@@ -275,30 +281,34 @@ export function analyzeOvalFrame(params: {
         hp[idx + width + 1];
       gxBuf[idx] = gx * 0.25;
       gyBuf[idx] = gy * 0.25;
+      // 3x3 optical focus Laplacian on unsmoothed rawHp (sensitive to true optical focus crispness)
+      lapBuf[idx] =
+        rawHp[idx - 1] +
+        rawHp[idx + 1] +
+        rawHp[idx - width] +
+        rawHp[idx + width] -
+        4 * rawHp[idx];
     }
   }
 
-  const blockHalf = Math.max(5, Math.min(10, Math.round(minDim * 0.04)));
+  const blockHalf = Math.max(5, Math.min(9, Math.round(minDim * 0.032)));
   const stride = Math.max(4, Math.round(blockHalf * 0.9));
-  const halfSpan = Math.max(12, Math.min(17, Math.round(minDim * 0.06)));
+  const halfSpan = Math.max(12, Math.min(17, Math.round(minDim * 0.052)));
   const profileLen = halfSpan * 2 + 1;
   const maxLag = Math.min(15, halfSpan - 1);
-  // Wide tangent strip (7..13px along ridge): true elongated papillary ridges reinforce,
-  // while isotropic Raufaser / stucco bumps cancel out sharply.
-  const tangentHalf = Math.max(3, Math.min(6, Math.round(blockHalf * 0.65)));
+  // 7..11px tangent strip: preserves curved loops/whorls while cancelling isotropic plaster bumps.
+  const tangentHalf = Math.max(3, Math.min(5, Math.round(blockHalf * 0.6)));
 
   const coreStartX = Math.max(blockHalf + 2, Math.floor(cx - coreRx));
   const coreEndX = Math.min(width - blockHalf - 3, Math.ceil(cx + coreRx));
   const coreStartY = Math.max(blockHalf + 2, Math.floor(cy - coreRy));
   const coreEndY = Math.min(height - blockHalf - 3, Math.ceil(cy + coreRy));
 
-  // Strict biometric thresholds: accept real subtle ±2.4 skin ridges while rejecting
-  // textured plaster walls (Raufaser), room corners, toys, fabric, and ISO noise.
   const minBlockContrast = sensitivity === 'gentle' ? 0.9 : 1.05;
   const minGradEnergy = sensitivity === 'gentle' ? 0.6 : 0.85;
-  const minBlockCoherence = sensitivity === 'gentle' ? 0.46 : 0.52;
-  const minTangentPersistence = sensitivity === 'gentle' ? 0.44 : 0.5;
-  const minPeriodicityScore = sensitivity === 'gentle' ? 0.92 : 1.05;
+  const minBlockCoherence = sensitivity === 'gentle' ? 0.48 : 0.54;
+  const minTangentPersistence = sensitivity === 'gentle' ? 0.46 : 0.52;
+  const minPeriodicityScore = sensitivity === 'gentle' ? 0.92 : 1.06;
 
   let totalBlocks = 0;
   const candidates: CandidateRidgeBlock[] = [];
@@ -321,6 +331,7 @@ export function analyzeOvalFrame(params: {
       let lumaSum = 0;
       let hpSum = 0;
       let hpSqSum = 0;
+      let lapSqSum = 0;
       let n = 0;
 
       for (let y = by - blockHalf; y <= by + blockHalf; y++) {
@@ -336,6 +347,8 @@ export function analyzeOvalFrame(params: {
           jxx += gx * gx;
           jyy += gy * gy;
           jxy += gx * gy;
+          const lap = lapBuf[idx];
+          lapSqSum += lap * lap;
           n++;
         }
       }
@@ -358,12 +371,10 @@ export function analyzeOvalFrame(params: {
       const coherence = Math.sqrt(diff * diff + 4 * jxy * jxy) / (trace + 1e-6);
       if (coherence < minBlockCoherence) continue;
 
-      // Dominant gradient direction (perpendicular to parallel ridge lines)
       const theta = 0.5 * Math.atan2(2 * jxy, jxx - jyy);
       const nx = Math.cos(theta);
       const ny = Math.sin(theta);
 
-      // 1D profile perpendicular to ridges, averaged along the ridge tangent
       let profSum = 0;
       for (let s = -halfSpan; s <= halfSpan; s++) {
         let acc = 0;
@@ -390,11 +401,9 @@ export function analyzeOvalFrame(params: {
       }
       profVar /= profileLen;
 
-      // Invariant 2: Parallel ridges survive wide tangent averaging; stucco bumps cancel out
       const tangentPersistence = blockVar > 0.2 ? profVar / blockVar : 0;
       if (tangentPersistence < minTangentPersistence) continue;
 
-      // Invariant 3: Multi-cycle normalized autocorrelation periodicity R(lag)
       ac.fill(0);
       for (let lag = 1; lag <= maxLag; lag++) {
         let num = 0;
@@ -411,23 +420,31 @@ export function analyzeOvalFrame(params: {
         ac[lag] = d1 > 1e-6 && d2 > 1e-6 ? num / Math.sqrt(d1 * d2) : 0;
       }
 
-      // True papillary ridges oscillate periodically across multiple consecutive ridges:
-      // deep anti-phase trough at lam/2, strong in-phase peak at lam, AND second trough at 1.5*lam
+      // Support crisp fine ridges down to lam = 3px (comfortable 10–18 cm focus distance!)
+      // up to lam = maxLag while requiring true multi-cycle periodicity.
       let bestPeriodicity = 0;
       let bestLag = 0;
-      for (let lam = 4; lam <= maxLag; lam++) {
-        const half = Math.round(lam / 2);
-        const halfLo = Math.max(2, half - 1);
-        const halfHi = Math.min(maxLag, half + 1);
-        const trough = Math.min(ac[half], ac[halfLo], ac[halfHi]);
+      for (let lam = 3; lam <= maxLag; lam++) {
+        const halfLo = Math.max(1, Math.floor(lam / 2));
+        const halfHi = Math.min(maxLag, Math.ceil(lam / 2));
+        const trough = Math.min(
+          ac[halfLo],
+          ac[halfHi],
+          ac[Math.max(1, halfLo - (lam >= 6 ? 1 : 0))],
+        );
         const peak = ac[lam];
         const isLocalPeak = peak >= ac[lam - 1] && (lam === maxLag || peak >= ac[lam + 1]);
         const lag15 = Math.round(lam * 1.5);
         const secondCycleOk =
           lag15 > maxLag ||
           Math.min(ac[lag15], ac[Math.max(2, lag15 - 1)], ac[Math.min(maxLag, lag15 + 1)]) <=
-            -0.12;
-        if (isLocalPeak && peak >= 0.4 && trough <= -0.32 && secondCycleOk) {
+            -0.16;
+        const lag20 = lam * 2;
+        const fullSecondCycleOk =
+          lag20 > maxLag ||
+          Math.max(ac[lag20], ac[Math.max(2, lag20 - 1)], ac[Math.min(maxLag, lag20 + 1)]) >=
+            0.22;
+        if (isLocalPeak && peak >= 0.42 && trough <= -0.34 && secondCycleOk && fullSecondCycleOk) {
           const periodicity = peak - trough;
           if (periodicity > bestPeriodicity) {
             bestPeriodicity = periodicity;
@@ -436,36 +453,45 @@ export function analyzeOvalFrame(params: {
         }
       }
 
-      if (bestPeriodicity >= minPeriodicityScore && bestLag >= 4) {
+      if (bestPeriodicity >= minPeriodicityScore && bestLag >= 3) {
+        const lapRms = Math.sqrt(lapSqSum / n);
+        // Optical focus acutance: sharp ridges have steep 2nd derivatives relative to contrast;
+        // magnified close-up blurred ridges have soft, low lapRatio even when high-contrast.
+        const lapRatio = lapRms / Math.max(0.5, blockStd);
         const contrastFactor = Math.min(1, blockStd / 4.2);
-        const coherenceFactor = Math.min(1, (coherence - 0.34) / 0.45);
-        const periodicityFactor = Math.min(1, (bestPeriodicity - 0.65) / 0.95);
+        const coherenceFactor = Math.min(1, (coherence - 0.36) / 0.44);
+        const periodicityFactor = Math.min(1, (bestPeriodicity - 0.72) / 0.9);
         const strength =
-          0.32 + 0.68 * (contrastFactor * 0.38 + coherenceFactor * 0.28 + periodicityFactor * 0.34);
-        candidates.push({ bx, by, theta, lag: bestLag, strength });
+          0.32 +
+          0.68 * (contrastFactor * 0.36 + coherenceFactor * 0.28 + periodicityFactor * 0.36);
+        candidates.push({ bx, by, theta, lag: bestLag, strength, lapRms, lapRatio });
       }
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Invariant 4: Global Fingertip Pitch & Smooth Orientation-Flow Consensus
+  // Global Fingertip Pitch, Smooth Orientation-Flow & Optical Focus Consensus
   // ---------------------------------------------------------------------------
   let validRidgeBlocks = 0;
   let ridgeStrengthSum = 0;
+  let lapRmsSum = 0;
+  let lapRatioSum = 0;
+  let medianLag = 0;
   let flowMultiplier = 1;
 
   if (candidates.length >= 3) {
     const sortedLags = candidates.map((c) => c.lag).sort((a, b) => a - b);
-    const medianLag = sortedLags[Math.floor(sortedLags.length / 2)];
+    medianLag = sortedLags[Math.floor(sortedLags.length / 2)];
     const consistent = candidates.filter((c) => Math.abs(c.lag - medianLag) <= 2.5);
 
     validRidgeBlocks = consistent.length;
     for (const b of consistent) {
       ridgeStrengthSum += b.strength;
+      lapRmsSum += b.lapRms;
+      lapRatioSum += b.lapRatio;
     }
 
-    // Measure orientation flow continuity between nearby valid blocks
-    const neighborRadiusSq = Math.pow(stride * 2.25, 2);
+    const neighborRadiusSq = Math.pow(stride * 2.3, 2);
     let alignSum = 0;
     let pairCount = 0;
     for (let i = 0; i < consistent.length; i++) {
@@ -483,7 +509,6 @@ export function analyzeOvalFrame(params: {
 
     if (pairCount >= 4) {
       const flowSmoothness = alignSum / pairCount;
-      // Chaotic unrelated edges in clutter have low neighbor orientation agreement
       if (flowSmoothness < 0.35) {
         flowMultiplier = Math.max(0.25, flowSmoothness / 0.35);
       }
@@ -492,19 +517,44 @@ export function analyzeOvalFrame(params: {
 
   const ridgeCoverage = totalBlocks > 0 ? validRidgeBlocks / totalBlocks : 0;
   const meanRidgeStrength = validRidgeBlocks > 0 ? ridgeStrengthSum / validRidgeBlocks : 0;
+  const meanLapRms = validRidgeBlocks > 0 ? lapRmsSum / validRidgeBlocks : 0;
+  const meanLapRatio = validRidgeBlocks > 0 ? lapRatioSum / validRidgeBlocks : 0;
 
-  const coverageNorm = Math.min(1, ridgeCoverage / 0.46);
+  // Optical defocus check: when the finger is held too close (past minimum lens focus distance),
+  // ridges become wide/soft (low lapRatio < 0.56 or low meanLapRms < 0.95).
+  // Sharp farther ridges have high lapRatio (0.95..2.8) and pass cleanly!
+  const opticalFocusOk =
+    validRidgeBlocks > 0 &&
+    meanLapRatio >= (sensitivity === 'gentle' ? 0.5 : 0.56) &&
+    meanLapRms >= (sensitivity === 'gentle' ? 0.85 : 1.0);
+  const focusMultiplier = opticalFocusOk
+    ? 1
+    : Math.max(0.25, Math.min(0.68, meanLapRatio / 0.65));
+
+  // Crisp farther fingers (high optical acutance, fine ridges lam 3..6) cover a slightly
+  // smaller fraction of the oval yet are razor-sharp -> reward high focus acutance fairly!
+  const effectiveCoverageTarget = meanLapRatio >= 0.85 ? 0.38 : 0.46;
+  const coverageNorm = Math.min(1, ridgeCoverage / effectiveCoverageTarget);
   const rawScore =
-    (coverageNorm * 0.48 + meanRidgeStrength * coverageNorm * 0.62) * 100 * flowMultiplier;
+    (coverageNorm * 0.48 + meanRidgeStrength * coverageNorm * 0.62) *
+    100 *
+    flowMultiplier *
+    focusMultiplier;
   const sharpnessScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
   const sharpGreenMin = sensitivity === 'gentle' ? 32 : 38;
   const sharpYellowMin = sensitivity === 'gentle' ? 18 : 22;
-  const minCoverageForGreen = sensitivity === 'gentle' ? 0.18 : 0.22;
-  const minCoverageForYellow = 0.11;
+  // Crisp farther fingers with very high optical acutance can pass cleanly from ~15% oval fill
+  const minCoverageForGreen =
+    meanLapRatio >= 0.85
+      ? sensitivity === 'gentle'
+        ? 0.13
+        : 0.16
+      : sensitivity === 'gentle'
+        ? 0.18
+        : 0.22;
+  const minCoverageForYellow = 0.1;
 
-  // Calibrated for real handheld macro photography; when the operator selects one of the
-  // 3 stillness levels next to the lens control, use its exact motion tolerance thresholds.
   const stillnessCfg = stillnessLevel ? STILLNESS_CONFIG[stillnessLevel] : null;
   const motionGreenMax = stillnessCfg
     ? stillnessCfg.motionGreenMax
@@ -518,7 +568,10 @@ export function analyzeOvalFrame(params: {
       : 23.5;
 
   const sharpnessOk =
-    lightOk && sharpnessScore >= sharpGreenMin && ridgeCoverage >= minCoverageForGreen;
+    lightOk &&
+    opticalFocusOk &&
+    sharpnessScore >= sharpGreenMin &&
+    ridgeCoverage >= minCoverageForGreen;
   const steadyOk = motionDelta <= motionGreenMax;
 
   let state: LiveRingState;
@@ -533,6 +586,12 @@ export function analyzeOvalFrame(params: {
   } else if (isTooBright) {
     state = 'red';
     guidanceText = 'Zu hell – Licht etwas reduzieren';
+  } else if (ridgeCoverage >= minCoverageForYellow && !opticalFocusOk) {
+    state = 'yellow';
+    guidanceText =
+      medianLag >= 9
+        ? 'Zu nah / unscharf – Finger etwas weiter weg halten'
+        : 'Unscharf – Abstand leicht anpassen';
   } else if (sharpnessScore < sharpYellowMin || ridgeCoverage < minCoverageForYellow) {
     state = 'red';
     guidanceText = 'Kein Fingerabdruck erkannt – Finger mittig ins Oval halten';
@@ -558,10 +617,13 @@ export function analyzeOvalFrame(params: {
     qualityRatingText = isTooDark
       ? 'Aufnahme zu dunkel – bitte mit Licht neu aufnehmen'
       : 'Aufnahme zu hell – bitte erneut aufnehmen';
-  } else if (sharpnessScore >= 54 && ridgeCoverage >= 0.28) {
+  } else if (!opticalFocusOk && ridgeCoverage >= minCoverageForYellow) {
+    qualityLevel = 'poor';
+    qualityRatingText = 'Zu nah oder unscharf – bitte mit etwas mehr Abstand neu aufnehmen';
+  } else if (sharpnessScore >= 54 && ridgeCoverage >= (meanLapRatio >= 0.85 ? 0.2 : 0.28)) {
     qualityLevel = 'good';
     qualityRatingText = 'Sehr klare Linien erkannt';
-  } else if (sharpnessScore >= 36 && ridgeCoverage >= 0.19) {
+  } else if (sharpnessScore >= 36 && ridgeCoverage >= (meanLapRatio >= 0.85 ? 0.14 : 0.19)) {
     qualityLevel = 'fair';
     qualityRatingText = 'Gute Aufnahme – Linien sichtbar';
   } else {

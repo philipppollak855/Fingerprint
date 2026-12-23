@@ -190,8 +190,8 @@ export interface FrozenShotVerificationResult {
 export function evaluateFrozenShot(
   input: FrozenShotVerificationInput,
 ): FrozenShotVerificationResult {
-  const minScore = input.sensitivity === 'gentle' ? 38 : 44;
-  const minCoverage = input.sensitivity === 'gentle' ? 0.18 : 0.21;
+  const minScore = input.sensitivity === 'gentle' ? 36 : 42;
+  const minCoverage = input.sensitivity === 'gentle' ? 0.13 : 0.16;
   const minNativeFocus = input.sensitivity === 'gentle' ? 22 : 26;
 
   const coverageOk = input.ridgeCoverage === undefined || input.ridgeCoverage >= minCoverage;
