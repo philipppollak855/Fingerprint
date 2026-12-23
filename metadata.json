@@ -1,0 +1,6 @@
+{
+  "name": "AbdruckAtelier",
+  "description": "Benutzerfreundliche Büroanwendung zur Verwaltung, Freistellung, Echtheitsprüfung, USB-Übergabe und Archivierung von Fingerabdrücken.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

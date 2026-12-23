@@ -1,0 +1,492 @@
+import { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Check,
+  CheckCircle2,
+  Download,
+  FileText,
+  FolderArchive,
+  FolderOpen,
+  HardDrive,
+  Image as ImageIcon,
+  Loader2,
+  Usb,
+} from 'lucide-react';
+import type { AdminSettings, CaseItem } from '../types';
+import {
+  buildUsbFolderName,
+  formatArchivePreviewPath,
+  formatCardFullName,
+  formatGermanDate,
+} from '../utils/caseLogic';
+import {
+  collectCaseExportFiles,
+  downloadHandoverZip,
+  isDirectoryPickerSupported,
+  writeArchiveToDrive,
+  writeHandoverToUsb,
+} from '../services/storageService';
+
+interface StepHandoverProps {
+  caseItem: CaseItem;
+  settings: AdminSettings;
+  onMarkHandoverState: (update: {
+    usbSaved?: boolean;
+    archiveSaved?: boolean;
+    completed?: boolean;
+  }) => void;
+  onBackToProcess: () => void;
+}
+
+export function StepHandover({
+  caseItem,
+  settings,
+  onMarkHandoverState,
+  onBackToProcess,
+}: StepHandoverProps) {
+  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>(() =>
+    settings.standardAttachments.filter((a) => a.enabledByDefault).map((a) => a.id),
+  );
+
+  const [usbBusy, setUsbBusy] = useState(false);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [zipBusy, setZipBusy] = useState(false);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [usbMessage, setUsbMessage] = useState<string | null>(null);
+  const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
+  const [zipMessage, setZipMessage] = useState<string | null>(null);
+
+  const { finishedFiles, originalFiles } = useMemo(
+    () => collectCaseExportFiles(caseItem),
+    [caseItem],
+  );
+
+  const selectedAttachments = useMemo(
+    () => settings.standardAttachments.filter((a) => selectedAttachmentIds.includes(a.id)),
+    [settings.standardAttachments, selectedAttachmentIds],
+  );
+
+  const usbFolderName = buildUsbFolderName(caseItem, settings.usbFolderPrefix);
+  const archivePreviewPath = formatArchivePreviewPath(settings.archivePathSyntax, caseItem);
+  const fsSupported = isDirectoryPickerSupported();
+
+  function toggleAttachment(id: string) {
+    setSelectedAttachmentIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }
+
+  async function handleWriteUsb() {
+    setFeedbackError(null);
+    setUsbBusy(true);
+    try {
+      const res = await writeHandoverToUsb({
+        caseItem,
+        settings,
+        selectedAttachments,
+      });
+      if (res.cancelled) return;
+      if (!res.ok) {
+        setFeedbackError(res.errorMessage || 'Speichern auf dem USB-Stick fehlgeschlagen.');
+        return;
+      }
+      setUsbMessage(
+        `${res.fileCount ?? 0} Dateien wurden in „${res.folderName}“ gespeichert.`,
+      );
+      onMarkHandoverState({ usbSaved: true, completed: true });
+    } finally {
+      setUsbBusy(false);
+    }
+  }
+
+  async function handleWriteArchive() {
+    setFeedbackError(null);
+    setArchiveBusy(true);
+    try {
+      const res = await writeArchiveToDrive({
+        caseItem,
+        settings,
+      });
+      if (res.cancelled) return;
+      if (!res.ok) {
+        setFeedbackError(res.errorMessage || 'Archivierung fehlgeschlagen.');
+        return;
+      }
+      setArchiveMessage(
+        `${res.fileCount ?? 0} Dateien geordnet unter „${res.folderName}“ abgelegt.`,
+      );
+      onMarkHandoverState({ archiveSaved: true, completed: true });
+    } finally {
+      setArchiveBusy(false);
+    }
+  }
+
+  async function handleDownloadZip() {
+    setFeedbackError(null);
+    setZipBusy(true);
+    try {
+      const res = await downloadHandoverZip({
+        caseItem,
+        settings,
+        selectedAttachments,
+      });
+      setZipMessage(`Paket „${res.zipFilename}“ (${res.fileCount} Dateien) wurde heruntergeladen.`);
+      onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
+    } catch {
+      setFeedbackError('Das Übergabe-Paket konnte nicht erstellt werden. Bitte erneut versuchen.');
+    } finally {
+      setZipBusy(false);
+    }
+  }
+
+  const isCompleted = caseItem.status === 'erledigt' || Boolean(caseItem.usbSaved);
+
+  return (
+    <section aria-labelledby="step-handover-heading" className="space-y-6">
+      <div>
+        <h2 id="step-handover-heading" className="text-2xl font-semibold text-[#23221F]">
+          3. Übergabe & sichere Ablage
+        </h2>
+        <p className="mt-1 text-[15px] text-[#5F5C55]">
+          Übertragen Sie die fertigen Dateien für{' '}
+          <strong className="font-medium text-[#23221F]">{formatCardFullName(caseItem)}</strong>{' '}
+          auf den Kunden-USB-Stick und legen Sie den Fall geordnet im Firmenarchiv ab.
+        </p>
+      </div>
+
+      {/* Reassuring green completion banner */}
+      {isCompleted && (
+        <div
+          role="status"
+          data-testid="handover-success-banner"
+          className="flex flex-col gap-3 rounded-2xl border border-[#B9DBC4] bg-[#ECF6EF] p-5 text-[#1F4B30] sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-3.5">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2E6B47] text-white">
+              <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <div>
+              <h3 className="text-base font-semibold text-[#1B422A]">
+                Übergabe erfolgreich vorbereitet – USB-Stick kann jetzt sicher entfernt werden
+              </h3>
+              <p className="mt-0.5 text-sm text-[#2F5B40]">
+                Der Fall wurde automatisch als <strong>Erledigt</strong> markiert
+                {caseItem.handoverCompletedAt
+                  ? ` (${formatGermanDate(caseItem.handoverCompletedAt)})`
+                  : ''}
+                .
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Error banner (e.g. if browser blocks directory picker in iframe) */}
+      {feedbackError && (
+        <div
+          role="alert"
+          className="flex items-start gap-3 rounded-2xl border border-[#E6C7BA] bg-[#FDF6F2] p-4 text-sm text-[#7C3A24]"
+        >
+          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#B45309]" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="font-medium">Direkter Ordnerzugriff nicht möglich</p>
+            <p className="text-xs leading-relaxed">{feedbackError}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Two main cards side by side */}
+      <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
+        {/* CARD 1: Customer USB Stick */}
+        <div className="flex flex-col justify-between rounded-2xl border border-[#E5E0D5] bg-white p-6">
+          <div className="space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#EDF3F0] text-[#355A4B]">
+                  <Usb className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-semibold text-[#23221F]">
+                    Inhalt für den Kunden (USB-Stick)
+                  </h3>
+                  <p className="text-xs text-[#78746B]">
+                    Fertige Fingerabdrücke inkl. gewählter Begleitdokumente
+                  </p>
+                </div>
+              </div>
+              {caseItem.usbSaved && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#E9F3EC] px-2 py-0.5 text-xs font-medium text-[#285A3A]">
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  Gespeichert
+                </span>
+              )}
+            </div>
+
+            {/* Live target USB path */}
+            <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-3">
+              <p className="text-[11px] font-medium text-[#78746B]">
+                Zielordner auf dem USB-Stick
+              </p>
+              <p
+                data-testid="usb-target-path"
+                className="mt-1 break-all font-mono text-xs font-medium text-[#23221F]"
+              >
+                USB-Stick / {usbFolderName} /
+              </p>
+            </div>
+
+            {/* Ready fingerprint files */}
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold text-[#5F5C55]">
+                Aufbereitete Fingerabdruck-Dateien ({finishedFiles.length})
+              </h4>
+              {finishedFiles.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-[#DFD9CC] px-3 py-4 text-xs text-[#78746B]">
+                  Noch keine fertig aufbereiteten Dateien vorhanden. Bitte gehen Sie kurz zu Schritt 2
+                  zurück und stellen Sie einen Abdruck frei.
+                </p>
+              ) : (
+                <ul className="divide-y divide-[#F0ECE3] rounded-xl border border-[#ECE7DC] bg-[#FCFBF9]">
+                  {finishedFiles.map((file) => (
+                    <li key={file.filename} className="flex items-center gap-3 px-3.5 py-2.5">
+                      <ImageIcon className="h-4 w-4 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-mono text-xs font-medium text-[#23221F]">
+                          {file.filename}
+                        </p>
+                        <p className="truncate text-[11px] text-[#78746B]">{file.description}</p>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {/* Standard attachments checkboxes */}
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold text-[#5F5C55]">
+                Zusätzliche Standard-Dateien beilegen
+              </h4>
+              {settings.standardAttachments.length === 0 ? (
+                <p className="text-xs text-[#78746B]">
+                  Keine Standard-Dateien in den Einstellungen hinterlegt.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  {settings.standardAttachments.map((att) => {
+                    const checked = selectedAttachmentIds.includes(att.id);
+                    return (
+                      <label
+                        key={att.id}
+                        className={`flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                          checked
+                            ? 'border-[#4A6B5D]/40 bg-[#F5F9F7]'
+                            : 'border-[#EAE5DA] bg-white hover:bg-[#FAF8F4]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleAttachment(att.id)}
+                          className="mt-0.5 h-4 w-4 rounded border-[#C6C0B4] accent-[#4A6B5D]"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <FileText className="h-3.5 w-3.5 shrink-0 text-[#8A7552]" aria-hidden="true" />
+                            <span className="truncate text-xs font-medium text-[#23221F]">
+                              {att.name}
+                            </span>
+                          </div>
+                          {att.description && (
+                            <p className="mt-0.5 text-[11px] text-[#78746B]">{att.description}</p>
+                          )}
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="mt-6 space-y-2 border-t border-[#EFEBE2] pt-5">
+            <button
+              type="button"
+              disabled={usbBusy || finishedFiles.length === 0}
+              onClick={handleWriteUsb}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-5 py-3 text-[15px] font-medium text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
+            >
+              {usbBusy ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>USB-Stick wird beschrieben…</span>
+                </>
+              ) : (
+                <>
+                  <Usb className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>USB-Stick auswählen & beschreiben</span>
+                </>
+              )}
+            </button>
+            {usbMessage && (
+              <p className="text-xs font-medium text-[#285A3A]">{usbMessage}</p>
+            )}
+          </div>
+        </div>
+
+        {/* CARD 2: Company Archive Drive */}
+        <div className="flex flex-col justify-between rounded-2xl border border-[#E5E0D5] bg-white p-6">
+          <div className="space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#F6F1E6] text-[#846636]">
+                  <HardDrive className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-semibold text-[#23221F]">
+                    Automatische Archivierung (Firmenlaufwerk)
+                  </h3>
+                  <p className="text-xs text-[#78746B]">
+                    Vollständige Ablage von Originalen und fertigen Dateien
+                  </p>
+                </div>
+              </div>
+              {caseItem.archiveSaved && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#E9F3EC] px-2 py-0.5 text-xs font-medium text-[#285A3A]">
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  Archiviert
+                </span>
+              )}
+            </div>
+
+            {/* Live Archive Path */}
+            <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-3">
+              <p className="text-[11px] font-medium text-[#78746B]">
+                Automatisch erzeugter Archiv-Pfad
+              </p>
+              <p
+                data-testid="archive-target-path"
+                className="mt-1 break-all font-mono text-xs font-medium text-[#23221F]"
+              >
+                {archivePreviewPath}
+              </p>
+            </div>
+
+            {/* Structured subfolder preview */}
+            <div className="space-y-3">
+              <h4 className="text-xs font-semibold text-[#5F5C55]">
+                Angelegte Unterordner im Archiv
+              </h4>
+
+              <div className="rounded-xl border border-[#ECE7DC] bg-[#FCFBF9] p-4 space-y-3">
+                <div className="flex items-start gap-3">
+                  <FolderOpen className="mt-0.5 h-4 w-4 shrink-0 text-[#846636]" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-mono text-xs font-semibold text-[#23221F]">01_Original</p>
+                    <p className="mt-0.5 text-xs text-[#6E6A61] tabular-nums">
+                      {originalFiles.length}{' '}
+                      {originalFiles.length === 1
+                        ? 'unveränderte Originalaufnahme aus dem Außendienst'
+                        : 'unveränderte Originalaufnahmen aus dem Außendienst'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="border-t border-[#EFEBE2] pt-3 flex items-start gap-3">
+                  <FolderArchive className="mt-0.5 h-4 w-4 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+                  <div className="min-w-0 flex-1">
+                    <p className="font-mono text-xs font-semibold text-[#23221F]">02_Fertig</p>
+                    <p className="mt-0.5 text-xs text-[#6E6A61] tabular-nums">
+                      {finishedFiles.length}{' '}
+                      {finishedFiles.length === 1
+                        ? 'fertig freigestellte Übergabedatei'
+                        : 'fertig freigestellte Übergabedateien (JPG, Transparent-PNG)'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-xs leading-relaxed text-[#78746B]">
+                Die Ordner-Syntax können Administratoren jederzeit über das Zahnrad-Symbol in den
+                Einstellungen anpassen.
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-6 space-y-2 border-t border-[#EFEBE2] pt-5">
+            <button
+              type="button"
+              disabled={archiveBusy || finishedFiles.length === 0}
+              onClick={handleWriteArchive}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#4A6B5D] bg-white px-5 py-3 text-[15px] font-medium text-[#2F4E40] transition-colors hover:bg-[#EDF3F0] disabled:cursor-not-allowed disabled:border-[#D5D0C5] disabled:text-[#A39E94]"
+            >
+              {archiveBusy ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Wird im Archiv abgelegt…</span>
+                </>
+              ) : (
+                <>
+                  <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Archiv-Laufwerk auswählen & ablegen</span>
+                </>
+              )}
+            </button>
+            {archiveMessage && (
+              <p className="text-xs font-medium text-[#285A3A]">{archiveMessage}</p>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Universal ZIP Fallback Bar */}
+      <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#E5E0D5] bg-[#FAF8F4] px-6 py-5 md:flex-row md:items-center">
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold text-[#23221F]">
+            Alternative: Komplettes Übergabe-Paket als ZIP herunterladen
+          </h3>
+          <p className="text-xs leading-relaxed text-[#6E6A61]">
+            {fsSupported
+              ? 'Erzeugt exakt dieselbe Ordnerstruktur für USB-Stick und Firmenarchiv in einer praktischen ZIP-Datei – hilfreich bei eingeschränkten Browser-Rechten.'
+              : 'Ihr aktueller Browser unterstützt keinen direkten Ordnerzugriff. Mit diesem Klick laden Sie beide fertigen Ordnerstrukturen gesammelt herunter.'}
+          </p>
+          {zipMessage && (
+            <p className="pt-1 text-xs font-medium text-[#285A3A]">{zipMessage}</p>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={zipBusy || finishedFiles.length === 0}
+          onClick={handleDownloadZip}
+          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-[#23221F] bg-[#23221F] px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-[#3A3833] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] whitespace-nowrap"
+        >
+          {zipBusy ? (
+            <>
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              <span>Paket wird erstellt…</span>
+            </>
+          ) : (
+            <>
+              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Übergabe-Paket als ZIP herunterladen</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {/* Back navigation */}
+      <div className="flex items-center justify-between pt-1">
+        <button
+          type="button"
+          onClick={onBackToProcess}
+          className="inline-flex items-center gap-2 rounded-xl border border-[#DFD9CC] bg-white px-4 py-2.5 text-sm font-medium text-[#46443F] transition-colors hover:bg-[#F5F2EB]"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          <span>Zurück zur Aufbereitung</span>
+        </button>
+      </div>
+    </section>
+  );
+}
