@@ -131,3 +131,48 @@ test('extractForensicRidges honors explicit Gemini Vision fingertip mask', () =>
   }
   assert.ok(centerNonZero > 250, `Expected crisp ridges inside explicit mask, got ${centerNonZero}`);
 });
+
+test('extractForensicRidges responds visibly to contrast and brightness fine-tuning controls', () => {
+  const width = 180;
+  const height = 220;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const v = Math.round(148 + Math.sin((x * 2 * Math.PI) / 7.0) * 14);
+      const p = (y * width + x) * 4;
+      rgba[p] = v;
+      rgba[p + 1] = v;
+      rgba[p + 2] = v;
+      rgba[p + 3] = 255;
+    }
+  }
+
+  const mask = { cx: 0.5, cy: 0.5, rx: 0.3, ry: 0.32, angleDeg: 0 };
+  const sumAlpha = (contrast: number, brightness: number) => {
+    const res = extractForensicRidges({
+      rgba,
+      width,
+      height,
+      fineTune: { ...DEFAULT_FINE_TUNE, contrast, brightness },
+      explicitMask: mask,
+    });
+    let sum = 0;
+    for (let i = 0; i < res.alpha.length; i++) sum += res.alpha[i];
+    return sum;
+  };
+
+  const lowContrast = sumAlpha(20, 52);
+  const highContrast = sumAlpha(90, 52);
+  assert.ok(
+    highContrast > lowContrast * 1.45,
+    `Expected contrast 90 (${highContrast}) to produce substantially fuller lines than contrast 20 (${lowContrast})`,
+  );
+
+  const darkValleys = sumAlpha(55, 20);
+  const openBrightValleys = sumAlpha(55, 85);
+  assert.ok(
+    darkValleys > openBrightValleys * 1.45,
+    `Expected brightness 85 (${openBrightValleys}) to open valleys noticeably compared to brightness 20 (${darkValleys})`,
+  );
+});
+

@@ -1,4 +1,5 @@
 import type { TriggerSensitivity } from './types';
+import { STILLNESS_CONFIG, type StillnessLevel } from './stillnessLevel';
 
 export type LiveRingState = 'red' | 'yellow' | 'green';
 export type CaptureQualityLevel = 'good' | 'fair' | 'poor';
@@ -108,8 +109,9 @@ export function analyzeOvalFrame(params: {
   height: number;
   prevLuma: Float32Array | null;
   sensitivity: TriggerSensitivity;
+  stillnessLevel?: StillnessLevel;
 }): OvalQualityMetrics {
-  const { rgba, width, height, prevLuma, sensitivity } = params;
+  const { rgba, width, height, prevLuma, sensitivity, stillnessLevel } = params;
   const total = width * height;
   const lumaFrame = new Float32Array(total);
   const skinRidge = new Float32Array(total);
@@ -418,10 +420,19 @@ export function analyzeOvalFrame(params: {
   const sharpGreenMin = sensitivity === 'gentle' ? 22 : 28;
   const sharpYellowMin = sensitivity === 'gentle' ? 12 : 15;
   const minCoverageForGreen = sensitivity === 'gentle' ? 0.13 : 0.17;
-  // Calibrated for real handheld macro photography (small natural hand tremor & breathing
-  // shift high-contrast ridges slightly; auto-freeze then verifies true frame sharpness)
-  const motionGreenMax = sensitivity === 'gentle' ? 19.5 : 15.5;
-  const motionYellowMax = sensitivity === 'gentle' ? 28.0 : 23.5;
+  // Calibrated for real handheld macro photography; when the operator selects one of the
+  // 3 stillness levels next to the lens control, use its exact motion tolerance thresholds.
+  const stillnessCfg = stillnessLevel ? STILLNESS_CONFIG[stillnessLevel] : null;
+  const motionGreenMax = stillnessCfg
+    ? stillnessCfg.motionGreenMax
+    : sensitivity === 'gentle'
+      ? 19.5
+      : 15.5;
+  const motionYellowMax = stillnessCfg
+    ? stillnessCfg.motionYellowMax
+    : sensitivity === 'gentle'
+      ? 28.0
+      : 23.5;
 
   const sharpnessOk =
     lightOk && sharpnessScore >= sharpGreenMin && ridgeCoverage >= minCoverageForGreen;

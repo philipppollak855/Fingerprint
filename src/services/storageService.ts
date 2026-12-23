@@ -31,6 +31,23 @@ const KEY_SETTINGS = 'admin_settings_v1';
 const KEY_DELETED_IDS = 'deleted_case_ids_v1';
 const LS_SETTINGS_BACKUP = 'abdruckatelier_settings_meta_v1';
 const LS_DELETED_IDS_BACKUP = 'abdruckatelier_deleted_cases_v1';
+const LS_INCLUDE_ORIGINALS_KEY = 'abdruckatelier_include_originals_v1';
+
+export function loadIncludeOriginalsPreference(): boolean {
+  try {
+    return localStorage.getItem(LS_INCLUDE_ORIGINALS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function saveIncludeOriginalsPreference(include: boolean): void {
+  try {
+    localStorage.setItem(LS_INCLUDE_ORIGINALS_KEY, include ? '1' : '0');
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface DirectoryHandleLike {
   name: string;
@@ -296,6 +313,25 @@ export function collectCaseExportFiles(
   return { finishedFiles, originalFiles };
 }
 
+/**
+ * Resolves the exact list of image files to place in a customer handover folder / USB / share
+ * package, optionally appending the unmodified original photo(s) alongside the chosen templates.
+ */
+export function selectExportFilesForHandover(
+  caseItem: CaseItem,
+  selectedFileIds?: string[],
+  includeOriginals = false,
+): GeneratedExportFile[] {
+  const { finishedFiles, originalFiles } = collectCaseExportFiles(caseItem, selectedFileIds);
+  if (!includeOriginals) return finishedFiles;
+  const activePhotoIds = new Set(finishedFiles.map((f) => f.photoId));
+  const matchingOriginals =
+    activePhotoIds.size > 0
+      ? originalFiles.filter((orig) => activePhotoIds.has(orig.photoId))
+      : originalFiles;
+  return [...finishedFiles, ...matchingOriginals];
+}
+
 async function writeFileToDir(
   dirHandle: DirectoryHandleLike,
   filename: string,
@@ -324,6 +360,7 @@ export async function writeHandoverToUsb(params: {
   settings: AdminSettings;
   selectedAttachments: StandardAttachment[];
   selectedFileIds?: string[];
+  includeOriginals?: boolean;
 }): Promise<FilesystemActionResult> {
   if (!isDirectoryPickerSupported() || !window.showDirectoryPicker) {
     return {
@@ -342,10 +379,14 @@ export async function writeHandoverToUsb(params: {
     const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
     const targetDir = await rootHandle.getDirectoryHandle(folderName, { create: true });
 
-    const { finishedFiles } = collectCaseExportFiles(params.caseItem, params.selectedFileIds);
+    const handoverFiles = selectExportFilesForHandover(
+      params.caseItem,
+      params.selectedFileIds,
+      Boolean(params.includeOriginals),
+    );
     let written = 0;
 
-    for (const file of finishedFiles) {
+    for (const file of handoverFiles) {
       await writeFileToDir(targetDir, file.filename, dataUrlToBlob(file.dataUrl));
       written++;
     }
@@ -447,11 +488,17 @@ export async function downloadHandoverZip(params: {
   settings: AdminSettings;
   selectedAttachments: StandardAttachment[];
   selectedFileIds?: string[];
+  includeOriginals?: boolean;
 }): Promise<{ ok: boolean; zipFilename: string; fileCount: number }> {
   const zip = new JSZip();
   const { finishedFiles, originalFiles } = collectCaseExportFiles(
     params.caseItem,
     params.selectedFileIds,
+  );
+  const usbHandoverFiles = selectExportFilesForHandover(
+    params.caseItem,
+    params.selectedFileIds,
+    Boolean(params.includeOriginals),
   );
 
   const usbFolderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
@@ -459,7 +506,7 @@ export async function downloadHandoverZip(params: {
 
   let fileCount = 0;
   if (usbFolder) {
-    for (const file of finishedFiles) {
+    for (const file of usbHandoverFiles) {
       usbFolder.file(file.filename, dataUrlToBlob(file.dataUrl));
       fileCount++;
     }
@@ -512,13 +559,18 @@ export async function downloadHandoverZip(params: {
 export async function shareOrDownloadSelectedFiles(params: {
   caseItem: CaseItem;
   selectedFileIds?: string[];
+  includeOriginals?: boolean;
 }): Promise<{ ok: boolean; method: 'share' | 'download'; fileCount: number; cancelled?: boolean }> {
-  const { finishedFiles } = collectCaseExportFiles(params.caseItem, params.selectedFileIds);
-  if (finishedFiles.length === 0) {
+  const filesToShare = selectExportFilesForHandover(
+    params.caseItem,
+    params.selectedFileIds,
+    Boolean(params.includeOriginals),
+  );
+  if (filesToShare.length === 0) {
     return { ok: false, method: 'download', fileCount: 0 };
   }
 
-  const shareFiles = finishedFiles.map((f) => {
+  const shareFiles = filesToShare.map((f) => {
     const blob = dataUrlToBlob(f.dataUrl);
     return new File([blob], f.filename, { type: blob.type || 'image/png' });
   });
@@ -543,7 +595,7 @@ export async function shareOrDownloadSelectedFiles(params: {
     }
   }
 
-  for (const file of finishedFiles) {
+  for (const file of filesToShare) {
     const blob = dataUrlToBlob(file.dataUrl);
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -555,7 +607,7 @@ export async function shareOrDownloadSelectedFiles(params: {
     setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
-  return { ok: true, method: 'download', fileCount: finishedFiles.length };
+  return { ok: true, method: 'download', fileCount: filesToShare.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -625,12 +677,17 @@ export async function writeHandoverToLocalBackendUsb(params: {
   settings: AdminSettings;
   selectedAttachments: StandardAttachment[];
   selectedFileIds?: string[];
+  includeOriginals?: boolean;
 }): Promise<FilesystemActionResult> {
   try {
     const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
-    const { finishedFiles } = collectCaseExportFiles(params.caseItem, params.selectedFileIds);
+    const handoverFiles = selectExportFilesForHandover(
+      params.caseItem,
+      params.selectedFileIds,
+      Boolean(params.includeOriginals),
+    );
     const files = [
-      ...finishedFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
+      ...handoverFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
       ...params.selectedAttachments.map((att) => ({ filename: att.name, dataUrl: att.dataUrl })),
     ];
 

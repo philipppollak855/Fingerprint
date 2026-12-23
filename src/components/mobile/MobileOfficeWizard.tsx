@@ -56,6 +56,8 @@ import { requestAutomaticExtraction } from '../../services/geminiService';
 import {
   collectCaseExportFiles,
   downloadHandoverZip,
+  loadIncludeOriginalsPreference,
+  saveIncludeOriginalsPreference,
   shareOrDownloadSelectedFiles,
   writeArchiveToDrive,
   writeHandoverToUsb,
@@ -161,6 +163,9 @@ export function MobileOfficeWizard({
   // Step 4 state
   const [variantIdx, setVariantIdx] = useState(0);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [includeOriginals, setIncludeOriginals] = useState<boolean>(() =>
+    loadIncludeOriginalsPreference(),
+  );
   const [exportBusy, setExportBusy] = useState<'usb' | 'archive' | 'share' | 'zip' | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [caseMenuOpen, setCaseMenuOpen] = useState(false);
@@ -194,11 +199,42 @@ export function MobileOfficeWizard({
   const activeProcessPhoto =
     workingPhotos.find((p) => p.id === currentPhoto?.id) ?? workingPhotos[0] ?? null;
 
-  const selectedTemplates = getPhotoSelectedTemplates(activeProcessPhoto);
-  const previewTemplate: StyleTemplateId =
-    activeProcessPhoto?.templateId && selectedTemplates.includes(activeProcessPhoto.templateId)
+  // Local immediate state for Step 3 so tapping templates or dragging sliders NEVER flickers
+  // or snaps back to 'classic-white' during async renders or cloud sync updates.
+  const [localSelectedTemplates, setLocalSelectedTemplates] = useState<StyleTemplateId[]>(() =>
+    getPhotoSelectedTemplates(activeProcessPhoto),
+  );
+  const [localPreviewTemplate, setLocalPreviewTemplate] = useState<StyleTemplateId>(() => {
+    const list = getPhotoSelectedTemplates(activeProcessPhoto);
+    return activeProcessPhoto?.templateId && list.includes(activeProcessPhoto.templateId)
       ? activeProcessPhoto.templateId
-      : selectedTemplates[0] ?? 'classic-white';
+      : list[0] ?? 'classic-white';
+  });
+  const [localFineTune, setLocalFineTune] = useState<FineTuneSettings>(() =>
+    activeProcessPhoto?.fineTune ? { ...activeProcessPhoto.fineTune } : { ...DEFAULT_FINE_TUNE },
+  );
+
+  // Resync local Step 3 controls ONLY when switching to a different photo ID
+  const syncedPhotoIdRef = useRef<string | null>(activeProcessPhoto?.id ?? null);
+  useEffect(() => {
+    const nextId = activeProcessPhoto?.id ?? null;
+    if (nextId !== syncedPhotoIdRef.current) {
+      syncedPhotoIdRef.current = nextId;
+      const list = getPhotoSelectedTemplates(activeProcessPhoto);
+      setLocalSelectedTemplates(list);
+      setLocalPreviewTemplate(
+        activeProcessPhoto?.templateId && list.includes(activeProcessPhoto.templateId)
+          ? activeProcessPhoto.templateId
+          : list[0] ?? 'classic-white',
+      );
+      setLocalFineTune(
+        activeProcessPhoto?.fineTune ? { ...activeProcessPhoto.fineTune } : { ...DEFAULT_FINE_TUNE },
+      );
+    }
+  }, [activeProcessPhoto]);
+
+  const selectedTemplates = localSelectedTemplates;
+  const previewTemplate = localPreviewTemplate;
 
   const fullName = selectedCase ? formatCardFullName(selectedCase) : '';
 
@@ -298,12 +334,14 @@ export function MobileOfficeWizard({
     if (!activeProcessPhoto) return;
     const nextList = toggleTemplateSelection(selectedTemplates, tplId);
     const nextPreview = resolvePreviewTemplate(nextList, previewTemplate, tplId);
+    setLocalSelectedTemplates(nextList);
+    setLocalPreviewTemplate(nextPreview);
     if (nextPreview === 'memorial-card') setViewerMode('result');
     await renderPhotoOutputs(
       activeProcessPhoto,
       nextPreview,
       nextList,
-      activeProcessPhoto.fineTune,
+      localFineTune,
       activeProcessPhoto.processedMode || 'local',
     );
   }
@@ -313,12 +351,14 @@ export function MobileOfficeWizard({
     const allOn = selectedTemplates.length === ALL_STYLE_TEMPLATE_IDS.length;
     const nextList: StyleTemplateId[] = allOn ? [previewTemplate] : [...ALL_STYLE_TEMPLATE_IDS];
     const nextPreview: StyleTemplateId = allOn ? previewTemplate : 'memorial-card';
+    setLocalSelectedTemplates(nextList);
+    setLocalPreviewTemplate(nextPreview);
     if (nextPreview === 'memorial-card') setViewerMode('result');
     await renderPhotoOutputs(
       activeProcessPhoto,
       nextPreview,
       nextList,
-      activeProcessPhoto.fineTune,
+      localFineTune,
       activeProcessPhoto.processedMode || 'local',
     );
   }
@@ -391,6 +431,7 @@ export function MobileOfficeWizard({
         const res = await shareOrDownloadSelectedFiles({
           caseItem: selectedCase,
           selectedFileIds,
+          includeOriginals,
         });
         if (!res.cancelled && res.ok) {
           setExportNotice(`${res.fileCount} Dateien übertragen.`);
@@ -402,6 +443,7 @@ export function MobileOfficeWizard({
           settings,
           selectedAttachments: defaultAttachments,
           selectedFileIds,
+          includeOriginals,
         });
         setExportNotice(`ZIP (${res.fileCount} Dateien) gespeichert.`);
         onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
@@ -411,18 +453,19 @@ export function MobileOfficeWizard({
           settings,
           selectedAttachments: defaultAttachments,
           selectedFileIds,
+          includeOriginals,
         });
         if (!res.cancelled) {
           if (res.ok) {
             setExportNotice(`${res.fileCount ?? 0} Dateien auf USB-Stick gespeichert.`);
             onMarkHandoverState({ usbSaved: true, completed: true });
           } else {
-            // Friendly mobile fallback to ZIP if OS directory picker isn't supported on mobile
             const zip = await downloadHandoverZip({
               caseItem: selectedCase,
               settings,
               selectedAttachments: defaultAttachments,
               selectedFileIds,
+              includeOriginals,
             });
             setExportNotice(`USB-Ordner als ZIP (${zip.fileCount} Dateien) geladen.`);
             onMarkHandoverState({ usbSaved: true, completed: true });
@@ -444,6 +487,7 @@ export function MobileOfficeWizard({
               settings,
               selectedAttachments: defaultAttachments,
               selectedFileIds,
+              includeOriginals,
             });
             setExportNotice(`Archiv-Paket (${zip.fileCount} Dateien) als ZIP geladen.`);
             onMarkHandoverState({ archiveSaved: true, completed: true });
@@ -1023,21 +1067,47 @@ export function MobileOfficeWizard({
         {/* STEP 3: ALL GENERATED TEMPLATES + SELECTIVE EXPORT (ZERO SCROLL) */}
         {step === 3 && selectedCase && (
           <div className="flex min-h-0 flex-1 flex-col gap-2">
-            {/* Selection summary bar */}
-            <div className="flex shrink-0 items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-[#23221F] tabular-nums">
-                {chosenFinishedFiles.length} von {allFinishedFiles.length} Vorlagen gewählt
+            {/* Selection summary bar + optional Original image toggle */}
+            <div className="flex shrink-0 items-center justify-between gap-1.5">
+              <p className="truncate text-xs font-semibold text-[#23221F] tabular-nums">
+                {chosenFinishedFiles.length} / {allFinishedFiles.length} Vorlagen
               </p>
-              <button
-                type="button"
-                data-testid="mobile-handover-toggle-all"
-                onClick={() =>
-                  setSelectedFileIds(allExportSelected ? [] : allFinishedFiles.map((f) => f.id))
-                }
-                className="rounded-lg border border-[#D8D1C3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#2E5040]"
-              >
-                {allExportSelected ? 'Keine' : 'Alle wählen'}
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={includeOriginals}
+                  data-testid="mobile-include-originals-toggle"
+                  onClick={() => {
+                    const next = !includeOriginals;
+                    setIncludeOriginals(next);
+                    saveIncludeOriginalsPreference(next);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                    includeOriginals
+                      ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#233E33]'
+                      : 'border-[#D8D1C3] bg-white text-[#5F5C55]'
+                  }`}
+                >
+                  <Check
+                    className={`h-3 w-3 stroke-[2.75] ${
+                      includeOriginals ? 'text-[#4A6B5D]' : 'text-transparent'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>+ Original</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="mobile-handover-toggle-all"
+                  onClick={() =>
+                    setSelectedFileIds(allExportSelected ? [] : allFinishedFiles.map((f) => f.id))
+                  }
+                  className="rounded-lg border border-[#D8D1C3] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#2E5040] whitespace-nowrap"
+                >
+                  {allExportSelected ? 'Keine' : 'Alle'}
+                </button>
+              </div>
             </div>
 
             {/* Interactive preview carousel of all generated templates on the case */}
@@ -1262,28 +1332,50 @@ export function MobileOfficeWizard({
         )}
       </footer>
 
-      {/* Bottom Sheet for Fine-Tuning Sliders (keeps Step 3 zero-scroll!) */}
+      {/* Compact Live-Preview Fine-Tuning Drawer (keeps fingerprint visible above while sliding!) */}
       {fineTuneSheetOpen && activeProcessPhoto && (
         <div
           role="dialog"
-          aria-modal="true"
+          aria-modal="false"
           aria-label="Feinjustierung"
-          className="fixed inset-0 z-50 flex items-end bg-black/40 backdrop-blur-[1px]"
-          onClick={() => setFineTuneSheetOpen(false)}
+          className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col justify-end"
         >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full rounded-t-3xl bg-white p-5 pb-6 shadow-xl space-y-4"
-          >
+          <div className="pointer-events-auto w-full rounded-t-3xl border-t border-[#DED8CB] bg-white/97 px-4 pt-3.5 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-12px_32px_rgba(0,0,0,0.14)] backdrop-blur-md space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-[#23221F]">Feinjustierung</h3>
-              <button
-                type="button"
-                onClick={() => setFineTuneSheetOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-xl text-[#5F5C55] hover:bg-[#F2EFE8]"
-              >
-                <X className="h-5 w-5" aria-hidden="true" />
-              </button>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-[#23221F]">Feinjustierung</h3>
+                {renderBusy && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4A6B5D]" aria-hidden="true" />
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextTune = { ...DEFAULT_FINE_TUNE };
+                    setLocalFineTune(nextTune);
+                    onUpdatePhoto(activeProcessPhoto.id, (p) => ({ ...p, fineTune: nextTune }));
+                    void renderPhotoOutputs(
+                      activeProcessPhoto,
+                      previewTemplate,
+                      selectedTemplates,
+                      nextTune,
+                      activeProcessPhoto.processedMode || 'local',
+                    );
+                  }}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 text-[11px] font-medium text-[#5F5C55]"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  <span>Standard</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFineTuneSheetOpen(false)}
+                  className="h-8 rounded-lg bg-[#4A6B5D] px-3.5 text-xs font-semibold text-white"
+                >
+                  Fertig
+                </button>
+              </div>
             </div>
 
             {(
@@ -1293,24 +1385,32 @@ export function MobileOfficeWizard({
                 { key: 'edgeSoftness', label: 'Rand-Weichzeichnung', min: 0, max: 80 },
               ] as const
             ).map((slider) => (
-              <div key={slider.key} className="space-y-1">
+              <div key={slider.key} className="space-y-0.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-medium text-[#3A3833]">{slider.label}</span>
-                  <span className="text-[#78746B] tabular-nums">
-                    {activeProcessPhoto.fineTune[slider.key]} %
+                  <span className="font-semibold text-[#4A6B5D] tabular-nums">
+                    {localFineTune[slider.key]} %
                   </span>
                 </div>
                 <input
                   type="range"
+                  data-testid={`mobile-finetune-${slider.key}`}
                   min={slider.min}
                   max={slider.max}
-                  value={activeProcessPhoto.fineTune[slider.key]}
+                  value={localFineTune[slider.key]}
                   onChange={(e) => {
-                    const nextTune = {
-                      ...activeProcessPhoto.fineTune,
-                      [slider.key]: Number(e.target.value),
+                    const val = Number(e.target.value);
+                    const nextTune: FineTuneSettings = {
+                      ...localFineTune,
+                      [slider.key]: val,
                     };
-                    onUpdatePhoto(activeProcessPhoto.id, (p) => ({ ...p, fineTune: nextTune }));
+                    setLocalFineTune(nextTune);
+                    onUpdatePhoto(activeProcessPhoto.id, (p) => ({
+                      ...p,
+                      fineTune: nextTune,
+                      templateId: previewTemplate,
+                      selectedTemplates,
+                    }));
                     void renderPhotoOutputs(
                       activeProcessPhoto,
                       previewTemplate,
@@ -1323,34 +1423,6 @@ export function MobileOfficeWizard({
                 />
               </div>
             ))}
-
-            <div className="flex items-center justify-between pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  const nextTune = { ...DEFAULT_FINE_TUNE };
-                  onUpdatePhoto(activeProcessPhoto.id, (p) => ({ ...p, fineTune: nextTune }));
-                  void renderPhotoOutputs(
-                    activeProcessPhoto,
-                    previewTemplate,
-                    selectedTemplates,
-                    nextTune,
-                    activeProcessPhoto.processedMode || 'local',
-                  );
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5F5C55]"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Standard</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setFineTuneSheetOpen(false)}
-                className="h-10 rounded-xl bg-[#4A6B5D] px-5 text-xs font-semibold text-white"
-              >
-                Fertig
-              </button>
-            </div>
           </div>
         </div>
       )}

@@ -7,6 +7,7 @@ import {
   Flashlight,
   FlashlightOff,
   Focus,
+  Hand,
   ImagePlus,
   Pause,
   Play,
@@ -30,7 +31,18 @@ import {
   selectInitialRearLens,
   type RearLensOption,
 } from '../../field/lensSelector';
-import { evaluateFrozenShot, updateHoldTimer } from '../../field/freezeVerify';
+import {
+  evaluateFrozenShot,
+  measureNativeFocusSharpness,
+  updateHoldTimer,
+} from '../../field/freezeVerify';
+import {
+  cycleStillnessLevel,
+  loadPreferredStillnessLevel,
+  savePreferredStillnessLevel,
+  STILLNESS_CONFIG,
+  type StillnessLevel,
+} from '../../field/stillnessLevel';
 import type { FingerprintPattern } from '../../utils/fingerprintGenerator';
 
 export interface RawCapturedShot {
@@ -52,8 +64,6 @@ interface CameraAssistantViewProps {
 }
 
 const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
-const HOLD_DURATION_MS = 180;
-const TREMOR_GRACE_MS = 420;
 const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with near-zero latency
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
@@ -85,6 +95,9 @@ export function CameraAssistantView({
   const [lineMode, setLineMode] = useState(false);
   const [lineContrast, setLineContrast] = useState(65);
   const [autoTriggerEnabled, setAutoTriggerEnabled] = useState(true);
+  const [stillnessLevel, setStillnessLevel] = useState<StillnessLevel>(() =>
+    loadPreferredStillnessLevel(),
+  );
   const [demoCondition, setDemoCondition] = useState<DemoCameraCondition>('optimal');
 
   const [ringState, setRingState] = useState<LiveRingState>('red');
@@ -122,6 +135,7 @@ export function CameraAssistantView({
   const zoomRef = useRef<number>(ZOOM_STEPS[zoomIndex]);
   const torchRef = useRef(torchOn);
   const autoTriggerRef = useRef(autoTriggerEnabled);
+  const stillnessLevelRef = useRef<StillnessLevel>(stillnessLevel);
   const sensitivityRef = useRef(sensitivity);
   const demoConditionRef = useRef(demoCondition);
   const onCapturedRef = useRef(onCaptured);
@@ -131,11 +145,24 @@ export function CameraAssistantView({
   zoomRef.current = ZOOM_STEPS[zoomIndex];
   torchRef.current = torchOn;
   autoTriggerRef.current = autoTriggerEnabled;
+  stillnessLevelRef.current = stillnessLevel;
   sensitivityRef.current = sensitivity;
   demoConditionRef.current = demoCondition;
   onCapturedRef.current = onCaptured;
 
   const currentZoom = ZOOM_STEPS[zoomIndex];
+  const activeStillnessConfig = STILLNESS_CONFIG[stillnessLevel];
+
+  const handleCycleStillnessLevel = useCallback(() => {
+    setStillnessLevel((prev) => {
+      const next = cycleStillnessLevel(prev);
+      savePreferredStillnessLevel(next);
+      return next;
+    });
+    greenSinceRef.current = null;
+    lastGreenAtRef.current = null;
+    setHoldProgress(0);
+  }, []);
 
   const pulseAutofocus = useCallback(() => {
     setFocusPulseActive(true);
@@ -223,12 +250,15 @@ export function CameraAssistantView({
         // Freeze the exact captured still visibly in the viewfinder while checking sharpness
         setFrozenFrameDataUrl(originalDataUrl);
 
-        // Evaluate sharpness on the EXACT frozen still frame (center oval 280x350)
+        // Evaluate sharpness on the EXACT frozen still frame:
+        // (1) 320x400 center oval papillary ridge analysis, AND
+        // (2) 1:1 unscaled native-pixel center crop so downscaling cannot disguise optical/motion blur.
         let evalMetrics: ReturnType<typeof analyzeOvalFrame> | null = null;
+        let nativeSharpnessScore: number | undefined = undefined;
         if (snapshotCanvas) {
           const evalCanvas = document.createElement('canvas');
-          evalCanvas.width = 280;
-          evalCanvas.height = 350;
+          evalCanvas.width = 320;
+          evalCanvas.height = 400;
           const ectx = evalCanvas.getContext('2d', { willReadFrequently: true });
           if (ectx) {
             const targetAspect = evalCanvas.width / evalCanvas.height;
@@ -260,7 +290,38 @@ export function CameraAssistantView({
               height: evalCanvas.height,
               prevLuma: null,
               sensitivity: sensitivityRef.current,
+              stillnessLevel: stillnessLevelRef.current,
             });
+          }
+
+          const nativeW = Math.min(300, snapshotCanvas.width);
+          const nativeH = Math.min(300, snapshotCanvas.height);
+          if (nativeW >= 40 && nativeH >= 40) {
+            const nativeCanvas = document.createElement('canvas');
+            nativeCanvas.width = nativeW;
+            nativeCanvas.height = nativeH;
+            const nctx = nativeCanvas.getContext('2d', { willReadFrequently: true });
+            if (nctx) {
+              const nx = Math.max(0, Math.round((snapshotCanvas.width - nativeW) / 2));
+              const ny = Math.max(0, Math.round((snapshotCanvas.height - nativeH) / 2));
+              nctx.drawImage(
+                snapshotCanvas,
+                nx,
+                ny,
+                nativeW,
+                nativeH,
+                0,
+                0,
+                nativeW,
+                nativeH,
+              );
+              const nativeImg = nctx.getImageData(0, 0, nativeW, nativeH);
+              nativeSharpnessScore = measureNativeFocusSharpness(
+                nativeImg.data,
+                nativeW,
+                nativeH,
+              );
+            }
           }
         }
 
@@ -279,6 +340,9 @@ export function CameraAssistantView({
           sharpnessOk: evalMetrics ? evalMetrics.sharpnessOk : preview.qualityLevel !== 'poor',
           lightOk: evalMetrics ? evalMetrics.lightOk : true,
           sharpnessScore: evalMetrics ? evalMetrics.sharpnessScore : preview.qualityScore,
+          ridgeCoverage: evalMetrics ? evalMetrics.ridgeCoverage : undefined,
+          previewQualityLevel: preview.qualityLevel,
+          nativeSharpnessScore,
           manualTrigger,
           sensitivity: sensitivityRef.current,
         });
@@ -740,12 +804,14 @@ export function CameraAssistantView({
             analysisCanvas.width,
             analysisCanvas.height,
           );
+          const activeStillness = STILLNESS_CONFIG[stillnessLevelRef.current];
           const result = analyzeOvalFrame({
             rgba: imgData.data,
             width: analysisCanvas.width,
             height: analysisCanvas.height,
             prevLuma: prevLumaRef.current,
             sensitivity: sensitivityRef.current,
+            stillnessLevel: stillnessLevelRef.current,
           });
 
           prevLumaRef.current = result.lumaFrame;
@@ -770,8 +836,8 @@ export function CameraAssistantView({
               now,
               greenSince: greenSinceRef.current,
               lastGreenAt: lastGreenAtRef.current,
-              holdDurationMs: HOLD_DURATION_MS,
-              tremorGraceMs: TREMOR_GRACE_MS,
+              holdDurationMs: activeStillness.holdDurationMs,
+              tremorGraceMs: activeStillness.tremorGraceMs,
             });
             greenSinceRef.current = hold.greenSince;
             lastGreenAtRef.current = hold.lastGreenAt;
@@ -1000,43 +1066,59 @@ export function CameraAssistantView({
           {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
         </div>
 
-        {/* Live Rear Lens & Reliable One-Tap Autofocus Controls on Real Smartphones */}
-        {cameraMode === 'live' && (rearLenses.length > 1 || autofocusSupported) && (
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {rearLenses.length > 1 && (
-              <button
-                type="button"
-                onClick={() => void handleCycleRearLens()}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-colors hover:bg-black/80 active:scale-95"
-              >
-                <SwitchCamera className="h-3.5 w-3.5 text-[#86EFAC]" aria-hidden="true" />
-                <span>
-                  {rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel ||
-                    'Linse wechseln'}
-                </span>
-                <span className="text-[10px] text-white/65">
-                  ({Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/
-                  {rearLenses.length})
-                </span>
-              </button>
-            )}
+        {/* Rear Lens, 3-Level Stillness Toggle & One-Tap Autofocus Controls */}
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {cameraMode === 'live' && rearLenses.length > 1 && (
+            <button
+              type="button"
+              onClick={() => void handleCycleRearLens()}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-colors hover:bg-black/80 active:scale-95"
+            >
+              <SwitchCamera className="h-3.5 w-3.5 text-[#86EFAC]" aria-hidden="true" />
+              <span>
+                {rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel ||
+                  'Linse wechseln'}
+              </span>
+              <span className="text-[10px] text-white/65">
+                ({Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/
+                {rearLenses.length})
+              </span>
+            </button>
+          )}
 
-            {autofocusSupported && (
-              <button
-                type="button"
-                onClick={handleTapToFocus}
-                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
-                  focusPulseActive
-                    ? 'border-[#4ADE80]/70 bg-[#166534]/85 text-white'
-                    : 'border-white/20 bg-black/60 text-white/90 hover:bg-black/80'
-                }`}
-              >
-                <Focus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{focusPulseActive ? 'Fokussiert…' : 'Scharfstellen'}</span>
-              </button>
-            )}
-          </div>
-        )}
+          {/* 1-tap 3-level stillness intensity cycle (persisted in localStorage) */}
+          <button
+            type="button"
+            data-testid="camera-stillness-cycle-btn"
+            onClick={handleCycleStillnessLevel}
+            aria-label={`Ruhighalten-Stufe umschalten, aktuell ${activeStillnessConfig.label}`}
+            className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+              stillnessLevel === 'relaxed'
+                ? 'border-[#86EFAC]/55 bg-[#155E34]/75 text-white hover:bg-[#155E34]/90'
+                : stillnessLevel === 'strict'
+                  ? 'border-[#FBBF24]/60 bg-[#784A0A]/80 text-white hover:bg-[#784A0A]/95'
+                  : 'border-white/25 bg-black/65 text-white hover:bg-black/80'
+            }`}
+          >
+            <Hand className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{activeStillnessConfig.label}</span>
+          </button>
+
+          {cameraMode === 'live' && autofocusSupported && (
+            <button
+              type="button"
+              onClick={handleTapToFocus}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+                focusPulseActive
+                  ? 'border-[#4ADE80]/70 bg-[#166534]/85 text-white'
+                  : 'border-white/20 bg-black/60 text-white/90 hover:bg-black/80'
+              }`}
+            >
+              <Focus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{focusPulseActive ? 'Fokussiert…' : 'Scharfstellen'}</span>
+            </button>
+          )}
+        </div>
 
         {/* Simulated camera fallback helper (only shown when no physical rear camera is detected) */}
         {cameraMode === 'simulated' && (

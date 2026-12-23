@@ -744,18 +744,23 @@ export function renderAlphaFromRidgeField(
   const alpha = new Uint8ClampedArray(total);
 
   // Map intuitive sliders:
-  // contrast (15..95, default 55): higher -> crisper / fuller black ridges
-  // brightness (15..90, default 52): higher -> cleaner white gaps (stricter ridge threshold)
+  // contrast (15..95, default 55): visibly controls ridge line thickness & ink strength
+  //   (low = fine delicate lines, high = bold dense black ridges)
+  // brightness (15..90, default 52): visibly controls valley openness & background cleanliness
+  //   (higher = wider pure-white gaps, lower = reveals faintest ridge detail)
   // edgeSoftness (0..80, default 18): outer fingertip oval feather width
   const contrastNorm = fineTune.contrast / 100;
   const brightnessNorm = fineTune.brightness / 100;
   const edgeSoftFactor = Math.max(0.06, fineTune.edgeSoftness / 100);
 
-  // Slightly positive default threshold (+0.04 at brightness 50) yields crisp, balanced
-  // engraving lines (~42% ink fill) with clean, open pure-white valleys
-  const threshold = 0.04 + (brightnessNorm - 0.5) * 0.56;
-  // Crisp anti-aliased edge transition for clean, sharp lines without gray haze
-  const gain = 340 + contrastNorm * 680;
+  const contrastDelta = contrastNorm - 0.55;
+  const brightnessDelta = brightnessNorm - 0.52;
+
+  // At default (55/52), threshold is +0.04 and gain is 532 -> balanced crisp engraving lines.
+  // Moving contrast sweeps visibly from delicate fine hairlines to bold full ridges;
+  // moving brightness sweeps cleanly between deep ink detail and wide open valleys.
+  const threshold = 0.04 + brightnessDelta * 1.55 - contrastDelta * 1.05;
+  const gain = 130 + contrastNorm * 730;
 
   const rad = (mask.angleDeg * Math.PI) / 180;
   const cosA = Math.cos(rad);

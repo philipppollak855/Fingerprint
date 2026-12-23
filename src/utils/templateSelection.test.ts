@@ -6,7 +6,10 @@ import {
   resolvePreviewTemplate,
   toggleTemplateSelection,
 } from './templateSelection';
-import { collectCaseExportFiles } from '../services/storageService';
+import {
+  collectCaseExportFiles,
+  selectExportFilesForHandover,
+} from '../services/storageService';
 import type { CaseItem } from '../types';
 import { DEFAULT_FINE_TUNE } from '../types';
 
@@ -73,5 +76,20 @@ test('collectCaseExportFiles exports all selected templates or a custom subset f
   assert.deepEqual(
     subset.finishedFiles.map((f) => f.templateId),
     ['classic-white', 'memorial-card'],
+  );
+
+  // Optional original image toggle controls whether original photos are bundled into the export folder
+  const withoutOriginals = selectExportFilesForHandover(demoCase, subsetIds, false);
+  assert.equal(withoutOriginals.length, 2);
+  assert.equal(
+    withoutOriginals.some((f) => /Original/i.test(f.filename)),
+    false,
+  );
+
+  const withOriginals = selectExportFilesForHandover(demoCase, subsetIds, true);
+  assert.equal(withOriginals.length, 3);
+  assert.equal(
+    withOriginals.some((f) => /Original/i.test(f.filename)),
+    true,
   );
 });

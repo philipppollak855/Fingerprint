@@ -96,6 +96,18 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const [hydrated, setHydrated] = useState(false);
   const [cases, setCases] = useState<CaseItem[]>([]);
   const [settings, setSettings] = useState<AdminSettings>(() => createDefaultAdminSettings());
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1023px)');
+    const sync = () => setIsMobileViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   const [selectedCaseId, setSelectedCaseId] = useState<string>('');
   const [activeStep, setActiveStep] = useState<WorkflowStep>(1);
@@ -374,15 +386,42 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           mergedById.delete(existing.id);
         }
 
-        // Merge photos while preserving locally rendered previews/exports
+        // Merge photos while preserving locally rendered previews, multi-template selection,
+        // and fine-tune adjustments so Firestore real-time echoes never snap templates back to classic.
         const existingPhotoById = new Map(existing.photos.map((p) => [p.id, p]));
+        const isLocallyDirty = dirtyCloudCaseIdsRef.current.has(existing.id);
         const mergedPhotos: FingerprintPhoto[] = [];
 
         for (const cp of incoming.photos) {
           const localP = existingPhotoById.get(cp.id);
           if (localP) {
+            const keepLocalEdits =
+              isLocallyDirty ||
+              Boolean(localP.finalPreviewDataUrl) ||
+              (Array.isArray(localP.selectedTemplates) && localP.selectedTemplates.length > 0);
             mergedPhotos.push({
               ...cp,
+              selectedForProcessing: keepLocalEdits
+                ? localP.selectedForProcessing
+                : cp.selectedForProcessing,
+              templateId: keepLocalEdits ? (localP.templateId ?? cp.templateId) : cp.templateId,
+              selectedTemplates:
+                localP.selectedTemplates && localP.selectedTemplates.length > 0
+                  ? localP.selectedTemplates
+                  : cp.selectedTemplates,
+              fineTune: keepLocalEdits ? localP.fineTune : cp.fineTune,
+              fingertipMask: keepLocalEdits
+                ? (localP.fingertipMask ?? cp.fingertipMask)
+                : cp.fingertipMask,
+              processedMode: keepLocalEdits
+                ? (localP.processedMode ?? cp.processedMode)
+                : cp.processedMode,
+              aiQualityNote: keepLocalEdits
+                ? (localP.aiQualityNote ?? cp.aiQualityNote)
+                : cp.aiQualityNote,
+              approvedForHandover: keepLocalEdits
+                ? (localP.approvedForHandover ?? cp.approvedForHandover)
+                : cp.approvedForHandover,
               processedBaseDataUrl: localP.processedBaseDataUrl,
               finalPreviewDataUrl: localP.finalPreviewDataUrl,
               exportJpgDataUrl: localP.exportJpgDataUrl,
@@ -806,8 +845,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
   return (
     <div className="bg-[#F8F6F1] text-[#23221F]">
-      {/* Zero-scroll Step-by-Step Mobile Office UI (< 1024px) */}
-      <div className="lg:hidden">
+      {/* Mount ONLY MobileOfficeWizard on <1024px so hidden desktop StepProcess never competes */}
+      {isMobileViewport ? (
         <MobileOfficeWizard
           cases={visibleCases}
           totalCount={activeCaseCount}
@@ -853,10 +892,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           onCloudSignIn={() => void signInWithGoogle()}
           onOpenMobileApp={onOpenMobileApp}
         />
-      </div>
-
-      {/* Full Desktop Office UI (>= 1024px) */}
-      <div className="hidden lg:flex lg:h-screen lg:flex-row lg:overflow-hidden">
+      ) : (
+        <div className="flex h-screen flex-row overflow-hidden">
       {/* Left Fixed Sidebar */}
       <CaseSidebar
         cases={visibleCases}
@@ -1174,6 +1211,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         </main>
       </div>
       </div>
+      )}
 
       {/* Modals */}
       <NewCaseModal

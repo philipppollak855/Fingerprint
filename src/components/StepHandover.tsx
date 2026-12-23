@@ -28,6 +28,8 @@ import {
   downloadHandoverZip,
   fetchLocalDesktopCapabilities,
   isDirectoryPickerSupported,
+  loadIncludeOriginalsPreference,
+  saveIncludeOriginalsPreference,
   shareOrDownloadSelectedFiles,
   writeArchiveToDrive,
   writeArchiveToLocalBackend,
@@ -58,6 +60,14 @@ export function StepHandover({
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>(() =>
     settings.standardAttachments.filter((a) => a.enabledByDefault).map((a) => a.id),
   );
+  const [includeOriginals, setIncludeOriginals] = useState<boolean>(() =>
+    loadIncludeOriginalsPreference(),
+  );
+
+  function handleToggleIncludeOriginals(next: boolean) {
+    setIncludeOriginals(next);
+    saveIncludeOriginalsPreference(next);
+  }
 
   const [localCaps, setLocalCaps] = useState<LocalDesktopCapabilities | null>(null);
   const [selectedDrivePath, setSelectedDrivePath] = useState<string>('');
@@ -163,12 +173,14 @@ export function StepHandover({
               settings,
               selectedAttachments,
               selectedFileIds,
+              includeOriginals,
             })
           : await writeHandoverToUsb({
               caseItem,
               settings,
               selectedAttachments,
               selectedFileIds,
+              includeOriginals,
             });
       if (res.cancelled) return;
       if (!res.ok) {
@@ -223,6 +235,7 @@ export function StepHandover({
         settings,
         selectedAttachments,
         selectedFileIds,
+        includeOriginals,
       });
       setZipMessage(`Paket „${res.zipFilename}“ (${res.fileCount} Dateien) wurde heruntergeladen.`);
       onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
@@ -240,6 +253,7 @@ export function StepHandover({
       const res = await shareOrDownloadSelectedFiles({
         caseItem,
         selectedFileIds,
+        includeOriginals,
       });
       if (res.cancelled) return;
       if (res.ok) {
@@ -467,6 +481,36 @@ export function StepHandover({
             </div>
 
             {/* Standard attachments checkboxes */}
+            {/* Optional original photo inclusion */}
+            <label
+              data-testid="handover-include-originals-label"
+              className={`flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
+                includeOriginals
+                  ? 'border-[#4A6B5D]/40 bg-[#F5F9F7]'
+                  : 'border-[#EAE5DA] bg-[#FCFBF9] hover:bg-[#FAF8F4]'
+              }`}
+            >
+              <input
+                type="checkbox"
+                data-testid="handover-include-originals-checkbox"
+                checked={includeOriginals}
+                onChange={(e) => handleToggleIncludeOriginals(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-[#C6C0B4] accent-[#4A6B5D]"
+              />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+                  <span className="text-xs font-medium text-[#23221F]">
+                    Originalbild ebenfalls im Ordner ablegen
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#78746B]">
+                  Legt das unveränderte Originalfoto zusätzlich zu den Vorlagen im Kunden-Ordner &amp;
+                  Export ab.
+                </p>
+              </div>
+            </label>
+
             <div className="space-y-2">
               <h4 className="text-xs font-semibold text-[#5F5C55]">
                 Zusätzliche Standard-Dateien beilegen
