@@ -5,7 +5,14 @@ import { MobileFieldApp } from './apps/mobile/MobileFieldApp';
 
 type AppRoute = 'home' | 'buero' | 'mobil';
 
+const LOCKED_APP_TARGET = (() => {
+  const raw = (import.meta.env.VITE_APP_TARGET as string | undefined)?.trim().toLowerCase();
+  if (raw === 'buero' || raw === 'mobil') return raw;
+  return null;
+})();
+
 function readRouteFromLocation(): AppRoute {
+  if (LOCKED_APP_TARGET) return LOCKED_APP_TARGET;
   if (typeof window === 'undefined') return 'home';
   const pathname = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(window.location.search);
@@ -24,6 +31,7 @@ export default function App() {
   const [route, setRoute] = useState<AppRoute>(() => readRouteFromLocation());
 
   useEffect(() => {
+    if (LOCKED_APP_TARGET) return;
     const onPopState = () => {
       setRoute(readRouteFromLocation());
     };
@@ -42,12 +50,21 @@ export default function App() {
   }, [route]);
 
   function navigate(next: AppRoute) {
+    if (LOCKED_APP_TARGET) return;
     const targetPath = next === 'buero' ? '/buero' : next === 'mobil' ? '/mobil' : '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
     setRoute(next);
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }
+
+  if (LOCKED_APP_TARGET === 'buero') {
+    return <DesktopOfficeApp />;
+  }
+
+  if (LOCKED_APP_TARGET === 'mobil') {
+    return <MobileFieldApp />;
   }
 
   if (route === 'buero') {

@@ -7,6 +7,7 @@ import {
   swapFieldNameParts,
 } from './nameParser';
 import { analyzeOvalFrame } from './qualityAnalyzer';
+import { pickRearCameraLenses, selectInitialRearLens } from './lensSelector';
 
 function createUniformFrame(w: number, h: number, value: number): Uint8ClampedArray {
   const buf = new Uint8ClampedArray(w * h * 4);
@@ -136,6 +137,7 @@ test('analyzeOvalFrame classifies dark, bright, blurry, moving, and crisp steady
   assert.equal(sharp2.sharpnessOk, true);
   assert.equal(sharp2.lightOk, true);
   assert.equal(sharp2.steadyOk, true);
+  assert.equal(sharp2.qualityLevel, 'good');
   assert.equal(sharp2.guidanceText, 'Perfekt – wird aufgenommen…');
 
   // 5. Crisp ridges moving strongly -> steadyOk false
@@ -149,3 +151,121 @@ test('analyzeOvalFrame classifies dark, bright, blurry, moving, and crisp steady
   assert.equal(moving.steadyOk, false);
   assert.equal(moving.guidanceText, 'Etwas ruhiger halten');
 });
+
+test('analyzeOvalFrame rejects backlit dark finger silhouette in front of bright monitor with sharp background', () => {
+  const w = 240;
+  const h = 300;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const cx = w / 2;
+  const cy = h / 2;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      // Dark smooth backlit finger in center (approx 30% width), bright sharp monitor background outside
+      const inFinger = Math.abs(x - cx) < w * 0.16 && y > h * 0.25;
+      let v: number;
+      if (inFinger) {
+        // Subtle smooth shading + slight ISO grain, ZERO fingerprint ridges
+        const pseudoNoise = ((x * 73 + y * 137) % 13) - 6;
+        v = Math.max(0, Math.min(255, 42 + pseudoNoise));
+      } else {
+        // High-contrast monitor text/edges in background
+        v = (x + y) % 6 < 3 ? 250 : 185;
+      }
+      const p = (y * w + x) * 4;
+      buf[p] = v;
+      buf[p + 1] = v;
+      buf[p + 2] = v;
+      buf[p + 3] = 255;
+    }
+  }
+
+  const res = analyzeOvalFrame({
+    rgba: buf,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+
+  assert.equal(res.state, 'red');
+  assert.equal(res.backlightDetected, true);
+  assert.equal(res.lightOk, false);
+  assert.equal(res.sharpnessOk, false);
+  assert.equal(res.qualityLevel, 'poor');
+});
+
+test('analyzeOvalFrame rejects high-ISO random noise and single silhouette step edges without parallel ridges', () => {
+  const w = 240;
+  const h = 300;
+
+  // Case A: Mid-gray out-of-focus skin with heavy random ISO noise (no coherent parallel ridges)
+  const noisy = new Uint8ClampedArray(w * h * 4);
+  let seed = 1337;
+  for (let i = 0; i < w * h; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const noise = ((seed >>> 24) % 60) - 30;
+    const v = Math.max(0, Math.min(255, 135 + noise));
+    noisy[i * 4] = v;
+    noisy[i * 4 + 1] = v;
+    noisy[i * 4 + 2] = v;
+    noisy[i * 4 + 3] = 255;
+  }
+
+  const noisyRes = analyzeOvalFrame({
+    rgba: noisy,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+  assert.equal(noisyRes.sharpnessOk, false);
+  assert.equal(noisyRes.qualityLevel, 'poor');
+
+  // Case B: Single crisp vertical silhouette boundary (half dark, half bright — no periodic ridges)
+  const singleEdge = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const v = x < w / 2 ? 95 : 195;
+      const p = (y * w + x) * 4;
+      singleEdge[p] = v;
+      singleEdge[p + 1] = v;
+      singleEdge[p + 2] = v;
+      singleEdge[p + 3] = 255;
+    }
+  }
+
+  const edgeRes = analyzeOvalFrame({
+    rgba: singleEdge,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+  assert.equal(edgeRes.sharpnessOk, false);
+  assert.equal(edgeRes.qualityLevel, 'poor');
+});
+
+test('pickRearCameraLenses excludes front cameras and auto-prefers Macro or saved rear lens', () => {
+  const devices = [
+    { kind: 'videoinput', deviceId: 'front-1', label: 'camera2 1, facing front' },
+    { kind: 'videoinput', deviceId: 'back-0', label: 'camera2 0, facing back' },
+    { kind: 'videoinput', deviceId: 'back-2', label: 'camera2 2, facing back (Macro)' },
+    { kind: 'videoinput', deviceId: 'back-3', label: 'camera2 3, facing back' },
+    { kind: 'audioinput', deviceId: 'mic-1', label: 'Microphone' },
+  ];
+
+  const lenses = pickRearCameraLenses(devices);
+  assert.equal(lenses.length, 3);
+  assert.equal(lenses[0].deviceId, 'back-0');
+  assert.equal(lenses[1].deviceId, 'back-2');
+  assert.equal(lenses[1].isMacroHint, true);
+  assert.equal(lenses[1].displayLabel, 'Makro-Linse');
+
+  // Auto-selects Macro lens when no saved preference exists
+  assert.equal(selectInitialRearLens(lenses, null)?.deviceId, 'back-2');
+  // Respects user's saved lens preference
+  assert.equal(selectInitialRearLens(lenses, 'back-3')?.deviceId, 'back-3');
+});
+
+

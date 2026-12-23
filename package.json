@@ -4,14 +4,22 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "tsx server.ts --dev",
     "start": "node server.ts",
+    "start:desktop": "tsx server.ts --prod",
     "build": "vite build",
+    "build:buero": "node scripts/build-target.mjs buero",
+    "build:mobil": "node scripts/build-target.mjs mobil",
+    "android:sync": "npm run build:mobil && npx cap sync android",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist dist-buero dist-mobil server.js",
+    "lint": "tsc --noEmit",
+    "test": "tsx --test server/backend.test.ts src/utils/syncAndImport.test.ts src/utils/caseLogic.test.ts src/field/fieldLogic.test.ts"
   },
   "dependencies": {
+    "@capacitor/cli": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/filesystem": "^9.0.0",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",

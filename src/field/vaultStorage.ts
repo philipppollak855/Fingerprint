@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
 import type { FieldCase, FieldSettings } from './types';
 import { DEFAULT_FIELD_SETTINGS } from './types';
 import { generateRealisticFingerprintPhoto } from '../utils/fingerprintGenerator';
@@ -9,6 +11,106 @@ const STORE_KV = 'vault_kv';
 const KEY_CASES = 'field_cases_v1';
 const KEY_SETTINGS = 'field_settings_v1';
 const LS_SETTINGS_KEY = 'abdruckmobil_settings_v1';
+const NATIVE_REF_PREFIX = 'capfs://';
+
+function isNativeAndroidOrIos(): boolean {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+}
+
+function stripDataUrlPrefix(dataUrl: string): { mime: string; base64: string } | null {
+  const match = /^data:([^;]+);base64,(.+)$/i.exec((dataUrl || '').trim());
+  if (!match) return null;
+  return { mime: match[1], base64: match[2] };
+}
+
+function safeFileSegment(raw: string): string {
+  return (raw || 'item').replace(/[^A-Za-z0-9_-]+/g, '_');
+}
+
+/**
+ * On native Android/iOS (Capacitor), stores unmodified full-resolution fingerprint photos
+ * inside the app's private Directory.Data folder (invisible to the public photo gallery and
+ * protected from WebView IndexedDB cache cleanup).
+ */
+async function offloadOriginalsToNativeFs(cases: FieldCase[]): Promise<FieldCase[]> {
+  if (!isNativeAndroidOrIos()) return cases;
+
+  const storedCases: FieldCase[] = [];
+  for (const fieldCase of cases) {
+    const storedCaptures = [];
+    for (const cap of fieldCase.captures) {
+      if (cap.originalDataUrl.startsWith(NATIVE_REF_PREFIX)) {
+        storedCaptures.push(cap);
+        continue;
+      }
+      const parsed = stripDataUrlPrefix(cap.originalDataUrl);
+      if (!parsed) {
+        storedCaptures.push(cap);
+        continue;
+      }
+
+      const relPath = `tresor/${safeFileSegment(fieldCase.caseId)}/${safeFileSegment(cap.captureId)}.jpg`;
+      try {
+        await Filesystem.writeFile({
+          path: relPath,
+          data: parsed.base64,
+          directory: Directory.Data,
+          recursive: true,
+        });
+        storedCaptures.push({
+          ...cap,
+          originalDataUrl: `${NATIVE_REF_PREFIX}${parsed.mime}|${relPath}`,
+        });
+      } catch {
+        // Fallback to storing Data URL directly in IndexedDB if native write fails
+        storedCaptures.push(cap);
+      }
+    }
+    storedCases.push({ ...fieldCase, captures: storedCaptures });
+  }
+  return storedCases;
+}
+
+async function hydrateOriginalsFromNativeFs(cases: FieldCase[]): Promise<FieldCase[]> {
+  if (!isNativeAndroidOrIos()) return cases;
+
+  const hydratedCases: FieldCase[] = [];
+  for (const fieldCase of cases) {
+    const hydratedCaptures = [];
+    for (const cap of fieldCase.captures) {
+      if (!cap.originalDataUrl.startsWith(NATIVE_REF_PREFIX)) {
+        hydratedCaptures.push(cap);
+        continue;
+      }
+      const rest = cap.originalDataUrl.slice(NATIVE_REF_PREFIX.length);
+      const [mime, relPath] = rest.split('|');
+      try {
+        const readRes = await Filesystem.readFile({
+          path: relPath,
+          directory: Directory.Data,
+        });
+        const base64 = typeof readRes.data === 'string' ? readRes.data : '';
+        hydratedCaptures.push({
+          ...cap,
+          originalDataUrl: base64
+            ? `data:${mime || 'image/jpeg'};base64,${base64}`
+            : cap.contrastPreviewDataUrl,
+        });
+      } catch {
+        hydratedCaptures.push({
+          ...cap,
+          originalDataUrl: cap.contrastPreviewDataUrl || cap.originalDataUrl,
+        });
+      }
+    }
+    hydratedCases.push({ ...fieldCase, captures: hydratedCaptures });
+  }
+  return hydratedCases;
+}
 
 function openVaultDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -57,11 +159,14 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
 }
 
 export async function loadVaultCases(): Promise<FieldCase[] | null> {
-  return idbGet<FieldCase[]>(KEY_CASES);
+  const raw = await idbGet<FieldCase[]>(KEY_CASES);
+  if (!raw) return null;
+  return hydrateOriginalsFromNativeFs(raw);
 }
 
 export async function saveVaultCases(cases: FieldCase[]): Promise<void> {
-  await idbSet(KEY_CASES, cases);
+  const prepared = await offloadOriginalsToNativeFs(cases);
+  await idbSet(KEY_CASES, prepared);
 }
 
 export async function loadFieldSettings(): Promise<FieldSettings> {

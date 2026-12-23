@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Check, Monitor, Server, SlidersHorizontal, Wifi, WifiOff, X } from 'lucide-react';
-import type { FieldSettings, TriggerSensitivity } from '../../field/types';
+import { Check, KeyRound, Monitor, Server, SlidersHorizontal, Wifi, WifiOff, X } from 'lucide-react';
+import {
+  HAS_FIXED_OFFICE_SERVER,
+  type FieldSettings,
+  type TriggerSensitivity,
+} from '../../field/types';
+import { getSessionSyncToken, setSessionSyncToken } from '../../services/authTokenStore';
 
 interface FieldSettingsSheetProps {
   open: boolean;
@@ -20,10 +25,12 @@ export function FieldSettingsSheet({
   onOpenHome,
 }: FieldSettingsSheetProps) {
   const [draft, setDraft] = useState<FieldSettings>(settings);
+  const [tokenDraft, setTokenDraft] = useState<string>(() => getSessionSyncToken());
 
   useEffect(() => {
     if (open) {
       setDraft(settings);
+      setTokenDraft(getSessionSyncToken());
     }
   }, [open, settings]);
 
@@ -39,6 +46,7 @@ export function FieldSettingsSheet({
   if (!open) return null;
 
   function handleSave() {
+    setSessionSyncToken(tokenDraft);
     onSave(draft);
     onClose();
   }
@@ -203,7 +211,9 @@ export function FieldSettingsSheet({
               <div>
                 <p className="text-sm font-semibold text-[#23221F]">Büro-Verbindung</p>
                 <p className="mt-0.5 text-xs text-[#6E6A61]">
-                  Wählen Sie zwischen Demo-Übertragung oder einer eigenen Büro-Adresse.
+                  {HAS_FIXED_OFFICE_SERVER
+                    ? 'Diese Firmen-App ist bereits fest mit Ihrem Büro-Empfang verbunden.'
+                    : 'Wählen Sie zwischen Demo-Übertragung oder einer eigenen Büro-Adresse.'}
                 </p>
               </div>
             </div>
@@ -250,15 +260,39 @@ export function FieldSettingsSheet({
                   onChange={(e) =>
                     setDraft((prev) => ({ ...prev, officeServerUrl: e.target.value }))
                   }
-                  placeholder="/api/sync-case"
+                  placeholder="https://buero.ihre-firma.de"
                   className="min-h-[48px] w-full rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3.5 text-sm text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
                 />
                 <p className="text-[11px] text-[#78746B]">
-                  Tipp: Mit <span className="font-mono">/api/sync-case</span> testen Sie direkt die
-                  lokale Büro-Annahme.
+                  Es genügt die Büro-Adresse (z. B. <span className="font-mono">https://buero.firma.de</span>) –
+                  der Empfangspfad wird automatisch ergänzt.
                 </p>
               </div>
             )}
+
+            {/* Optional in-memory device security key */}
+            <div className="space-y-1.5 border-t border-[#EFEBE2] pt-3">
+              <label
+                htmlFor="field-security-key"
+                className="flex items-center gap-1.5 text-xs font-medium text-[#46443F]"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
+                <span>Geräte-Sicherheitsschlüssel (optional)</span>
+              </label>
+              <input
+                id="field-security-key"
+                type="password"
+                autoComplete="off"
+                value={tokenDraft}
+                onChange={(e) => setTokenDraft(e.target.value)}
+                placeholder="Nur nötig, wenn das Büro einen Schutzschlüssel aktiviert hat"
+                className="min-h-[46px] w-full rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3.5 text-sm text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
+              />
+              <p className="text-[11px] text-[#78746B]">
+                Bleibt ausschließlich während dieser Sitzung im Arbeitsspeicher und schützt die
+                Übertragung sensibler Aufnahmen.
+              </p>
+            </div>
           </div>
 
           {(onOpenDesktopApp || onOpenHome) && (

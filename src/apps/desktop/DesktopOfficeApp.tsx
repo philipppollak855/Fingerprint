@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Loader2, RefreshCw, Smartphone } from 'lucide-react';
+import { Check, KeyRound, Loader2, RefreshCw, Smartphone } from 'lucide-react';
 import type {
   AdminSettings,
   CaseFilterTab,
@@ -8,7 +8,6 @@ import type {
   SortOrder,
   WorkflowStep,
 } from '../../types';
-import { DEFAULT_FINE_TUNE } from '../../types';
 import {
   filterAndSortCases,
   formatDisplayName,
@@ -16,36 +15,29 @@ import {
   generateNextCaseNumber,
 } from '../../utils/caseLogic';
 import {
+  mergeIncomingFieldCases,
+  type IncomingFieldCase,
+} from '../../utils/fieldMerge';
+import {
   createDefaultAdminSettings,
   createInitialDemoCases,
 } from '../../utils/fingerprintGenerator';
 import {
+  fetchSharedOfficeWorkspace,
   loadPersistedAdminSettings,
   loadPersistedCases,
+  pushSharedOfficeCases,
+  pushSharedOfficeSettings,
   savePersistedAdminSettings,
   savePersistedCases,
 } from '../../services/storageService';
+import { buildAuthHeaders, setSessionSyncToken } from '../../services/authTokenStore';
 import { CaseSidebar, StatusBadge } from '../../components/CaseSidebar';
 import { StepSelect } from '../../components/StepSelect';
 import { StepProcess } from '../../components/StepProcess';
 import { StepHandover } from '../../components/StepHandover';
 import { NewCaseModal } from '../../components/NewCaseModal';
 import { AdminSettingsModal } from '../../components/AdminSettingsModal';
-
-interface SyncedFieldPayload {
-  caseId: string;
-  lastName: string;
-  firstName: string;
-  title?: string;
-  createdAt: string;
-  captures?: Array<{
-    captureId: string;
-    originalDataUrl: string;
-    fingerLabel?: string;
-    qualityScore?: number;
-    capturedAt?: string;
-  }>;
-}
 
 interface DesktopOfficeAppProps {
   onOpenMobileApp?: () => void;
@@ -58,28 +50,7 @@ const STEPS: { step: WorkflowStep; label: string }[] = [
   { step: 3, label: '3. Übergabe & Ablage' },
 ];
 
-function convertSyncedPayloadToCaseItem(payload: SyncedFieldPayload): CaseItem {
-  const capturedDate = (payload.createdAt || new Date().toISOString()).slice(0, 10);
-  const photos: FingerprintPhoto[] = (payload.captures ?? []).map((cap, idx) => ({
-    id: cap.captureId || `field-photo-${payload.caseId}-${idx}`,
-    label: cap.fingerLabel || `Aufnahme ${idx + 1}`,
-    capturedAt: (cap.capturedAt || capturedDate).slice(0, 10),
-    quality: (cap.qualityScore ?? 85) >= 65 ? 'Sehr scharf' : 'Gut geeignet',
-    originalDataUrl: cap.originalDataUrl,
-    selectedForProcessing: idx === 0,
-    fineTune: { ...DEFAULT_FINE_TUNE },
-  }));
-
-  return {
-    id: `synced-${payload.caseId}`,
-    caseNumber: payload.caseId,
-    firstName: payload.firstName || '',
-    lastName: payload.lastName || 'Unbekannt',
-    capturedAt: capturedDate,
-    status: 'neu',
-    photos,
-  };
-}
+const AUTO_POLL_INTERVAL_MS = 15_000;
 
 export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeAppProps) {
   const [hydrated, setHydrated] = useState(false);
@@ -96,99 +67,165 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [syncChecking, setSyncChecking] = useState(false);
   const [incomingBanner, setIncomingBanner] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authKeyInput, setAuthKeyInput] = useState('');
 
   const mainScrollRef = useRef<HTMLDivElement>(null);
+  const casesRef = useRef<CaseItem[]>([]);
+  const syncInFlightRef = useRef(false);
 
-  const pullSyncedFieldCases = useCallback(async (existing: CaseItem[], showFeedback = false) => {
-    setSyncChecking(true);
-    try {
-      const res = await fetch('/api/synced-cases');
-      if (!res.ok) return existing;
-      const data = (await res.json()) as { cases?: SyncedFieldPayload[] };
-      const incoming = Array.isArray(data.cases) ? data.cases : [];
-      if (incoming.length === 0) {
-        if (showFeedback) {
-          setIncomingBanner('Alle Fälle aus dem Außenteam sind bereits auf dem neuesten Stand.');
-        }
-        return existing;
-      }
-
-      const existingIds = new Set(existing.map((c) => c.caseNumber));
-      const newOnes: CaseItem[] = [];
-      for (const item of incoming) {
-        if (!item.caseId || existingIds.has(item.caseId)) continue;
-        if (!item.captures || item.captures.length === 0) continue;
-        newOnes.push(convertSyncedPayloadToCaseItem(item));
-      }
-
-      if (newOnes.length > 0) {
-        const merged = [...newOnes, ...existing];
-        setCases(merged);
-        setSelectedCaseId(newOnes[0].id);
-        setActiveStep(1);
-        setIncomingBanner(
-          newOnes.length === 1
-            ? `1 neuer Fall aus dem Außenteam empfangen (${formatDisplayName(newOnes[0])}).`
-            : `${newOnes.length} neue Fälle aus dem Außenteam empfangen.`,
-        );
-        return merged;
-      } else if (showFeedback) {
-        setIncomingBanner('Keine weiteren neuen Fälle aus dem Außenteam vorhanden.');
-      }
-      return existing;
-    } catch {
-      return existing;
-    } finally {
-      setSyncChecking(false);
-    }
-  }, []);
-
-  // Hydrate persisted desktop cases & admin settings + pull any synced field cases
   useEffect(() => {
-    let active = true;
-    async function hydrate() {
-      const [storedCases, storedSettings] = await Promise.all([
-        loadPersistedCases(),
-        loadPersistedAdminSettings(),
-      ]);
+    casesRef.current = cases;
+  }, [cases]);
 
-      let baseCases = storedCases && storedCases.length > 0 ? storedCases : createInitialDemoCases();
-      const baseSettings = storedSettings ?? createDefaultAdminSettings();
-
-      if (!storedCases) {
-        await savePersistedCases(baseCases);
-      }
-      if (!storedSettings) {
-        await savePersistedAdminSettings(baseSettings);
+  const pullSyncedFieldCases = useCallback(
+    async (baseCases?: CaseItem[], showFeedback = false) => {
+      if (syncInFlightRef.current) return baseCases ?? casesRef.current;
+      syncInFlightRef.current = true;
+      if (showFeedback) {
+        setSyncChecking(true);
       }
 
-      if (!active) return;
-      setCases(baseCases);
-      setSettings(baseSettings);
-      setSelectedCaseId(baseCases[0]?.id ?? '');
-      setHydrated(true);
+      try {
+        const res = await fetch('/api/synced-cases', {
+          headers: buildAuthHeaders(),
+        });
 
-      // Check for newly synced field team cases
-      await pullSyncedFieldCases(baseCases, false);
+        if (res.status === 401) {
+          setAuthRequired(true);
+          return baseCases ?? casesRef.current;
+        }
+        if (!res.ok) return baseCases ?? casesRef.current;
+
+        setAuthRequired(false);
+        const data = (await res.json()) as { cases?: IncomingFieldCase[] };
+        const incoming = Array.isArray(data.cases) ? data.cases : [];
+        const currentList = baseCases ?? casesRef.current;
+
+        if (incoming.length === 0) {
+          if (showFeedback) {
+            setIncomingBanner('Alle Fälle aus dem Außenteam sind bereits auf dem neuesten Stand.');
+          }
+          return currentList;
+        }
+
+        const mergeResult = mergeIncomingFieldCases(currentList, incoming);
+        if (mergeResult.changed) {
+          casesRef.current = mergeResult.mergedCases;
+          setCases(mergeResult.mergedCases);
+          if (mergeResult.addedCaseCount > 0 && mergeResult.highlightCaseId) {
+            setSelectedCaseId(mergeResult.highlightCaseId);
+            setActiveStep(1);
+          }
+          if (mergeResult.summaryMessage) {
+            setIncomingBanner(mergeResult.summaryMessage);
+          }
+          return mergeResult.mergedCases;
+        }
+
+        if (showFeedback) {
+          setIncomingBanner('Keine weiteren neuen Fälle oder Fotos aus dem Außenteam vorhanden.');
+        }
+        return currentList;
+      } catch {
+        return baseCases ?? casesRef.current;
+      } finally {
+        syncInFlightRef.current = false;
+        if (showFeedback) {
+          setSyncChecking(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // Hydrate persisted desktop cases & admin settings (shared office server + local IndexedDB)
+  const hydrateWorkspace = useCallback(async () => {
+    const [storedCases, storedSettings, sharedWorkspace] = await Promise.all([
+      loadPersistedCases(),
+      loadPersistedAdminSettings(),
+      fetchSharedOfficeWorkspace(),
+    ]);
+
+    if (sharedWorkspace.authRequired) {
+      setAuthRequired(true);
     }
 
-    hydrate();
-    return () => {
-      active = false;
-    };
+    const baseCases =
+      sharedWorkspace.cases && sharedWorkspace.cases.length > 0
+        ? sharedWorkspace.cases
+        : storedCases && storedCases.length > 0
+          ? storedCases
+          : createInitialDemoCases();
+
+    const baseSettings =
+      sharedWorkspace.settings ?? storedSettings ?? createDefaultAdminSettings();
+
+    await Promise.all([
+      savePersistedCases(baseCases),
+      savePersistedAdminSettings(baseSettings),
+    ]);
+
+    casesRef.current = baseCases;
+    setCases(baseCases);
+    setSettings(baseSettings);
+    setSelectedCaseId((prev) =>
+      prev && baseCases.some((c) => c.id === prev) ? prev : (baseCases[0]?.id ?? ''),
+    );
+    setHydrated(true);
+
+    // Check for newly synced field team cases (including incremental fingers on existing cases)
+    await pullSyncedFieldCases(baseCases, false);
   }, [pullSyncedFieldCases]);
 
-  // Persist desktop cases
   useEffect(() => {
-    if (!hydrated) return;
-    savePersistedCases(cases);
-  }, [cases, hydrated]);
+    void hydrateWorkspace();
+  }, [hydrateWorkspace]);
 
-  // Persist admin settings
+  // Automatic 15-second background polling while tab is visible
+  useEffect(() => {
+    if (!hydrated || authRequired) return;
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pullSyncedFieldCases(undefined, false);
+      }
+    }, AUTO_POLL_INTERVAL_MS);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void pullSyncedFieldCases(undefined, false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [hydrated, authRequired, pullSyncedFieldCases]);
+
+  // Persist desktop cases locally & sync to shared office server for multi-seat access
   useEffect(() => {
     if (!hydrated) return;
-    savePersistedAdminSettings(settings);
-  }, [settings, hydrated]);
+    void savePersistedCases(cases);
+    if (authRequired) return;
+    const timeout = window.setTimeout(() => {
+      void pushSharedOfficeCases(cases);
+    }, 550);
+    return () => window.clearTimeout(timeout);
+  }, [cases, hydrated, authRequired]);
+
+  // Persist admin settings locally & sync to shared office server (incl. standard PDFs)
+  useEffect(() => {
+    if (!hydrated) return;
+    void savePersistedAdminSettings(settings);
+    if (authRequired) return;
+    const timeout = window.setTimeout(() => {
+      void pushSharedOfficeSettings(settings);
+    }, 350);
+    return () => window.clearTimeout(timeout);
+  }, [settings, hydrated, authRequired]);
 
   // Scroll workspace cleanly to top on step or case change
   useEffect(() => {
@@ -207,6 +244,15 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   );
 
   const nextCaseNumber = useMemo(() => generateNextCaseNumber(cases), [cases]);
+
+  async function handleUnlockWithSecurityKey(e: React.FormEvent) {
+    e.preventDefault();
+    if (!authKeyInput.trim()) return;
+    setSessionSyncToken(authKeyInput);
+    setAuthKeyInput('');
+    setAuthRequired(false);
+    await hydrateWorkspace();
+  }
 
   function updateSelectedCase(updater: (item: CaseItem) => CaseItem) {
     if (!selectedCase) return;
@@ -423,6 +469,41 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
         {/* Active Step Content */}
         <main className="mx-auto w-full max-w-6xl flex-1 space-y-5 px-6 py-7 pb-14">
+          {authRequired && (
+            <form
+              onSubmit={(e) => void handleUnlockWithSecurityKey(e)}
+              className="flex flex-col gap-3 rounded-2xl border border-[#E5D7B9] bg-[#FDF9F0] p-4 text-sm text-[#4B3914] sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="flex items-start gap-2.5">
+                <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-[#8B6419]" aria-hidden="true" />
+                <div>
+                  <p className="font-semibold">Büro-Server ist mit einem Sicherheitsschlüssel geschützt</p>
+                  <p className="text-xs text-[#6E5626]">
+                    Bitte geben Sie den Geräte-Sicherheitsschlüssel ein, um neue Außenteam-Fälle und
+                    den gemeinsamen Büro-Stand abzurufen.
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={authKeyInput}
+                  onChange={(e) => setAuthKeyInput(e.target.value)}
+                  placeholder="Sicherheitsschlüssel"
+                  aria-label="Geräte-Sicherheitsschlüssel"
+                  className="rounded-xl border border-[#D9C8A2] bg-white px-3 py-2 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-[#4A6B5D] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#3B574B] whitespace-nowrap"
+                >
+                  Freischalten
+                </button>
+              </div>
+            </form>
+          )}
+
           {incomingBanner && (
             <div
               role="status"

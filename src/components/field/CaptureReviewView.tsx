@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   CloudUpload,
   Contrast,
@@ -88,11 +89,21 @@ export function CaptureReviewView({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#EFEBE2] px-4 py-3">
-              {/* Quality feedback */}
-              <div className="flex items-center gap-2 text-sm font-semibold text-[#225838]">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2E7D4B]" aria-hidden="true" />
-                <span>{shot.qualityLabel}</span>
-              </div>
+              {/* Honest quality feedback (warning when ridges are not clearly visible) */}
+              {shot.qualityLevel === 'poor' || shot.qualityScore < 46 ? (
+                <div
+                  role="alert"
+                  className="flex items-center gap-2 text-sm font-semibold text-[#9A3412]"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-[#C2410C]" aria-hidden="true" />
+                  <span>{shot.qualityLabel}</span>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#225838]">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2E7D4B]" aria-hidden="true" />
+                  <span>{shot.qualityLabel}</span>
+                </div>
+              )}
 
               {/* View toggle */}
               <div
@@ -191,35 +202,71 @@ export function CaptureReviewView({
 
         {/* 3 Clear Thumb-Zone Actions (>= 56px) */}
         <div className="space-y-3 pt-1">
-          <button
-            type="button"
-            onClick={() => onFinishAndSend(currentMeta)}
-            className="flex min-h-[58px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-semibold text-white shadow-sm transition-colors hover:bg-[#3B574B] active:scale-[0.99] whitespace-nowrap"
-          >
-            <CloudUpload className="h-5 w-5 shrink-0" aria-hidden="true" />
-            <span>Fall abschließen & senden</span>
-            <span className="rounded-lg bg-white/20 px-2 py-0.5 text-xs font-semibold tabular-nums">
-              {totalAfterSave}
-            </span>
-          </button>
+          {shot.qualityLevel === 'poor' || shot.qualityScore < 46 ? (
+            <>
+              <button
+                type="button"
+                onClick={onRetake}
+                className="flex min-h-[58px] w-full items-center justify-center gap-2 rounded-2xl bg-[#B45309] px-5 py-3.5 text-[15px] font-semibold text-white shadow-sm transition-colors hover:bg-[#92400E] active:scale-[0.99]"
+              >
+                <RotateCcw className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Nochmal aufnehmen (empfohlen)</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => onSaveAndNextFinger(currentMeta)}
-            className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-5 py-3.5 text-[15px] font-semibold text-[#2A483B] transition-colors hover:bg-[#E1ECE6]"
-          >
-            <Plus className="h-5 w-5 shrink-0" aria-hidden="true" />
-            <span>Speichern & weiteren Finger</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => onFinishAndSend(currentMeta)}
+                className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl border border-[#DAD3C6] bg-white px-5 py-3.5 text-[15px] font-medium text-[#46443F] transition-colors hover:bg-[#F2EFE8] whitespace-nowrap"
+              >
+                <CloudUpload className="h-5 w-5 shrink-0" aria-hidden="true" />
+                <span>Trotzdem abschließen & senden</span>
+                <span className="rounded-lg bg-[#EFEBE2] px-2 py-0.5 text-xs font-semibold tabular-nums">
+                  {totalAfterSave}
+                </span>
+              </button>
 
-          <button
-            type="button"
-            onClick={onRetake}
-            className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl border border-[#DAD3C6] bg-white px-5 py-3.5 text-[15px] font-medium text-[#46443F] transition-colors hover:bg-[#F2EFE8]"
-          >
-            <RotateCcw className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Nochmal aufnehmen</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => onSaveAndNextFinger(currentMeta)}
+                className="flex min-h-[54px] w-full items-center justify-center gap-2.5 rounded-2xl border border-[#E5E0D5] bg-[#FAF8F4] px-5 py-3 text-sm font-medium text-[#5F5C55] transition-colors hover:bg-[#EFEBE2]"
+              >
+                <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Trotzdem speichern & weiteren Finger</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => onFinishAndSend(currentMeta)}
+                className="flex min-h-[58px] w-full items-center justify-center gap-2.5 rounded-2xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-semibold text-white shadow-sm transition-colors hover:bg-[#3B574B] active:scale-[0.99] whitespace-nowrap"
+              >
+                <CloudUpload className="h-5 w-5 shrink-0" aria-hidden="true" />
+                <span>Fall abschließen & senden</span>
+                <span className="rounded-lg bg-white/20 px-2 py-0.5 text-xs font-semibold tabular-nums">
+                  {totalAfterSave}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onSaveAndNextFinger(currentMeta)}
+                className="flex min-h-[56px] w-full items-center justify-center gap-2.5 rounded-2xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-5 py-3.5 text-[15px] font-semibold text-[#2A483B] transition-colors hover:bg-[#E1ECE6]"
+              >
+                <Plus className="h-5 w-5 shrink-0" aria-hidden="true" />
+                <span>Speichern & weiteren Finger</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onRetake}
+                className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl border border-[#DAD3C6] bg-white px-5 py-3.5 text-[15px] font-medium text-[#46443F] transition-colors hover:bg-[#F2EFE8]"
+              >
+                <RotateCcw className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>Nochmal aufnehmen</span>
+              </button>
+            </>
+          )}
         </div>
       </main>
     </div>

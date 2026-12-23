@@ -6,19 +6,30 @@ import {
   Contrast,
   Flashlight,
   FlashlightOff,
+  Focus,
   ImagePlus,
   Pause,
   Play,
+  SwitchCamera,
   ZoomIn,
 } from 'lucide-react';
 import type { TriggerSensitivity } from '../../field/types';
-import { analyzeOvalFrame, type LiveRingState } from '../../field/qualityAnalyzer';
+import {
+  analyzeOvalFrame,
+  type CaptureQualityLevel,
+  type LiveRingState,
+} from '../../field/qualityAnalyzer';
 import {
   createContrastPreviewDataUrl,
   renderLiveLineOverlay,
   SimulatedFingerprintCamera,
   type DemoCameraCondition,
 } from '../../field/cameraProcessor';
+import {
+  pickRearCameraLenses,
+  selectInitialRearLens,
+  type RearLensOption,
+} from '../../field/lensSelector';
 import type { FingerprintPattern } from '../../utils/fingerprintGenerator';
 
 export interface RawCapturedShot {
@@ -26,6 +37,7 @@ export interface RawCapturedShot {
   contrastPreviewDataUrl: string;
   qualityScore: number;
   qualityLabel: string;
+  qualityLevel?: CaptureQualityLevel;
   width: number;
   height: number;
 }
@@ -38,9 +50,10 @@ interface CameraAssistantViewProps {
   onCaptured: (shot: RawCapturedShot) => void;
 }
 
-const ZOOM_STEPS = [1, 1.5, 2] as const;
+const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
 const HOLD_DURATION_MS = 620;
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
+const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
 
 export function CameraAssistantView({
   personDisplayName,
@@ -55,11 +68,18 @@ export function CameraAssistantView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const simCamRef = useRef<SimulatedFingerprintCamera | null>(null);
+  const hardwareZoomActiveRef = useRef(false);
 
   const [cameraMode, setCameraMode] = useState<'initializing' | 'live' | 'simulated'>('initializing');
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
-  const [zoomIndex, setZoomIndex] = useState<number>(1); // Default 1,5x for shadow-free macro
+  const [zoomIndex, setZoomIndex] = useState<number>(2); // Default 2x for shadow-free macro framing
+  const [hardwareZoomActive, setHardwareZoomActive] = useState(false);
+  const [rearLenses, setRearLenses] = useState<RearLensOption[]>([]);
+  const [activeLensId, setActiveLensId] = useState<string>('');
+  const [macroFocusSupported, setMacroFocusSupported] = useState(false);
+  const [macroFocusLocked, setMacroFocusLocked] = useState(false);
+  const [focusDistanceRange, setFocusDistanceRange] = useState<{ min: number; max: number } | null>(null);
   const [lineMode, setLineMode] = useState(false);
   const [lineContrast, setLineContrast] = useState(65);
   const [autoTriggerEnabled, setAutoTriggerEnabled] = useState(true);
@@ -136,9 +156,9 @@ export function CameraAssistantView({
         // Always capture unmodified full-resolution original frame from the live camera stream
         const vw = video.videoWidth;
         const vh = video.videoHeight;
-        const z = zoomRef.current;
-        const cropW = Math.round(vw / z);
-        const cropH = Math.round(vh / z);
+        const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
+        const cropW = Math.round(vw / digitalZoom);
+        const cropH = Math.round(vh / digitalZoom);
         const sx = Math.round((vw - cropW) / 2);
         const sy = Math.round((vh - cropH) / 2);
 
@@ -164,7 +184,11 @@ export function CameraAssistantView({
         return;
       }
 
-      const preview = await createContrastPreviewDataUrl(originalDataUrl, lineContrastRef.current);
+      const preview = await createContrastPreviewDataUrl(
+        originalDataUrl,
+        lineContrastRef.current,
+        sensitivityRef.current,
+      );
 
       // Brief pause so user sees the clean shutter flash
       await new Promise((r) => setTimeout(r, 180));
@@ -173,8 +197,9 @@ export function CameraAssistantView({
       onCapturedRef.current({
         originalDataUrl,
         contrastPreviewDataUrl: preview.previewDataUrl,
-        qualityScore: latestScoreRef.current.score,
-        qualityLabel: latestScoreRef.current.label,
+        qualityScore: preview.qualityScore,
+        qualityLabel: preview.qualityLabel,
+        qualityLevel: preview.qualityLevel,
         width,
         height,
       });
@@ -185,7 +210,127 @@ export function CameraAssistantView({
     }
   }, [cameraMode]);
 
-  // Initialize rear camera with graceful automatic fallback to simulated live camera
+  const applyTrackHardwareSettings = useCallback(
+    async (track: MediaStreamTrack, desiredZoom: number, desiredMacroLock: boolean) => {
+      if (typeof track.getCapabilities !== 'function') {
+        hardwareZoomActiveRef.current = false;
+        setHardwareZoomActive(false);
+        return;
+      }
+
+      const caps = track.getCapabilities() as Record<string, unknown>;
+      setTorchSupported('torch' in caps);
+
+      // 1. Hardware optical / sensor zoom (much sharper than digital canvas cropping)
+      const zoomCap = caps.zoom as { min?: number; max?: number } | undefined;
+      if (zoomCap && typeof zoomCap.min === 'number' && typeof zoomCap.max === 'number') {
+        const clamped = Math.max(zoomCap.min, Math.min(zoomCap.max, desiredZoom));
+        try {
+          await track.applyConstraints({
+            advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+          });
+          hardwareZoomActiveRef.current = true;
+          setHardwareZoomActive(true);
+        } catch {
+          hardwareZoomActiveRef.current = false;
+          setHardwareZoomActive(false);
+        }
+      } else {
+        hardwareZoomActiveRef.current = false;
+        setHardwareZoomActive(false);
+      }
+
+      // 2. Focus mode & close-distance Macro focus when supported by Android Chrome
+      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+      const distCap = caps.focusDistance as { min?: number; max?: number } | undefined;
+      const supportsManualNear =
+        focusModes.includes('manual') &&
+        Boolean(distCap && typeof distCap.min === 'number' && typeof distCap.max === 'number');
+      setMacroFocusSupported(supportsManualNear);
+      if (supportsManualNear && distCap && typeof distCap.min === 'number' && typeof distCap.max === 'number') {
+        setFocusDistanceRange({ min: distCap.min, max: distCap.max });
+      } else {
+        setFocusDistanceRange(null);
+      }
+
+      try {
+        if (desiredMacroLock && supportsManualNear && distCap && typeof distCap.min === 'number') {
+          // Lock close to minimum focus distance for crisp macro ridge detail
+          const nearDist = distCap.min + ((distCap.max ?? distCap.min) - distCap.min) * 0.04;
+          await track.applyConstraints({
+            advanced: [
+              {
+                focusMode: 'manual',
+                focusDistance: nearDist,
+              } as MediaTrackConstraintSet,
+            ],
+          });
+        } else if (focusModes.includes('continuous')) {
+          await track.applyConstraints({
+            advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+          });
+        }
+      } catch {
+        // ignore optional focus constraint error
+      }
+    },
+    [],
+  );
+
+  const openRearStreamByDeviceId = useCallback(
+    async (deviceId?: string): Promise<MediaStream | null> => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== 'function'
+      ) {
+        return null;
+      }
+
+      const videoConstraints: MediaTrackConstraints = deviceId
+        ? {
+            deviceId: { exact: deviceId },
+            width: { ideal: 2560 },
+            height: { ideal: 1920 },
+          }
+        : {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 2560 },
+            height: { ideal: 1920 },
+          };
+
+      return navigator.mediaDevices.getUserMedia({
+        video: videoConstraints,
+        audio: false,
+      });
+    },
+    [],
+  );
+
+  const attachLiveStream = useCallback(
+    async (stream: MediaStream) => {
+      if (streamRef.current && streamRef.current !== stream) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        const settings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+        if (settings.deviceId) {
+          setActiveLensId(settings.deviceId);
+        }
+        await applyTrackHardwareSettings(track, zoomRef.current, macroFocusLocked);
+      }
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+    },
+    [applyTrackHardwareSettings, macroFocusLocked],
+  );
+
+  // Initialize rear camera, detect all rear lenses (incl. Macro / Ultra-Wide), and auto-select Macro if present
   useEffect(() => {
     let active = true;
     simCamRef.current = new SimulatedFingerprintCamera(
@@ -194,56 +339,62 @@ export function CameraAssistantView({
     );
 
     async function startCamera() {
-      if (
-        typeof navigator === 'undefined' ||
-        !navigator.mediaDevices ||
-        typeof navigator.mediaDevices.getUserMedia !== 'function'
-      ) {
-        if (active) setCameraMode('simulated');
-        return;
-      }
-
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 2560 },
-            height: { ideal: 1920 },
-          },
-          audio: false,
-        });
+        let savedLensId: string | null = null;
+        try {
+          savedLensId = localStorage.getItem(PREFERRED_LENS_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
 
+        const initialStream = await openRearStreamByDeviceId();
+        if (!initialStream) {
+          if (active) setCameraMode('simulated');
+          return;
+        }
         if (!active) {
-          stream.getTracks().forEach((t) => t.stop());
+          initialStream.getTracks().forEach((t) => t.stop());
           return;
         }
 
-        streamRef.current = stream;
-        const track = stream.getVideoTracks()[0];
+        await attachLiveStream(initialStream);
 
-        if (track && typeof track.getCapabilities === 'function') {
-          const caps = track.getCapabilities() as Record<string, unknown>;
-          if ('torch' in caps) {
-            setTorchSupported(true);
-          }
-          if ('focusMode' in caps && Array.isArray(caps.focusMode)) {
-            if (caps.focusMode.includes('continuous')) {
+        // Enumerate all rear cameras (now that permission is granted, full labels are visible on Android)
+        if (typeof navigator.mediaDevices.enumerateDevices === 'function') {
+          try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const lenses = pickRearCameraLenses(devices);
+            if (!active) return;
+            setRearLenses(lenses);
+
+            const currentTrack = initialStream.getVideoTracks()[0];
+            const currentId = currentTrack?.getSettings?.().deviceId || '';
+            const preferred = selectInitialRearLens(lenses, savedLensId);
+
+            // Auto-switch to saved preferred lens or dedicated Macro lens if different from default lens
+            if (preferred && preferred.deviceId && preferred.deviceId !== currentId) {
               try {
-                await track.applyConstraints({
-                  advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
-                });
+                initialStream.getTracks().forEach((t) => t.stop());
+                const preferredStream = await openRearStreamByDeviceId(preferred.deviceId);
+                if (preferredStream && active) {
+                  await attachLiveStream(preferredStream);
+                }
               } catch {
-                // ignore optional autofocus constraint error
+                // Fall back to default rear camera if switching to secondary lens fails
+                const fallbackStream = await openRearStreamByDeviceId();
+                if (fallbackStream && active) {
+                  await attachLiveStream(fallbackStream);
+                }
               }
             }
+          } catch {
+            // ignore device enumeration errors
           }
         }
 
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play().catch(() => {});
+        if (active) {
+          setCameraMode('live');
         }
-        setCameraMode('live');
       } catch {
         if (active) {
           setCameraMode('simulated');
@@ -251,7 +402,7 @@ export function CameraAssistantView({
       }
     }
 
-    startCamera();
+    void startCamera();
 
     return () => {
       active = false;
@@ -260,7 +411,70 @@ export function CameraAssistantView({
         streamRef.current = null;
       }
     };
-  }, [existingCaptureCount]);
+  }, [existingCaptureCount, openRearStreamByDeviceId, attachLiveStream]);
+
+  // Switch rear camera lens on 1-tap (Standard <-> Makro / Ultra-Wide / Linse 2..N)
+  const handleCycleRearLens = useCallback(async () => {
+    if (cameraMode !== 'live' || rearLenses.length < 2) return;
+    const currentIdx = rearLenses.findIndex((l) => l.deviceId === activeLensId);
+    const nextLens = rearLenses[(currentIdx + 1) % rearLenses.length];
+    if (!nextLens) return;
+
+    try {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+      const nextStream = await openRearStreamByDeviceId(nextLens.deviceId);
+      if (!nextStream) return;
+      await attachLiveStream(nextStream);
+      setActiveLensId(nextLens.deviceId);
+      try {
+        localStorage.setItem(PREFERRED_LENS_STORAGE_KEY, nextLens.deviceId);
+      } catch {
+        // ignore
+      }
+      prevLumaRef.current = null;
+      greenSinceRef.current = null;
+      setHoldProgress(0);
+    } catch {
+      // ignore lens switch failure
+    }
+  }, [cameraMode, rearLenses, activeLensId, openRearStreamByDeviceId, attachLiveStream]);
+
+  // Trigger instant autofocus when user taps the oval
+  const handleTapToFocus = useCallback(() => {
+    if (cameraMode !== 'live' || !streamRef.current) return;
+    const track = streamRef.current.getVideoTracks()[0];
+    if (!track || typeof track.getCapabilities !== 'function') return;
+    const caps = track.getCapabilities() as Record<string, unknown>;
+    const modes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+    if (modes.includes('single-shot')) {
+      track
+        .applyConstraints({
+          advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
+        })
+        .then(() => {
+          if (modes.includes('continuous') && !macroFocusLocked) {
+            setTimeout(() => {
+              track
+                .applyConstraints({
+                  advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+                })
+                .catch(() => {});
+            }, 450);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [cameraMode, macroFocusLocked]);
+
+  // Re-apply hardware zoom & macro focus lock whenever user toggles zoom or Nahfokus
+  useEffect(() => {
+    if (cameraMode !== 'live' || !streamRef.current) return;
+    const track = streamRef.current.getVideoTracks()[0];
+    if (!track) return;
+    void applyTrackHardwareSettings(track, currentZoom, macroFocusLocked);
+  }, [cameraMode, currentZoom, macroFocusLocked, applyTrackHardwareSettings, focusDistanceRange]);
 
   // Apply physical torch constraint when supported on Android
   useEffect(() => {
@@ -281,8 +495,8 @@ export function CameraAssistantView({
     if (cameraMode === 'initializing') return;
 
     const analysisCanvas = document.createElement('canvas');
-    analysisCanvas.width = 160;
-    analysisCanvas.height = 200;
+    analysisCanvas.width = 240;
+    analysisCanvas.height = 300;
     analysisCanvasRef.current = analysisCanvas;
     const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -338,9 +552,9 @@ export function CameraAssistantView({
           if (lineModeRef.current && lineBufCtx) {
             const vw = video.videoWidth;
             const vh = video.videoHeight;
-            const z = zoomRef.current;
-            const cropW = vw / z;
-            const cropH = vh / z;
+            const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
+            const cropW = vw / digitalZoom;
+            const cropH = vh / digitalZoom;
             lineBufCtx.drawImage(
               video,
               (vw - cropW) / 2,
@@ -371,9 +585,9 @@ export function CameraAssistantView({
         if (cameraMode === 'live' && video && video.videoWidth > 0) {
           const vw = video.videoWidth;
           const vh = video.videoHeight;
-          const z = zoomRef.current;
-          const cropW = vw / z;
-          const cropH = vh / z;
+          const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
+          const cropW = vw / digitalZoom;
+          const cropH = vh / digitalZoom;
           analysisCtx.drawImage(
             video,
             (vw - cropW) / 2,
@@ -463,12 +677,17 @@ export function CameraAssistantView({
     reader.onload = async () => {
       const dataUrl = String(reader.result || '');
       if (!dataUrl) return;
-      const preview = await createContrastPreviewDataUrl(dataUrl, lineContrast);
+      const preview = await createContrastPreviewDataUrl(
+        dataUrl,
+        lineContrast,
+        sensitivityRef.current,
+      );
       onCaptured({
         originalDataUrl: dataUrl,
         contrastPreviewDataUrl: preview.previewDataUrl,
-        qualityScore: 88,
-        qualityLabel: 'Sehr klare Linien erkannt',
+        qualityScore: preview.qualityScore,
+        qualityLabel: preview.qualityLabel,
+        qualityLevel: preview.qualityLevel,
         width: preview.width,
         height: preview.height,
       });
@@ -511,7 +730,7 @@ export function CameraAssistantView({
         className={`absolute inset-0 h-full w-full object-cover transition-transform duration-150 ${
           cameraMode === 'live' && !lineMode ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
-        style={{ transform: `scale(${currentZoom})` }}
+        style={{ transform: hardwareZoomActive ? 'none' : `scale(${currentZoom})` }}
       />
 
       {/* Display Canvas (used for simulated camera feed OR live Linien-Ansicht overlay) */}
@@ -636,6 +855,45 @@ export function CameraAssistantView({
           {guidanceText}
         </div>
 
+        {/* Live Rear Lens (Makro / Ultra-Wide) & Nahfokus Controls on Real Smartphones */}
+        {cameraMode === 'live' && (rearLenses.length > 1 || macroFocusSupported) && (
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {rearLenses.length > 1 && (
+              <button
+                type="button"
+                onClick={() => void handleCycleRearLens()}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/20 bg-black/60 px-3.5 text-xs font-semibold text-white backdrop-blur-md transition-colors hover:bg-black/80 active:scale-95"
+              >
+                <SwitchCamera className="h-3.5 w-3.5 text-[#86EFAC]" aria-hidden="true" />
+                <span>
+                  {rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel ||
+                    'Linse wechseln'}
+                </span>
+                <span className="text-[10px] text-white/65">
+                  ({Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/
+                  {rearLenses.length})
+                </span>
+              </button>
+            )}
+
+            {macroFocusSupported && (
+              <button
+                type="button"
+                aria-pressed={macroFocusLocked}
+                onClick={() => setMacroFocusLocked((v) => !v)}
+                className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors ${
+                  macroFocusLocked
+                    ? 'border-[#4ADE80]/60 bg-[#166534]/85 text-white'
+                    : 'border-white/20 bg-black/60 text-white/90 hover:bg-black/80'
+                }`}
+              >
+                <Focus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{macroFocusLocked ? 'Makro-Fokus an' : 'Makro-Fokus'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Simulated camera fallback helper (only shown when no physical rear camera is detected) */}
         {cameraMode === 'simulated' && (
           <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-full bg-black/55 px-3 py-1 text-[11px] text-white/85 backdrop-blur-md">
@@ -662,8 +920,13 @@ export function CameraAssistantView({
         )}
       </div>
 
-      {/* CENTER SPACER (Oval lives here) */}
-      <div className="flex-1" />
+      {/* CENTER SPACER (Oval lives here — tap to refocus on real phones) */}
+      <button
+        type="button"
+        onClick={handleTapToFocus}
+        aria-label="Tippen zum Scharfstellen"
+        className="relative z-10 flex-1 bg-transparent focus:outline-none"
+      />
 
       {/* 3 SUBTLE STATUS DOTS BELOW THE OVAL + OPTIONAL CONTRAST SLIDER */}
       <div className="relative z-20 mx-auto w-full max-w-md space-y-3 px-4 pb-3">

@@ -2,10 +2,17 @@ import {
   generateRealisticFingerprintPhoto,
   type FingerprintPattern,
 } from '../utils/fingerprintGenerator';
+import {
+  analyzeOvalFrame,
+  type CaptureQualityLevel,
+} from './qualityAnalyzer';
+import type { TriggerSensitivity } from './types';
 
 /**
- * Renders a real-time grayscale + high-contrast ridge enhancement directly onto a target 2D context.
- * Used for the live "Linien-Ansicht" camera overlay without altering the saved full-resolution original.
+ * Renders a real-time local-adaptive grayscale ridge view directly onto a target 2D context.
+ * Uses a fast Summed-Area Table (Integral Image) to subtract local lighting/shadows instead of
+ * a fixed global threshold — so shaded or backlit fingertips are never crushed to solid black
+ * and genuine papillary ridges (or their absence) are immediately obvious to the user.
  */
 export function renderLiveLineOverlay(params: {
   sourceCanvas: HTMLCanvasElement;
@@ -26,28 +33,41 @@ export function renderLiveLineOverlay(params: {
     gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
   }
 
-  // Fast 3x3 unsharp / edge boost so papillary ridges pop crisply in real time
-  const gain = 1.6 + (contrastLevel / 100) * 3.8;
-  const edgeBoost = 0.8 + (contrastLevel / 100) * 1.9;
+  // Build 1-padded Summed-Area Table (Integral Image) for O(1) local box mean
+  const stride = width + 1;
+  const sat = new Float64Array(stride * (height + 1));
+  for (let y = 0; y < height; y++) {
+    let rowSum = 0;
+    const srcRow = y * width;
+    const satRow = (y + 1) * stride;
+    const prevRow = y * stride;
+    for (let x = 0; x < width; x++) {
+      rowSum += gray[srcRow + x];
+      sat[satRow + x + 1] = sat[prevRow + x + 1] + rowSum;
+    }
+  }
 
-  for (let y = 1; y < height - 1; y++) {
+  const radius = Math.max(6, Math.min(14, Math.round(Math.min(width, height) * 0.028)));
+  const gain = 2.4 + (contrastLevel / 100) * 4.4;
+
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    const r0 = y0 * stride;
+    const r1 = (y1 + 1) * stride;
     const row = y * width;
-    for (let x = 1; x < width - 1; x++) {
-      const idx = row + x;
-      const c = gray[idx];
-      const localAvg =
-        (gray[idx - 1] +
-          gray[idx + 1] +
-          gray[idx - width] +
-          gray[idx + width] +
-          gray[idx - width - 1] +
-          gray[idx - width + 1] +
-          gray[idx + width - 1] +
-          gray[idx + width + 1]) *
-        0.125;
 
-      const detail = (c - localAvg) * edgeBoost;
-      const enhanced = (c + detail - 128) * gain + 128;
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const localSum = sat[r1 + x1 + 1] - sat[r0 + x1 + 1] - sat[r1 + x0] + sat[r0 + x0];
+      const localMean = localSum / area;
+
+      const idx = row + x;
+      const diff = gray[idx] - localMean;
+      // Preserve slight natural shading context while making local ridges pop cleanly around mid-gray
+      const enhanced = 148 + diff * gain;
       const v = Math.max(0, Math.min(255, Math.round(enhanced)));
       const p = idx * 4;
       data[p] = v;
@@ -61,13 +81,21 @@ export function renderLiveLineOverlay(params: {
 }
 
 /**
- * Generates a lightweight high-contrast grayscale preview Data URL from an unmodified original photo.
- * Always keeps the original photo untouched while giving the field team an instant ridge check.
+ * Generates a lightweight high-contrast grayscale preview Data URL from an unmodified original photo
+ * AND evaluates genuine papillary ridge visibility on the actual captured photo.
  */
 export function createContrastPreviewDataUrl(
   originalDataUrl: string,
   contrastLevel = 68,
-): Promise<{ previewDataUrl: string; width: number; height: number }> {
+  sensitivity: TriggerSensitivity = 'normal',
+): Promise<{
+  previewDataUrl: string;
+  width: number;
+  height: number;
+  qualityScore: number;
+  qualityLabel: string;
+  qualityLevel: CaptureQualityLevel;
+}> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -82,12 +110,27 @@ export function createContrastPreviewDataUrl(
       const srcCanvas = document.createElement('canvas');
       srcCanvas.width = pw;
       srcCanvas.height = ph;
-      const sctx = srcCanvas.getContext('2d');
+      const sctx = srcCanvas.getContext('2d', { willReadFrequently: true });
       if (!sctx) {
         reject(new Error('Vorschau konnte nicht erzeugt werden.'));
         return;
       }
       sctx.drawImage(img, 0, 0, pw, ph);
+
+      // Evaluate actual ridge visibility on the real captured image at 240x300
+      const evalCanvas = document.createElement('canvas');
+      evalCanvas.width = 240;
+      evalCanvas.height = 300;
+      const ectx = evalCanvas.getContext('2d', { willReadFrequently: true })!;
+      ectx.drawImage(img, 0, 0, evalCanvas.width, evalCanvas.height);
+      const evalData = ectx.getImageData(0, 0, evalCanvas.width, evalCanvas.height);
+      const metrics = analyzeOvalFrame({
+        rgba: evalData.data,
+        width: evalCanvas.width,
+        height: evalCanvas.height,
+        prevLuma: null,
+        sensitivity,
+      });
 
       const outCanvas = document.createElement('canvas');
       outCanvas.width = pw;
@@ -105,6 +148,9 @@ export function createContrastPreviewDataUrl(
         previewDataUrl: outCanvas.toDataURL('image/jpeg', 0.88),
         width: origW,
         height: origH,
+        qualityScore: metrics.sharpnessScore,
+        qualityLabel: metrics.qualityRatingText,
+        qualityLevel: metrics.qualityLevel,
       });
     };
     img.onerror = () => reject(new Error('Aufnahme konnte nicht verarbeitet werden.'));

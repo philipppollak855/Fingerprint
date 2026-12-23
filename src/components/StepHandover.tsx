@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -11,6 +11,7 @@ import {
   HardDrive,
   Image as ImageIcon,
   Loader2,
+  RefreshCw,
   Usb,
 } from 'lucide-react';
 import type { AdminSettings, CaseItem } from '../types';
@@ -23,9 +24,13 @@ import {
 import {
   collectCaseExportFiles,
   downloadHandoverZip,
+  fetchLocalDesktopCapabilities,
   isDirectoryPickerSupported,
   writeArchiveToDrive,
+  writeArchiveToLocalBackend,
+  writeHandoverToLocalBackendUsb,
   writeHandoverToUsb,
+  type LocalDesktopCapabilities,
 } from '../services/storageService';
 
 interface StepHandoverProps {
@@ -49,6 +54,10 @@ export function StepHandover({
     settings.standardAttachments.filter((a) => a.enabledByDefault).map((a) => a.id),
   );
 
+  const [localCaps, setLocalCaps] = useState<LocalDesktopCapabilities | null>(null);
+  const [selectedDrivePath, setSelectedDrivePath] = useState<string>('');
+  const [scanningDrives, setScanningDrives] = useState(false);
+
   const [usbBusy, setUsbBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
@@ -56,6 +65,26 @@ export function StepHandover({
   const [usbMessage, setUsbMessage] = useState<string | null>(null);
   const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
   const [zipMessage, setZipMessage] = useState<string | null>(null);
+
+  const refreshLocalCapabilities = useCallback(async () => {
+    setScanningDrives(true);
+    try {
+      const caps = await fetchLocalDesktopCapabilities();
+      setLocalCaps(caps);
+      setSelectedDrivePath((prev) => {
+        if (prev && caps.removableDrives.some((d) => d.mountPath === prev)) {
+          return prev;
+        }
+        return caps.removableDrives[0]?.mountPath ?? '';
+      });
+    } finally {
+      setScanningDrives(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalCapabilities();
+  }, [refreshLocalCapabilities]);
 
   const { finishedFiles, originalFiles } = useMemo(
     () => collectCaseExportFiles(caseItem),
@@ -70,6 +99,9 @@ export function StepHandover({
   const usbFolderName = buildUsbFolderName(caseItem, settings.usbFolderPrefix);
   const archivePreviewPath = formatArchivePreviewPath(settings.archivePathSyntax, caseItem);
   const fsSupported = isDirectoryPickerSupported();
+  const detectedDrives = localCaps?.removableDrives ?? [];
+  const hasDetectedDrive = detectedDrives.length > 0 && Boolean(selectedDrivePath);
+  const hasFixedArchive = Boolean(localCaps?.archiveConfigured);
 
   function toggleAttachment(id: string) {
     setSelectedAttachmentIds((prev) =>
@@ -77,15 +109,23 @@ export function StepHandover({
     );
   }
 
-  async function handleWriteUsb() {
+  async function handleWriteUsb(forceBrowserPicker = false) {
     setFeedbackError(null);
     setUsbBusy(true);
     try {
-      const res = await writeHandoverToUsb({
-        caseItem,
-        settings,
-        selectedAttachments,
-      });
+      const res =
+        !forceBrowserPicker && hasDetectedDrive
+          ? await writeHandoverToLocalBackendUsb({
+              drivePath: selectedDrivePath,
+              caseItem,
+              settings,
+              selectedAttachments,
+            })
+          : await writeHandoverToUsb({
+              caseItem,
+              settings,
+              selectedAttachments,
+            });
       if (res.cancelled) return;
       if (!res.ok) {
         setFeedbackError(res.errorMessage || 'Speichern auf dem USB-Stick fehlgeschlagen.');
@@ -100,14 +140,20 @@ export function StepHandover({
     }
   }
 
-  async function handleWriteArchive() {
+  async function handleWriteArchive(forceBrowserPicker = false) {
     setFeedbackError(null);
     setArchiveBusy(true);
     try {
-      const res = await writeArchiveToDrive({
-        caseItem,
-        settings,
-      });
+      const res =
+        !forceBrowserPicker && hasFixedArchive
+          ? await writeArchiveToLocalBackend({
+              caseItem,
+              settings,
+            })
+          : await writeArchiveToDrive({
+              caseItem,
+              settings,
+            });
       if (res.cancelled) return;
       if (!res.ok) {
         setFeedbackError(res.errorMessage || 'Archivierung fehlgeschlagen.');
@@ -310,11 +356,49 @@ export function StepHandover({
             </div>
           </div>
 
-          <div className="mt-6 space-y-2 border-t border-[#EFEBE2] pt-5">
+          <div className="mt-6 space-y-2.5 border-t border-[#EFEBE2] pt-5">
+            {localCaps?.available && (
+              <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-3.5 py-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#5F5C55]">
+                    {hasDetectedDrive
+                      ? 'Erkannter USB-Stick (Direkt-Schreiben)'
+                      : 'Kein angeschlossener USB-Stick erkannt'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={scanningDrives}
+                    onClick={() => void refreshLocalCapabilities()}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#4A6B5D] hover:underline disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${scanningDrives ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>Neu suchen</span>
+                  </button>
+                </div>
+                {hasDetectedDrive && (
+                  <select
+                    aria-label="Erkannten USB-Stick auswählen"
+                    value={selectedDrivePath}
+                    onChange={(e) => setSelectedDrivePath(e.target.value)}
+                    className="mt-2 w-full rounded-lg border border-[#D8D1C3] bg-white px-2.5 py-2 text-xs font-medium text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                  >
+                    {detectedDrives.map((drive) => (
+                      <option key={drive.id} value={drive.mountPath}>
+                        {drive.label} ({drive.mountPath})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               disabled={usbBusy || finishedFiles.length === 0}
-              onClick={handleWriteUsb}
+              onClick={() => void handleWriteUsb(false)}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-5 py-3 text-[15px] font-medium text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
             >
               {usbBusy ? (
@@ -325,10 +409,24 @@ export function StepHandover({
               ) : (
                 <>
                   <Usb className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>USB-Stick auswählen & beschreiben</span>
+                  <span>
+                    {hasDetectedDrive
+                      ? 'Direkt auf USB-Stick schreiben'
+                      : 'USB-Stick auswählen & beschreiben'}
+                  </span>
                 </>
               )}
             </button>
+            {hasDetectedDrive && fsSupported && (
+              <button
+                type="button"
+                disabled={usbBusy || finishedFiles.length === 0}
+                onClick={() => void handleWriteUsb(true)}
+                className="w-full text-center text-xs text-[#6E6A61] hover:text-[#23221F] hover:underline"
+              >
+                Anderen Zielordner manuell auswählen
+              </button>
+            )}
             {usbMessage && (
               <p className="text-xs font-medium text-[#285A3A]">{usbMessage}</p>
             )}
@@ -363,13 +461,17 @@ export function StepHandover({
             {/* Live Archive Path */}
             <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-3">
               <p className="text-[11px] font-medium text-[#78746B]">
-                Automatisch erzeugter Archiv-Pfad
+                {hasFixedArchive
+                  ? 'Fest eingerichtetes Firmenarchiv (1-Klick-Ablage)'
+                  : 'Automatisch erzeugter Archiv-Pfad'}
               </p>
               <p
                 data-testid="archive-target-path"
                 className="mt-1 break-all font-mono text-xs font-medium text-[#23221F]"
               >
-                {archivePreviewPath}
+                {hasFixedArchive
+                  ? `${localCaps?.archiveBasePath}/${archivePreviewPath}`
+                  : archivePreviewPath}
               </p>
             </div>
 
@@ -418,7 +520,7 @@ export function StepHandover({
             <button
               type="button"
               disabled={archiveBusy || finishedFiles.length === 0}
-              onClick={handleWriteArchive}
+              onClick={() => void handleWriteArchive(false)}
               className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#4A6B5D] bg-white px-5 py-3 text-[15px] font-medium text-[#2F4E40] transition-colors hover:bg-[#EDF3F0] disabled:cursor-not-allowed disabled:border-[#D5D0C5] disabled:text-[#A39E94]"
             >
               {archiveBusy ? (
@@ -429,10 +531,24 @@ export function StepHandover({
               ) : (
                 <>
                   <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Archiv-Laufwerk auswählen & ablegen</span>
+                  <span>
+                    {hasFixedArchive
+                      ? 'Direkt im Firmenarchiv ablegen'
+                      : 'Archiv-Laufwerk auswählen & ablegen'}
+                  </span>
                 </>
               )}
             </button>
+            {hasFixedArchive && fsSupported && (
+              <button
+                type="button"
+                disabled={archiveBusy || finishedFiles.length === 0}
+                onClick={() => void handleWriteArchive(true)}
+                className="w-full text-center text-xs text-[#6E6A61] hover:text-[#23221F] hover:underline"
+              >
+                Anderen Archiv-Ordner manuell wählen
+              </button>
+            )}
             {archiveMessage && (
               <p className="text-xs font-medium text-[#285A3A]">{archiveMessage}</p>
             )}

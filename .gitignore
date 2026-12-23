@@ -1,6 +1,10 @@
 node_modules/
 build/
 dist/
+dist-buero/
+dist-mobil/
+data/
+.playwright-cli/
 coverage/
 .DS_Store
 *.log

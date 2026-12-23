@@ -49,10 +49,18 @@ export interface FieldSettings {
   triggerSensitivity: TriggerSensitivity;
 }
 
+const BUILD_OFFICE_SERVER_URL =
+  typeof import.meta !== 'undefined' &&
+  typeof import.meta.env?.VITE_OFFICE_SERVER_URL === 'string'
+    ? import.meta.env.VITE_OFFICE_SERVER_URL.trim()
+    : '';
+
+export const HAS_FIXED_OFFICE_SERVER = Boolean(BUILD_OFFICE_SERVER_URL);
+
 export const DEFAULT_FIELD_SETTINGS: FieldSettings = {
   autoSyncOnWifi: true,
-  syncMode: 'demo',
-  officeServerUrl: '',
+  syncMode: BUILD_OFFICE_SERVER_URL ? 'custom' : 'demo',
+  officeServerUrl: BUILD_OFFICE_SERVER_URL,
   offlineSimulation: false,
   triggerSensitivity: 'normal',
 };

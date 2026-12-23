@@ -5,6 +5,7 @@ import {
   buildUsbFolderName,
   sanitizePathSegment,
 } from '../utils/caseLogic';
+import { buildAuthHeaders } from './authTokenStore';
 
 /**
  * Storage & Filesystem Service
@@ -415,3 +416,250 @@ export async function downloadHandoverZip(params: {
 
   return { ok: true, zipFilename, fileCount };
 }
+
+// ---------------------------------------------------------------------------
+// Local Desktop OS Backend (Direct USB-Stick & Fixed Company Archive)
+// ---------------------------------------------------------------------------
+
+export interface RemovableDriveInfo {
+  id: string;
+  label: string;
+  mountPath: string;
+}
+
+export interface LocalDesktopCapabilities {
+  available: boolean;
+  authRequired?: boolean;
+  removableDrives: RemovableDriveInfo[];
+  archiveConfigured: boolean;
+  archiveBasePath: string;
+}
+
+export async function fetchLocalDesktopCapabilities(): Promise<LocalDesktopCapabilities> {
+  try {
+    const res = await fetch('/api/local/capabilities', {
+      headers: buildAuthHeaders(),
+    });
+    if (res.status === 401) {
+      return {
+        available: false,
+        authRequired: true,
+        removableDrives: [],
+        archiveConfigured: false,
+        archiveBasePath: '',
+      };
+    }
+    if (!res.ok) {
+      return {
+        available: false,
+        removableDrives: [],
+        archiveConfigured: false,
+        archiveBasePath: '',
+      };
+    }
+    const data = (await res.json()) as {
+      removableDrives?: RemovableDriveInfo[];
+      archiveConfigured?: boolean;
+      archiveBasePath?: string;
+    };
+    return {
+      available: true,
+      removableDrives: Array.isArray(data.removableDrives) ? data.removableDrives : [],
+      archiveConfigured: Boolean(data.archiveConfigured),
+      archiveBasePath: typeof data.archiveBasePath === 'string' ? data.archiveBasePath : '',
+    };
+  } catch {
+    return {
+      available: false,
+      removableDrives: [],
+      archiveConfigured: false,
+      archiveBasePath: '',
+    };
+  }
+}
+
+export async function writeHandoverToLocalBackendUsb(params: {
+  drivePath: string;
+  caseItem: CaseItem;
+  settings: AdminSettings;
+  selectedAttachments: StandardAttachment[];
+}): Promise<FilesystemActionResult> {
+  try {
+    const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
+    const { finishedFiles } = collectCaseExportFiles(params.caseItem);
+    const files = [
+      ...finishedFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
+      ...params.selectedAttachments.map((att) => ({ filename: att.name, dataUrl: att.dataUrl })),
+    ];
+
+    const res = await fetch('/api/local/write-usb', {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        drivePath: params.drivePath,
+        folderName,
+        files,
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      folderName?: string;
+      fileCount?: number;
+      message?: string;
+    } | null;
+
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          data?.message || 'Direktes Beschreiben des USB-Sticks ist fehlgeschlagen.',
+      };
+    }
+
+    return {
+      ok: true,
+      folderName: data.folderName || `${params.drivePath}/${folderName}`,
+      fileCount: data.fileCount ?? files.length,
+    };
+  } catch {
+    return {
+      ok: false,
+      errorMessage: 'Der lokale Büro-Dienst war beim Beschreiben des USB-Sticks nicht erreichbar.',
+    };
+  }
+}
+
+export async function writeArchiveToLocalBackend(params: {
+  caseItem: CaseItem;
+  settings: AdminSettings;
+}): Promise<FilesystemActionResult> {
+  try {
+    const segments = buildArchivePathSegments(params.settings.archivePathSyntax, params.caseItem);
+    const { originalFiles, finishedFiles } = collectCaseExportFiles(params.caseItem);
+
+    const res = await fetch('/api/local/write-archive', {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        segments,
+        originalFiles: originalFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
+        finishedFiles: finishedFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
+      }),
+    });
+
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      folderName?: string;
+      fileCount?: number;
+      message?: string;
+    } | null;
+
+    if (!res.ok || !data?.ok) {
+      return {
+        ok: false,
+        errorMessage:
+          data?.message || 'Die Ablage auf dem Firmenlaufwerk ist fehlgeschlagen.',
+      };
+    }
+
+    return {
+      ok: true,
+      folderName: data.folderName || segments.join('/'),
+      fileCount: data.fileCount ?? originalFiles.length + finishedFiles.length,
+    };
+  } catch {
+    return {
+      ok: false,
+      errorMessage: 'Der lokale Büro-Dienst war beim Archivieren nicht erreichbar.',
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Seat Office Workspace Sync (Shared cases & admin settings across PCs)
+// ---------------------------------------------------------------------------
+
+export interface SharedWorkspaceResult {
+  ok: boolean;
+  authRequired?: boolean;
+  cases: CaseItem[] | null;
+  settings: AdminSettings | null;
+  casesUpdatedAt: string | null;
+  settingsUpdatedAt: string | null;
+}
+
+export async function fetchSharedOfficeWorkspace(): Promise<SharedWorkspaceResult> {
+  try {
+    const res = await fetch('/api/workspace/state', {
+      headers: buildAuthHeaders(),
+    });
+    if (res.status === 401) {
+      return {
+        ok: false,
+        authRequired: true,
+        cases: null,
+        settings: null,
+        casesUpdatedAt: null,
+        settingsUpdatedAt: null,
+      };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        cases: null,
+        settings: null,
+        casesUpdatedAt: null,
+        settingsUpdatedAt: null,
+      };
+    }
+    const data = (await res.json()) as {
+      cases?: CaseItem[] | null;
+      settings?: AdminSettings | null;
+      casesUpdatedAt?: string | null;
+      settingsUpdatedAt?: string | null;
+    };
+    return {
+      ok: true,
+      cases: Array.isArray(data.cases) ? data.cases : null,
+      settings: data.settings ?? null,
+      casesUpdatedAt: data.casesUpdatedAt ?? null,
+      settingsUpdatedAt: data.settingsUpdatedAt ?? null,
+    };
+  } catch {
+    return {
+      ok: false,
+      cases: null,
+      settings: null,
+      casesUpdatedAt: null,
+      settingsUpdatedAt: null,
+    };
+  }
+}
+
+export async function pushSharedOfficeCases(cases: CaseItem[]): Promise<boolean> {
+  try {
+    const res = await fetch('/api/workspace/cases', {
+      method: 'PUT',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ cases }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function pushSharedOfficeSettings(settings: AdminSettings): Promise<boolean> {
+  try {
+    const res = await fetch('/api/workspace/settings', {
+      method: 'PUT',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ settings }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+

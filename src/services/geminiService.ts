@@ -1,4 +1,5 @@
 import type { StyleTemplateId } from '../types';
+import { buildAuthHeaders } from './authTokenStore';
 
 export interface AiProcessingResult {
   ok: boolean;
@@ -19,9 +20,9 @@ export async function requestAutomaticExtraction(params: {
   try {
     const response = await fetch('/api/process-fingerprint', {
       method: 'POST',
-      headers: {
+      headers: buildAuthHeaders({
         'Content-Type': 'application/json',
-      },
+      }),
       body: JSON.stringify({
         imageDataUrl: params.imageDataUrl,
         templateId: params.templateId,

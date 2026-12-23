@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Fingerprint,
+  FolderArchive,
   ImagePlus,
+  Loader2,
   Trash2,
   Upload,
   X,
@@ -10,6 +12,7 @@ import {
 import type { CaseItem, FingerprintPhoto } from '../types';
 import { DEFAULT_FINE_TUNE } from '../types';
 import { parseFullName, swapNameParts } from '../utils/caseLogic';
+import { importFieldPackageZip } from '../utils/zipImport';
 import {
   generateRealisticFingerprintPhoto,
   type FingerprintPattern,
@@ -51,7 +54,9 @@ export function NewCaseModal({
   const [capturedAt, setCapturedAt] = useState(() => new Date().toISOString().slice(0, 10));
   const [pendingPhotos, setPendingPhotos] = useState<PendingPhoto[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [zipImporting, setZipImporting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const zipInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -61,6 +66,7 @@ export function NewCaseModal({
     setCapturedAt(new Date().toISOString().slice(0, 10));
     setPendingPhotos([]);
     setErrorMsg(null);
+    setZipImporting(false);
   }, [isOpen]);
 
   useEffect(() => {
@@ -110,6 +116,28 @@ export function NewCaseModal({
     }
     setPendingPhotos((prev) => [...prev, ...next]);
     if (fileInputRef.current) fileInputRef.current.value = '';
+  }
+
+  async function handleZipSelect(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    setErrorMsg(null);
+    setZipImporting(true);
+    try {
+      const buffer = await file.arrayBuffer();
+      const importedCase = await importFieldPackageZip(buffer, nextCaseNumber, file.name);
+      onCreateCase(importedCase);
+      onClose();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Das Übergabe-Paket (ZIP) konnte nicht eingelesen werden.',
+      );
+    } finally {
+      setZipImporting(false);
+      if (zipInputRef.current) zipInputRef.current.value = '';
+    }
   }
 
   function handleAddSamplePhoto() {
@@ -212,6 +240,46 @@ export function NewCaseModal({
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5 p-6">
+          {/* Direct Offline ZIP Bridge from Mobile Field App */}
+          <div className="flex flex-col gap-3 rounded-xl border border-[#CFE0D7] bg-[#F4F8F6] p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <FolderArchive className="mt-0.5 h-5 w-5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+              <div>
+                <p className="text-sm font-semibold text-[#213B30]">
+                  Übergabe-Paket (.zip) aus Außenteam importieren
+                </p>
+                <p className="text-xs text-[#4C6358]">
+                  Liest Fallnamen und alle Original-Fingerabdrücke automatisch ein.
+                </p>
+              </div>
+            </div>
+            <input
+              ref={zipInputRef}
+              type="file"
+              accept=".zip,application/zip"
+              onChange={(e) => void handleZipSelect(e.target.files)}
+              className="sr-only"
+            />
+            <button
+              type="button"
+              disabled={zipImporting}
+              onClick={() => zipInputRef.current?.click()}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-[#4A6B5D] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3B574B] disabled:opacity-60 whitespace-nowrap"
+            >
+              {zipImporting ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>Wird eingelesen…</span>
+                </>
+              ) : (
+                <>
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>ZIP-Paket wählen</span>
+                </>
+              )}
+            </button>
+          </div>
+
           {/* Smart single-field quick name entry */}
           <div className="space-y-1.5">
             <label htmlFor="quick-name-input" className="block text-sm font-medium text-[#23221F]">

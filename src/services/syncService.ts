@@ -1,18 +1,21 @@
 import JSZip from 'jszip';
-import type { FieldCase, FieldSettings } from '../field/types';
+import type { FieldCapture, FieldCase, FieldSettings } from '../field/types';
 import { sanitizePathSegment } from '../utils/caseLogic';
+import { normalizeSyncEndpoint } from '../utils/syncEndpoints';
+import { buildAuthHeaders } from './authTokenStore';
 
 /**
  * Office Sync & Transfer Service
  * ----------------------------------------------------------------------------
- * All office synchronization and desktop-compatible export calls are cleanly
- * encapsulated here so Supabase, Firebase, or a private company server can be
- * connected later by replacing only `syncCaseToOffice`.
+ * Uploads full-resolution original captures one-by-one (stripping contrastPreviewDataUrl)
+ * so large multi-finger cases never hit payload size limits, attaches the Bearer token
+ * when configured, and supports desktop-compatible ZIP fallback export.
  */
 
 export interface SyncResult {
   ok: boolean;
   offline?: boolean;
+  unauthorized?: boolean;
   syncedAt?: string;
   message: string;
 }
@@ -34,10 +37,75 @@ function wait(ms: number): Promise<void> {
 }
 
 /**
+ * Strips `contrastPreviewDataUrl` before uploading so network bandwidth and server
+ * payload size stay minimal while full-resolution originals arrive intact.
+ */
+function stripCaptureForUpload(cap: FieldCapture) {
+  return {
+    captureId: cap.captureId,
+    originalDataUrl: cap.originalDataUrl,
+    fingerType: cap.fingerType,
+    fingerSide: cap.fingerSide,
+    fingerLabel: cap.fingerLabel,
+    qualityScore: cap.qualityScore,
+    qualityLabel: cap.qualityLabel,
+    capturedAt: cap.capturedAt,
+    width: cap.width,
+    height: cap.height,
+  };
+}
+
+async function uploadCaseCapturesIndividually(params: {
+  endpoint: string;
+  fieldCase: FieldCase;
+  onProgress?: (percent: number) => void;
+}): Promise<{ ok: boolean; status?: number; message?: string }> {
+  const { endpoint, fieldCase, onProgress } = params;
+  const total = Math.max(1, fieldCase.captures.length);
+
+  for (let i = 0; i < fieldCase.captures.length; i++) {
+    const singleCapture = stripCaptureForUpload(fieldCase.captures[i]);
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        caseId: fieldCase.caseId,
+        lastName: fieldCase.lastName,
+        firstName: fieldCase.firstName,
+        title: fieldCase.title,
+        createdAt: fieldCase.createdAt,
+        status: 'completed',
+        syncStatus: 'synced',
+        captures: [singleCapture],
+      }),
+    });
+
+    if (!res.ok) {
+      let msg =
+        res.status === 401
+          ? 'Der Geräte-Sicherheitsschlüssel wurde vom Büro-Server nicht akzeptiert. Bitte in den Einstellungen prüfen.'
+          : 'Das Büro konnte die Daten gerade nicht entgegennehmen. Der Fall bleibt sicher auf dem Gerät gespeichert.';
+      try {
+        const errJson = (await res.json()) as { message?: string };
+        if (errJson?.message) msg = errJson.message;
+      } catch {
+        // use default German message
+      }
+      return { ok: false, status: res.status, message: msg };
+    }
+
+    onProgress?.(Math.min(96, Math.round(((i + 1) / total) * 90) + 6));
+  }
+
+  onProgress?.(100);
+  return { ok: true };
+}
+
+/**
  * Sends a completed field case to the office desktop system.
- * - Respects `settings.offlineSimulation` and browser connectivity so offline queuing can be tested.
- * - In Demo mode: simulates realistic staged transfer with progress feedback.
- * - In Custom Server mode: POSTs the full case payload to `settings.officeServerUrl`.
+ * - Respects `settings.offlineSimulation` and browser connectivity.
+ * - Uploads each original photo individually (without contrastPreviewDataUrl) to avoid payload limits.
+ * - Automatically appends `/api/sync-case` when only a base company URL is configured.
  */
 export async function syncCaseToOffice(params: {
   fieldCase: FieldCase;
@@ -60,7 +128,7 @@ export async function syncCaseToOffice(params: {
   }
 
   if (settings.syncMode === 'custom') {
-    const endpoint = settings.officeServerUrl.trim();
+    const endpoint = normalizeSyncEndpoint(settings.officeServerUrl);
     if (!endpoint) {
       return {
         ok: false,
@@ -70,31 +138,23 @@ export async function syncCaseToOffice(params: {
     }
 
     try {
-      onProgress?.(25);
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          caseId: fieldCase.caseId,
-          lastName: fieldCase.lastName,
-          firstName: fieldCase.firstName,
-          title: fieldCase.title,
-          createdAt: fieldCase.createdAt,
-          status: fieldCase.status,
-          syncStatus: 'synced',
-          captures: fieldCase.captures,
-        }),
+      onProgress?.(10);
+      const upload = await uploadCaseCapturesIndividually({
+        endpoint,
+        fieldCase,
+        onProgress,
       });
-      onProgress?.(85);
 
-      if (!response.ok) {
+      if (!upload.ok) {
         return {
           ok: false,
+          unauthorized: upload.status === 401,
           message:
+            upload.message ||
             'Das Büro konnte die Daten gerade nicht entgegennehmen. Der Fall bleibt sicher auf dem Gerät gespeichert.',
         };
       }
-      onProgress?.(100);
+
       return {
         ok: true,
         syncedAt: new Date().toISOString(),
@@ -110,31 +170,20 @@ export async function syncCaseToOffice(params: {
     }
   }
 
-  // Clean Demo-Sync progression (also mirrors to local office server so AbdruckAtelier receives the case live)
-  onProgress?.(18);
-  await wait(220);
-  onProgress?.(54);
+  // Demo-Sync progression: mirrors captures individually to local /api/sync-case so AbdruckAtelier receives them live
+  onProgress?.(14);
+  await wait(160);
   try {
-    await fetch('/api/sync-case', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        caseId: fieldCase.caseId,
-        lastName: fieldCase.lastName,
-        firstName: fieldCase.firstName,
-        title: fieldCase.title,
-        createdAt: fieldCase.createdAt,
-        status: 'completed',
-        syncStatus: 'synced',
-        captures: fieldCase.captures,
-      }),
+    await uploadCaseCapturesIndividually({
+      endpoint: '/api/sync-case',
+      fieldCase,
+      onProgress,
     });
   } catch {
-    // Keep Demo-Sync working smoothly even if running purely static
+    onProgress?.(70);
+    await wait(180);
+    onProgress?.(100);
   }
-  onProgress?.(86);
-  await wait(200);
-  onProgress?.(100);
 
   return {
     ok: true,
@@ -145,7 +194,7 @@ export async function syncCaseToOffice(params: {
 
 /**
  * Exports a field case as a desktop-app-compatible ZIP archive containing:
- * - `case.json` matching the exact schema { caseId, lastName, firstName, createdAt, status, syncStatus, captures[] }
+ * - `case.json` matching { caseId, lastName, firstName, createdAt, status, syncStatus, captures[] }
  * - `original/` with unmodified full-resolution original photographs
  * - `vorschau/` with high-contrast ridge previews
  */
