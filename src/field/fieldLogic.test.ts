@@ -268,4 +268,61 @@ test('pickRearCameraLenses excludes front cameras and auto-prefers Macro or save
   assert.equal(selectInitialRearLens(lenses, 'back-3')?.deviceId, 'back-3');
 });
 
+test('analyzeOvalFrame recognizes realistic subtle pink-skin papillary ridges with 3D curved shading', () => {
+  const w = 280;
+  const h = 350;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      // Realistic warm pink fingertip in center (~44% width) on neutral beige table
+      const nx = (x - cx) / (w * 0.24);
+      const ny = (y - cy) / (h * 0.34);
+      const inFinger = nx * nx + ny * ny <= 1.0;
+      const p = (y * w + x) * 4;
+
+      if (inFinger) {
+        // Curved 3D finger lighting gradient (strong side-to-side shading)
+        const shading = -22 * nx - 12 * ny;
+        // Subtle real human papillary ridges (~5.5px wavelength, only ±4.5 gray levels!)
+        const dist = Math.hypot((x - cx) * 1.15, (y - cy) * 0.85);
+        const ridge = Math.sin((dist * 2 * Math.PI) / 5.8) * 4.5;
+        // Red channel has less ridge contrast (subsurface scattering), Green/Blue carry real ridges
+        buf[p] = Math.max(0, Math.min(255, Math.round(205 + shading + ridge * 0.45)));
+        buf[p + 1] = Math.max(0, Math.min(255, Math.round(145 + shading + ridge * 1.05)));
+        buf[p + 2] = Math.max(0, Math.min(255, Math.round(128 + shading + ridge * 1.1)));
+      } else {
+        // Soft blurred beige wooden table background
+        buf[p] = 178;
+        buf[p + 1] = 160;
+        buf[p + 2] = 138;
+      }
+      buf[p + 3] = 255;
+    }
+  }
+
+  const res1 = analyzeOvalFrame({
+    rgba: buf,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+  const res2 = analyzeOvalFrame({
+    rgba: buf,
+    width: w,
+    height: h,
+    prevLuma: res1.lumaFrame,
+    sensitivity: 'normal',
+  });
+
+  assert.equal(res2.lightOk, true);
+  assert.equal(res2.sharpnessOk, true, `Expected real-skin sharpnessOk=true, got score=${res2.sharpnessScore} cov=${res2.ridgeCoverage}`);
+  assert.equal(res2.state, 'green');
+  assert.ok(res2.qualityLevel === 'good' || res2.qualityLevel === 'fair');
+});
+
+
 

@@ -5,6 +5,8 @@ import type { StyleTemplateId, ViewerMode } from '../types';
 interface CompareSliderProps {
   originalDataUrl: string;
   resultDataUrl: string;
+  /** Optional 1:1 pixel-aligned result image for split slider (e.g. when resultDataUrl is a framed card) */
+  splitResultDataUrl?: string;
   redOverlayDataUrl: string;
   templateId: StyleTemplateId;
   viewerMode: ViewerMode;
@@ -15,6 +17,7 @@ interface CompareSliderProps {
 export function CompareSlider({
   originalDataUrl,
   resultDataUrl,
+  splitResultDataUrl,
   redOverlayDataUrl,
   templateId,
   viewerMode,
@@ -36,7 +39,6 @@ export function CompareSlider({
   }, []);
 
   const isTransparentPreview = templateId === 'engraving-transparent';
-  const isMemorialCard = templateId === 'memorial-card';
 
   return (
     <div className="space-y-4">
@@ -139,7 +141,7 @@ export function CompareSlider({
               }`}
             >
               <img
-                src={isMemorialCard ? resultDataUrl : resultDataUrl}
+                src={splitResultDataUrl || resultDataUrl}
                 alt={`Aufbereitetes Ergebnis (${photoLabel})`}
                 referrerPolicy="no-referrer"
                 draggable={false}

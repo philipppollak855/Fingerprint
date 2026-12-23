@@ -17,6 +17,7 @@ import type {
   CaseItem,
   FineTuneSettings,
   FingerprintPhoto,
+  FingertipMaskRect,
   StyleTemplateId,
   ViewerMode,
 } from '../types';
@@ -109,18 +110,20 @@ export function StepProcess({
 
   const applyCanvasRendering = async (
     photo: FingerprintPhoto,
-    sourceUrl: string,
     templateId: StyleTemplateId,
     fineTune: FineTuneSettings,
     mode: 'ai' | 'local',
+    fingertipMask?: FingertipMaskRect | null,
+    aiQualityNote?: string,
   ) => {
     const jobId = ++renderJobRef.current;
+    // ALWAYS extract 1:1 directly from the unmodified original photo!
     const bundle = await processFingerprintOutputs({
-      sourceDataUrl: sourceUrl,
+      sourceDataUrl: photo.originalDataUrl,
       templateId,
       fullName,
       fineTune,
-      isAlreadyCleanedByAi: mode === 'ai',
+      fingertipMask,
     });
 
     if (jobId !== renderJobRef.current) return;
@@ -132,8 +135,10 @@ export function StepProcess({
 
     onUpdatePhoto(photo.id, (current) => ({
       ...current,
-      processedBaseDataUrl: sourceUrl,
+      processedBaseDataUrl: photo.originalDataUrl,
       processedMode: mode,
+      fingertipMask: bundle.usedMask,
+      aiQualityNote: aiQualityNote !== undefined ? aiQualityNote : current.aiQualityNote,
       templateId,
       fineTune,
       finalPreviewDataUrl: bundle.finalPreviewDataUrl,
@@ -148,13 +153,12 @@ export function StepProcess({
     if (!activePhoto || !activePhoto.finalPreviewDataUrl || redOverlayMap[activePhoto.id]) {
       return;
     }
-    const baseSource = activePhoto.processedBaseDataUrl || activePhoto.originalDataUrl;
     processFingerprintOutputs({
-      sourceDataUrl: baseSource,
+      sourceDataUrl: activePhoto.originalDataUrl,
       templateId: activePhoto.templateId ?? selectedTemplate,
       fullName,
       fineTune: activePhoto.fineTune,
-      isAlreadyCleanedByAi: activePhoto.processedMode === 'ai',
+      fingertipMask: activePhoto.fingertipMask,
     })
       .then((bundle) => {
         setRedOverlayMap((prev) => ({
@@ -182,20 +186,27 @@ export function StepProcess({
         customInstruction: instruction,
       });
 
-      if (!result.ok || !result.processedDataUrl) {
+      if (!result.ok || !result.fingertipMask) {
         setErrorBanner(
           result.message ||
-            'Die automatische Freistellung ist gerade nicht verfügbar. Nutzen Sie direkt den „Direkt-Kontrast-Modus (ohne KI)“.',
+            'Die automatische Finger-Erkennung ist gerade nicht verfügbar. Nutzen Sie direkt den „Direkt-Kontrast-Modus (ohne KI)“.',
         );
         return;
       }
 
+      const nextFineTune: FineTuneSettings = {
+        contrast: result.recommendedContrast ?? activePhoto.fineTune.contrast,
+        brightness: result.recommendedBrightness ?? activePhoto.fineTune.brightness,
+        edgeSoftness: activePhoto.fineTune.edgeSoftness,
+      };
+
       await applyCanvasRendering(
         activePhoto,
-        result.processedDataUrl,
         selectedTemplate,
-        activePhoto.fineTune,
+        nextFineTune,
         'ai',
+        result.fingertipMask,
+        result.qualityNote,
       );
     } finally {
       setIsAiRunning(false);
@@ -209,10 +220,11 @@ export function StepProcess({
     try {
       await applyCanvasRendering(
         activePhoto,
-        activePhoto.originalDataUrl,
         targetTemplate,
         activePhoto.fineTune,
         'local',
+        null,
+        '',
       );
     } catch {
       setErrorBanner('Das Bild konnte lokal nicht verarbeitet werden. Bitte prüfen Sie die Datei.');
@@ -225,9 +237,14 @@ export function StepProcess({
     setSelectedTemplate(templateId);
     // If photo already has a processed output, immediately re-render in the newly chosen style
     if (activePhoto.finalPreviewDataUrl) {
-      const base = activePhoto.processedBaseDataUrl || activePhoto.originalDataUrl;
       const mode = activePhoto.processedMode || 'local';
-      await applyCanvasRendering(activePhoto, base, templateId, activePhoto.fineTune, mode);
+      await applyCanvasRendering(
+        activePhoto,
+        templateId,
+        activePhoto.fineTune,
+        mode,
+        activePhoto.fingertipMask,
+      );
     }
   }
 
@@ -237,9 +254,14 @@ export function StepProcess({
       ...patch,
     };
     onUpdatePhoto(activePhoto.id, (p) => ({ ...p, fineTune: nextTune }));
-    const base = activePhoto.processedBaseDataUrl || activePhoto.originalDataUrl;
     const mode = activePhoto.processedMode || 'local';
-    await applyCanvasRendering(activePhoto, base, selectedTemplate, nextTune, mode);
+    await applyCanvasRendering(
+      activePhoto,
+      selectedTemplate,
+      nextTune,
+      mode,
+      activePhoto.fingertipMask,
+    );
   }
 
   const hasProcessedAny = workingPhotos.some((p) => Boolean(p.finalPreviewDataUrl));
@@ -524,15 +546,27 @@ export function StepProcess({
           </div>
 
           {hasCurrentProcessed && activePhoto.finalPreviewDataUrl ? (
-            <CompareSlider
-              originalDataUrl={activePhoto.originalDataUrl}
-              resultDataUrl={activePhoto.finalPreviewDataUrl}
-              redOverlayDataUrl={currentRedOverlay}
-              templateId={selectedTemplate}
-              viewerMode={viewerMode}
-              onViewerModeChange={setViewerMode}
-              photoLabel={activePhoto.label}
-            />
+            <div className="space-y-3">
+              {activePhoto.aiQualityNote && (
+                <p className="rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] px-3.5 py-2 text-xs text-[#4F4C46]">
+                  {activePhoto.aiQualityNote}
+                </p>
+              )}
+              <CompareSlider
+                originalDataUrl={activePhoto.originalDataUrl}
+                resultDataUrl={activePhoto.finalPreviewDataUrl}
+                splitResultDataUrl={
+                  selectedTemplate === 'memorial-card'
+                    ? activePhoto.exportJpgDataUrl || activePhoto.finalPreviewDataUrl
+                    : activePhoto.finalPreviewDataUrl
+                }
+                redOverlayDataUrl={currentRedOverlay}
+                templateId={selectedTemplate}
+                viewerMode={viewerMode}
+                onViewerModeChange={setViewerMode}
+                photoLabel={activePhoto.label}
+              />
+            </div>
           ) : (
             <div className="flex flex-col items-center justify-center py-4 text-center">
               <div className="relative aspect-[4/4.6] max-h-[440px] w-full max-w-[380px] overflow-hidden rounded-2xl border border-[#E5E0D5] bg-[#F5F2EB] p-3">

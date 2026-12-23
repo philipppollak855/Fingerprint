@@ -495,8 +495,8 @@ export function CameraAssistantView({
     if (cameraMode === 'initializing') return;
 
     const analysisCanvas = document.createElement('canvas');
-    analysisCanvas.width = 240;
-    analysisCanvas.height = 300;
+    analysisCanvas.width = 280;
+    analysisCanvas.height = 350;
     analysisCanvasRef.current = analysisCanvas;
     const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
 
@@ -507,6 +507,34 @@ export function CameraAssistantView({
 
     let rafId = 0;
     let lastAnalyzeTime = 0;
+
+    // Computes aspect-ratio-safe centered crop rectangle inside raw camera video
+    // matching what the user actually sees inside the white oval guide.
+    const computeVideoCrop = (
+      vw: number,
+      vh: number,
+      targetAspect: number,
+      digitalZoom: number,
+      roiFraction: number,
+    ) => {
+      const videoAspect = vw / Math.max(1, vh);
+      let baseW = vw;
+      let baseH = vh;
+      if (videoAspect > targetAspect) {
+        baseW = vh * targetAspect;
+      } else {
+        baseH = vw / targetAspect;
+      }
+      const scale = Math.max(1, digitalZoom) / roiFraction;
+      const cropW = Math.min(vw, baseW / scale);
+      const cropH = Math.min(vh, baseH / scale);
+      return {
+        sx: (vw - cropW) / 2,
+        sy: (vh - cropH) / 2,
+        sw: cropW,
+        sh: cropH,
+      };
+    };
 
     const loop = (now: number) => {
       rafId = requestAnimationFrame(loop);
@@ -553,14 +581,19 @@ export function CameraAssistantView({
             const vw = video.videoWidth;
             const vh = video.videoHeight;
             const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
-            const cropW = vw / digitalZoom;
-            const cropH = vh / digitalZoom;
+            const { sx, sy, sw, sh } = computeVideoCrop(
+              vw,
+              vh,
+              lineBufCanvas.width / lineBufCanvas.height,
+              digitalZoom,
+              1.0,
+            );
             lineBufCtx.drawImage(
               video,
-              (vw - cropW) / 2,
-              (vh - cropH) / 2,
-              cropW,
-              cropH,
+              sx,
+              sy,
+              sw,
+              sh,
               0,
               0,
               lineBufCanvas.width,
@@ -586,14 +619,21 @@ export function CameraAssistantView({
           const vw = video.videoWidth;
           const vh = video.videoHeight;
           const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
-          const cropW = vw / digitalZoom;
-          const cropH = vh / digitalZoom;
+          // Crop strictly the central oval zone (62% of viewport) at native camera pixels
+          // so real human papillary ridges retain 4..10 px wavelength instead of shrinking below Nyquist.
+          const { sx, sy, sw, sh } = computeVideoCrop(
+            vw,
+            vh,
+            analysisCanvas.width / analysisCanvas.height,
+            digitalZoom,
+            0.62,
+          );
           analysisCtx.drawImage(
             video,
-            (vw - cropW) / 2,
-            (vh - cropH) / 2,
-            cropW,
-            cropH,
+            sx,
+            sy,
+            sw,
+            sh,
             0,
             0,
             analysisCanvas.width,

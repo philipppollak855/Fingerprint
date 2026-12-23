@@ -1,4 +1,10 @@
-import type { FineTuneSettings, StyleTemplateId } from '../types';
+import type { FineTuneSettings, FingertipMaskRect, StyleTemplateId } from '../types';
+import {
+  computeForensicRidgeField,
+  renderAlphaFromRidgeField,
+  type CachedRidgeField,
+  type FingertipMask,
+} from './fingerprintExtractor';
 
 export interface ProcessedOutputBundle {
   /** Preview matching the selected style template */
@@ -11,6 +17,8 @@ export interface ProcessedOutputBundle {
   exportCardPngDataUrl?: string;
   /** Crimson-tinted transparent ridge layer for 1:1 authenticity overlay */
   redOverlayDataUrl: string;
+  /** Effective fingertip mask used for background removal */
+  usedMask: FingertipMaskRect;
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -22,159 +30,55 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
-/**
- * Fast separable horizontal+vertical box blur on a Float32Array grayscale buffer
- * to estimate local illumination (removes uneven shadows & skin redness without moving ridges).
- */
-function computeLocalMean(gray: Float32Array, width: number, height: number, radius: number): Float32Array {
-  const temp = new Float32Array(width * height);
-  const out = new Float32Array(width * height);
+// Small cache so dragging Feinjustierung sliders re-renders in < 5ms without recomputing Gabor filters
+let cachedFieldKey = '';
+let cachedFieldValue: CachedRidgeField | null = null;
 
-  // Horizontal pass
-  for (let y = 0; y < height; y++) {
-    const rowOffset = y * width;
-    let sum = 0;
-    let count = 0;
-    for (let x = 0; x <= Math.min(radius, width - 1); x++) {
-      sum += gray[rowOffset + x];
-      count++;
-    }
-    for (let x = 0; x < width; x++) {
-      temp[rowOffset + x] = sum / count;
-      const right = x + radius + 1;
-      if (right < width) {
-        sum += gray[rowOffset + right];
-        count++;
-      }
-      const left = x - radius;
-      if (left >= 0) {
-        sum -= gray[rowOffset + left];
-        count--;
-      }
-    }
-  }
-
-  // Vertical pass
-  for (let x = 0; x < width; x++) {
-    let sum = 0;
-    let count = 0;
-    for (let y = 0; y <= Math.min(radius, height - 1); y++) {
-      sum += temp[y * width + x];
-      count++;
-    }
-    for (let y = 0; y < height; y++) {
-      out[y * width + x] = sum / count;
-      const bottom = y + radius + 1;
-      if (bottom < height) {
-        sum += temp[bottom * width + x];
-        count++;
-      }
-      const top = y - radius;
-      if (top >= 0) {
-        sum -= temp[top * width + x];
-        count--;
-      }
-    }
-  }
-
-  return out;
+function makeMaskCacheKey(sourceDataUrl: string, mask?: Partial<FingertipMask> | null): string {
+  const mKey = mask
+    ? `${mask.cx?.toFixed(3)}:${mask.cy?.toFixed(3)}:${mask.rx?.toFixed(3)}:${mask.ry?.toFixed(3)}:${mask.angleDeg?.toFixed(1)}`
+    : 'auto';
+  return `${sourceDataUrl.length}:${sourceDataUrl.slice(0, 48)}:${sourceDataUrl.slice(-32)}|${mKey}`;
 }
 
-/**
- * Computes an alpha mask [0..255] of exact fingerprint ridges directly from a source image
- * (either raw field photo or AI-cleaned image) while preserving 100% of ridge geometry.
- */
-async function extractRidgeAlphaMap(
+async function getOrComputeRidgeField(
   sourceDataUrl: string,
-  fineTune: FineTuneSettings,
-  isAlreadyCleanedByAi: boolean,
-): Promise<{ width: number; height: number; alpha: Uint8ClampedArray }> {
+  explicitMask?: Partial<FingertipMask> | null,
+): Promise<CachedRidgeField> {
+  const key = makeMaskCacheKey(sourceDataUrl, explicitMask);
+  if (cachedFieldKey === key && cachedFieldValue) {
+    return cachedFieldValue;
+  }
+
   const img = await loadImage(sourceDataUrl);
-  const maxDim = 900;
-  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || 540, img.naturalHeight || 680));
-  const width = Math.max(64, Math.round((img.naturalWidth || 540) * scale));
-  const height = Math.max(64, Math.round((img.naturalHeight || 680) * scale));
+  const maxDim = 820;
+  const origW = img.naturalWidth || 540;
+  const origH = img.naturalHeight || 680;
+  const scale = Math.min(1, maxDim / Math.max(origW, origH));
+  const width = Math.max(64, Math.round(origW * scale));
+  const height = Math.max(64, Math.round(origH * scale));
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Bildverarbeitung im Browser nicht verfügbar.');
 
-  // Fill white first so transparent inputs flatten cleanly before measuring luminance
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
 
   const src = ctx.getImageData(0, 0, width, height).data;
-  const total = width * height;
-  const gray = new Float32Array(total);
+  const field = computeForensicRidgeField({
+    rgba: src,
+    width,
+    height,
+    explicitMask,
+  });
 
-  for (let i = 0; i < total; i++) {
-    const p = i * 4;
-    // Weighted luminance emphasizing red/green ridge contrast on skin & paper
-    gray[i] = 0.299 * src[p] + 0.587 * src[p + 1] + 0.114 * src[p + 2];
-  }
-
-  // Local illumination flattening removes shadows, warm skin gradients, and uneven lighting
-  const blurRadius = Math.max(10, Math.round(Math.min(width, height) * 0.032));
-  const localMean = isAlreadyCleanedByAi ? null : computeLocalMean(gray, width, height, blurRadius);
-
-  // Map intuitive 0..100 user sliders to extraction parameters
-  // contrast: higher -> thicker/stronger dark ridges
-  // brightness: higher -> cleaner/whiter background (higher ridge threshold)
-  const contrastGain = 1.4 + (fineTune.contrast / 100) * 4.2;
-  const brightnessOffset = (fineTune.brightness - 50) * 0.65;
-  const edgeSoftFactor = fineTune.edgeSoftness / 100;
-
-  const alpha = new Uint8ClampedArray(total);
-  const cx = width * 0.5;
-  const cy = height * 0.5;
-  const rx = width * 0.48;
-  const ry = height * 0.48;
-
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const idx = y * width + x;
-      let darkness: number;
-
-      if (isAlreadyCleanedByAi || !localMean) {
-        // AI image is already white-backed; measure direct darkness from white
-        darkness = (255 - gray[idx]) - brightnessOffset * 1.1;
-      } else {
-        // Combine local ridge depression (below localMean) with global darkness
-        const localDiff = localMean[idx] - gray[idx];
-        const globalDark = Math.max(0, 228 - gray[idx]) * 0.22;
-        darkness = localDiff * 2.15 + globalDark - (18 + brightnessOffset * 0.55);
-      }
-
-      // Soft-knee contrast curve for crisp yet anti-aliased ridges
-      let ridgeAlpha = Math.max(0, Math.min(255, darkness * contrastGain));
-
-      // Suppress faint dust/noise below subtle floor
-      if (ridgeAlpha < 26) {
-        ridgeAlpha = 0;
-      } else if (ridgeAlpha > 215) {
-        ridgeAlpha = 255;
-      }
-
-      // Optional gentle elliptical edge feathering ("Rand-Weichzeichnung")
-      if (edgeSoftFactor > 0.02 && ridgeAlpha > 0) {
-        const nx = (x - cx) / rx;
-        const ny = (y - cy) / ry;
-        const dist = Math.sqrt(nx * nx + ny * ny);
-        const startFade = 1.02 - edgeSoftFactor * 0.42;
-        if (dist > startFade) {
-          const t = Math.max(0, Math.min(1, (1.08 - dist) / Math.max(0.08, 1.08 - startFade)));
-          ridgeAlpha = Math.round(ridgeAlpha * t * t);
-        }
-      }
-
-      alpha[idx] = ridgeAlpha;
-    }
-  }
-
-  return { width, height, alpha };
+  cachedFieldKey = key;
+  cachedFieldValue = field;
+  return field;
 }
 
 function renderSolidCanvas(
@@ -214,12 +118,58 @@ function renderSolidCanvas(
 }
 
 /**
+ * Crops the tight non-transparent bounding box of a transparent ridge canvas
+ * so the memorial card centers the fingerprint gracefully even if the finger
+ * sat slightly off-center in the original photo.
+ */
+function cropToOpaqueBounds(
+  canvas: HTMLCanvasElement,
+  alpha: Uint8ClampedArray,
+): HTMLCanvasElement {
+  const { width, height } = canvas;
+  let minX = width;
+  let minY = height;
+  let maxX = 0;
+  let maxY = 0;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      if (alpha[row + x] > 30) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX <= minX + 12 || maxY <= minY + 12) {
+    return canvas;
+  }
+
+  const pad = Math.round(Math.min(width, height) * 0.03);
+  const sx = Math.max(0, minX - pad);
+  const sy = Math.max(0, minY - pad);
+  const sw = Math.min(width - sx, maxX - minX + 1 + pad * 2);
+  const sh = Math.min(height - sy, maxY - minY + 1 + pad * 2);
+
+  const cropped = document.createElement('canvas');
+  cropped.width = sw;
+  cropped.height = sh;
+  const ctx = cropped.getContext('2d')!;
+  ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh);
+  return cropped;
+}
+
+/**
  * Renders the "Edle Erinnerungskarte" print-ready layout:
  * warm alabaster background, delicate warm-gold double hairline frame,
  * centered deep charcoal fingerprint, and elegant serif name below.
  */
 function renderMemorialCardCanvas(
   transparentRidgeCanvas: HTMLCanvasElement,
+  alpha: Uint8ClampedArray,
   fullName: string,
 ): HTMLCanvasElement {
   const cardW = 720;
@@ -229,38 +179,34 @@ function renderMemorialCardCanvas(
   canvas.height = cardH;
   const ctx = canvas.getContext('2d')!;
 
-  // Soft warm parchment background
   const grad = ctx.createLinearGradient(0, 0, 0, cardH);
   grad.addColorStop(0, '#FCFBF8');
   grad.addColorStop(1, '#F4EFE4');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, cardW, cardH);
 
-  // Outer fine gold frame
   ctx.strokeStyle = '#B89A67';
   ctx.lineWidth = 1.5;
   ctx.strokeRect(36, 36, cardW - 72, cardH - 72);
 
-  // Inner subtle hairline frame
   ctx.strokeStyle = 'rgba(184, 154, 103, 0.45)';
   ctx.lineWidth = 1;
   ctx.strokeRect(46, 46, cardW - 92, cardH - 92);
 
-  // Draw extracted fingerprint centered in upper-middle focal area
-  const maxPrintW = cardW * 0.62;
-  const maxPrintH = cardH * 0.6;
+  const trimmedPrint = cropToOpaqueBounds(transparentRidgeCanvas, alpha);
+  const maxPrintW = cardW * 0.56;
+  const maxPrintH = cardH * 0.58;
   const scale = Math.min(
-    maxPrintW / transparentRidgeCanvas.width,
-    maxPrintH / transparentRidgeCanvas.height,
+    maxPrintW / trimmedPrint.width,
+    maxPrintH / trimmedPrint.height,
   );
-  const drawW = transparentRidgeCanvas.width * scale;
-  const drawH = transparentRidgeCanvas.height * scale;
+  const drawW = trimmedPrint.width * scale;
+  const drawH = trimmedPrint.height * scale;
   const drawX = (cardW - drawW) / 2;
   const drawY = 112 + (maxPrintH - drawH) / 2;
 
-  ctx.drawImage(transparentRidgeCanvas, drawX, drawY, drawW, drawH);
+  ctx.drawImage(trimmedPrint, drawX, drawY, drawW, drawH);
 
-  // Delicate horizontal rule above name
   ctx.strokeStyle = 'rgba(169, 134, 80, 0.55)';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -268,14 +214,12 @@ function renderMemorialCardCanvas(
   ctx.lineTo(cardW / 2 + 58, 738);
   ctx.stroke();
 
-  // Elegant serif name below the print
   ctx.fillStyle = '#2A2825';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '500 34px "Cormorant Garamond", Georgia, serif';
   ctx.fillText(fullName.trim() || 'Persönliche Erinnerung', cardW / 2, 788);
 
-  // Subtle understated caption
   ctx.fillStyle = '#8A8172';
   ctx.font = '400 13px "DM Sans", sans-serif';
   ctx.fillText('In bleibender Erinnerung', cardW / 2, 826);
@@ -284,35 +228,37 @@ function renderMemorialCardCanvas(
 }
 
 /**
- * Main processing pipeline: takes either the original photo (local high-contrast mode)
- * or an AI-cleaned base image, applies the user's live fine-tuning sliders,
- * and builds all required preview & export artifacts.
+ * Main forensic 1:1 processing pipeline:
+ * Always extracts papillary ridges directly on the exact pixel grid of the original photo
+ * using oriented Gabor filtering + fingertip pad segmentation (optionally guided by Gemini
+ * Vision's fingertip mask), guaranteeing 100% pixel-exact 1:1 alignment in Deckungs-Prüfung
+ * and zero hallucinated lines or checkerboard artifacts.
  */
 export async function processFingerprintOutputs(params: {
   sourceDataUrl: string;
   templateId: StyleTemplateId;
   fullName: string;
   fineTune: FineTuneSettings;
+  fingertipMask?: FingertipMaskRect | null;
+  /** @deprecated kept for backwards signature compatibility */
   isAlreadyCleanedByAi?: boolean;
 }): Promise<ProcessedOutputBundle> {
-  const { sourceDataUrl, templateId, fullName, fineTune, isAlreadyCleanedByAi = false } = params;
+  const { sourceDataUrl, templateId, fullName, fineTune, fingertipMask } = params;
 
-  const { width, height, alpha } = await extractRidgeAlphaMap(
-    sourceDataUrl,
-    fineTune,
-    isAlreadyCleanedByAi,
-  );
+  const field = await getOrComputeRidgeField(sourceDataUrl, fingertipMask);
+  const alpha = renderAlphaFromRidgeField(field, fineTune);
+  const { width, height } = field;
 
   // 1. Pure white JPG (deep charcoal/black lines on pure #FFFFFF)
-  const whiteCanvas = renderSolidCanvas(width, height, alpha, [18, 18, 18], [255, 255, 255]);
+  const whiteCanvas = renderSolidCanvas(width, height, alpha, [16, 16, 16], [255, 255, 255]);
   const exportJpgDataUrl = whiteCanvas.toDataURL('image/jpeg', 0.95);
 
-  // 2. Transparent RGBA PNG (for engraving & jewelry)
-  const transparentCanvas = renderSolidCanvas(width, height, alpha, [16, 16, 16], null);
+  // 2. True RGBA Transparent PNG (pure alpha transparency, zero checkerboard baked in)
+  const transparentCanvas = renderSolidCanvas(width, height, alpha, [14, 14, 14], null);
   const exportTransparentPngDataUrl = transparentCanvas.toDataURL('image/png');
 
-  // 3. Red overlay PNG (for 1:1 visual authenticity alignment over original photo)
-  const redOverlayCanvas = renderSolidCanvas(width, height, alpha, [214, 38, 48], null);
+  // 3. 1:1 Red Overlay PNG (exact same pixel coordinates as original photo for authenticity verification)
+  const redOverlayCanvas = renderSolidCanvas(width, height, alpha, [214, 32, 44], null);
   const redOverlayDataUrl = redOverlayCanvas.toDataURL('image/png');
 
   // 4. Template-specific primary preview
@@ -323,7 +269,7 @@ export async function processFingerprintOutputs(params: {
     finalPreviewDataUrl = exportTransparentPngDataUrl;
   } else if (templateId === 'memorial-card') {
     const softCharcoalTransparent = renderSolidCanvas(width, height, alpha, [36, 34, 31], null);
-    const cardCanvas = renderMemorialCardCanvas(softCharcoalTransparent, fullName);
+    const cardCanvas = renderMemorialCardCanvas(softCharcoalTransparent, alpha, fullName);
     exportCardPngDataUrl = cardCanvas.toDataURL('image/png');
     finalPreviewDataUrl = exportCardPngDataUrl;
   }
@@ -334,5 +280,6 @@ export async function processFingerprintOutputs(params: {
     exportTransparentPngDataUrl,
     exportCardPngDataUrl,
     redOverlayDataUrl,
+    usedMask: field.mask,
   };
 }

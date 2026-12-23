@@ -117,12 +117,33 @@ export function createContrastPreviewDataUrl(
       }
       sctx.drawImage(img, 0, 0, pw, ph);
 
-      // Evaluate actual ridge visibility on the real captured image at 240x300
+      // Evaluate actual ridge visibility on the centered fingertip oval at 280x350
       const evalCanvas = document.createElement('canvas');
-      evalCanvas.width = 240;
-      evalCanvas.height = 300;
+      evalCanvas.width = 280;
+      evalCanvas.height = 350;
       const ectx = evalCanvas.getContext('2d', { willReadFrequently: true })!;
-      ectx.drawImage(img, 0, 0, evalCanvas.width, evalCanvas.height);
+      const targetAspect = evalCanvas.width / evalCanvas.height;
+      const imgAspect = origW / Math.max(1, origH);
+      let baseW = origW;
+      let baseH = origH;
+      if (imgAspect > targetAspect) {
+        baseW = origH * targetAspect;
+      } else {
+        baseH = origW / targetAspect;
+      }
+      const roiW = baseW * 0.72;
+      const roiH = baseH * 0.72;
+      ectx.drawImage(
+        img,
+        (origW - roiW) / 2,
+        (origH - roiH) / 2,
+        roiW,
+        roiH,
+        0,
+        0,
+        evalCanvas.width,
+        evalCanvas.height,
+      );
       const evalData = ectx.getImageData(0, 0, evalCanvas.width, evalCanvas.height);
       const metrics = analyzeOvalFrame({
         rgba: evalData.data,

@@ -128,3 +128,34 @@ test('writeCaseToLocalArchive writes 01_Original and 02_Fertig strictly inside a
     fs.rmSync(tmpArchive, { recursive: true, force: true });
   }
 });
+
+test('loadPersistentEnv falls back to ~/.abdruckatelier.env when project .env is absent and preserves priority', async () => {
+  const { loadPersistentEnv } = await import('./envLoader');
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'abdruck-env-'));
+  const fakeHome = path.join(tmpRoot, 'home');
+  const fakeProject = path.join(tmpRoot, 'workspace', 'Fingerprint-main');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeProject, { recursive: true });
+
+  try {
+    fs.writeFileSync(
+      path.join(fakeHome, '.abdruckatelier.env'),
+      'GEMINI_API_KEY=persistent-home-key\nSYNC_API_TOKEN=home-token\n',
+    );
+
+    const env1: Record<string, string | undefined> = { GEMINI_API_KEY: 'MY_GEMINI_API_KEY' };
+    const r1 = loadPersistentEnv({ projectDir: fakeProject, homeDir: fakeHome, targetEnv: env1 });
+    assert.equal(env1.GEMINI_API_KEY, 'persistent-home-key');
+    assert.equal(env1.SYNC_API_TOKEN, 'home-token');
+    assert.equal(r1.loadedFiles.length, 1);
+
+    // Local project .env takes precedence over home fallback when present
+    fs.writeFileSync(path.join(fakeProject, '.env'), 'GEMINI_API_KEY=local-override-key\n');
+    const env2: Record<string, string | undefined> = {};
+    loadPersistentEnv({ projectDir: fakeProject, homeDir: fakeHome, targetEnv: env2 });
+    assert.equal(env2.GEMINI_API_KEY, 'local-override-key');
+    assert.equal(env2.SYNC_API_TOKEN, 'home-token');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -24,6 +24,14 @@ export interface FineTuneSettings {
   edgeSoftness: number;
 }
 
+export interface FingertipMaskRect {
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  angleDeg: number;
+}
+
 export interface FingerprintPhoto {
   id: string;
   label: string; // e.g. "Daumen rechts", "Zeigefinger rechts"
@@ -31,6 +39,10 @@ export interface FingerprintPhoto {
   quality: QualityRating;
   originalDataUrl: string;
   selectedForProcessing: boolean;
+  /** Optional normalized fingertip ellipse detected by AI Vision or auto-segmentation */
+  fingertipMask?: FingertipMaskRect;
+  /** Optional calm German analysis hint from automatic extraction */
+  aiQualityNote?: string;
   /** Base output from AI or local extraction (before fine-tune sliders) */
   processedBaseDataUrl?: string;
   processedMode?: 'ai' | 'local';

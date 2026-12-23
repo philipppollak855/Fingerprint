@@ -1,9 +1,9 @@
-import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import { loadPersistentEnv } from './server/envLoader';
 import {
   buildAllowedOrigins,
   isOriginAllowed,
@@ -22,6 +22,11 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const envLoad = loadPersistentEnv({ projectDir: __dirname });
+if (envLoad.loadedFiles.length > 0) {
+  console.log(`Konfiguration geladen aus: ${envLoad.loadedFiles.join(', ')}`);
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const distDir = path.resolve(__dirname, 'dist');
@@ -43,15 +48,6 @@ const allowedOrigins = buildAllowedOrigins({
 });
 
 const store = createDiskStore(DATA_DIR);
-
-const DEFAULT_PROMPTS: Record<string, string> = {
-  'classic-white':
-    'Extrahiere den Fingerabdruck aus diesem Foto auf einen absolut reinweißen Hintergrund (#FFFFFF) mit tiefschwarzen, gestochen scharfen Linien. WICHTIGSTE REGEL: Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung, jedes Linienende und den exakten Verlauf aller Papillarlinien zu 100 % unverändert an derselben Position und im selben Maßstab. Entferne ausschließlich Hintergrund, Hautrötungen, Schatten, Poren-Rauschen und grobe Verunreinigungen. Erfinde keine neuen Linien und verändere keine bestehende Linie.',
-  'engraving-transparent':
-    'Stelle die Papillarlinien dieses Fingerabdrucks als hochkontrastige, saubere schwarze Linien auf reinweißem/freigestelltem Hintergrund für Schmuck- und Lasergravur frei. WICHTIGSTE REGEL: Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien zu 100 % unverändert an derselben Position und im selben Maßstab. Entferne ausschließlich Hintergrund, Hauttöne, Schatten und Verunreinigungen. Erfinde keine neuen Linien.',
-  'memorial-card':
-    'Bereite den Fingerabdruck aus diesem Foto als tiefschwarze, klare Linien auf reinweißem Hintergrund für eine edle Erinnerungskarte auf. WICHTIGSTE REGEL: Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien zu 100 % unverändert an derselben Position und im selben Maßstab. Entferne ausschließlich Hintergrund, Hautrötungen, Schatten und grobe Verunreinigungen. Füge keinen Text und keinen Rahmen hinzu, diese werden präzise ergänzt. Erfinde keine neuen Linien.',
-};
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -351,8 +347,13 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
-  // 4. Gemini AI Fingerprint Extraction Proxy
+  // 4. Gemini Vision Fingertip-Pad Detection for 1:1 Forensic Ridge Extraction
   // ---------------------------------------------------------------------------
+  // IMPORTANT: Never use generative image synthesis to redraw papillary ridges —
+  // generative image models shift scale, invent fake whorls, and paint fake
+  // checkerboards. Instead, Gemini Vision detects the EXACT normalized fingertip
+  // pad ellipse & optimal extraction contrast/brightness on the real photograph,
+  // and the client extracts 100% authentic ridges pixel-for-pixel from the photo.
   app.post('/api/process-fingerprint', requireSyncAuth, async (req, res) => {
     try {
       const body = req.body as {
@@ -393,24 +394,28 @@ async function startServer() {
         res.status(503).json({
           code: 'NOT_CONFIGURED',
           message:
-            'Die automatische Cloud-Freistellung ist derzeit nicht aktiviert. Verwenden Sie einfach den „Direkt-Kontrast-Modus (ohne KI)“ – die Linien werden sofort direkt auf diesem Computer freigestellt.',
+            'Die automatische Cloud-Fingererkennung ist derzeit nicht aktiviert. Verwenden Sie einfach den „Direkt-Kontrast-Modus (ohne KI)“ – die Linien werden sofort 1:1 direkt auf diesem Computer freigestellt.',
         });
         return;
       }
 
-      const instruction =
-        (typeof body.customInstruction === 'string' && body.customInstruction.trim()) ||
-        DEFAULT_PROMPTS[templateId] ||
-        DEFAULT_PROMPTS['classic-white'];
+      const systemRule =
+        'Du bist ein präzises forensisches Bildanalyse-Werkzeug für Fingerabdruck-Fotos. ' +
+        'Analysiere ausschließlich die exakte Position und Ausrichtung der Fingerkuppe (nur der Bereich mit sichtbaren Papillarlinien – OHNE Hintergrund, Tisch, Papier, Monitor und OHNE das untere glatte Fingerglied). ' +
+        'Gib ausschließlich das angeforderte JSON-Objekt mit normalisierten Bildkoordinaten (0.0 bis 1.0) zurück.';
 
-      const systemStrictRule =
-        'Du bist ein präzises forensisches Bildaufbereitungs-Werkzeug für Fingerabdrücke. ' +
-        'Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien zu 100 % unverändert an derselben Pixelposition. ' +
-        'Entferne ausschließlich Hintergrund, Hautrötungen, Schatten und grobe Verunreinigungen. Erfinde niemals neue Linien und verändere keine bestehende Linie.';
+      const userPrompt =
+        `Vermesse die Fingerkuppe mit dem Fingerabdruck in diesem Foto für die Vorlage "${templateId}". ` +
+        'Bestimme: ' +
+        '1) cx, cy: exakt der Mittelpunkt der Fingerkuppe (Bereich mit den Papillarlinien, 0..1 relativ zur Bildbreite/-höhe). ' +
+        '2) rx, ry: die exakten Halbachsen der Ellipse, die eng um die Fingerkuppe liegt und KEINEN Hintergrund (Tisch/Papier) einschließt (0.08..0.48). ' +
+        '3) angleDeg: Neigungswinkel der Fingerachse in Grad (-45 bis +45, 0 = senkrecht nach oben, positiv = nach rechts geneigt). ' +
+        '4) recommendedContrast (45..80) und recommendedBrightness (42..64) für klare, originalgetreue Gravurlinien. ' +
+        '5) qualityNote: ein kurzer, ruhiger deutscher Satz zur Sichtbarkeit der Papillarlinien im Foto.';
 
       const interaction = await ai.interactions.create({
-        model: 'gemini-3.1-flash-lite-image',
-        system_instruction: systemStrictRule,
+        model: 'gemini-helium',
+        system_instruction: systemRule,
         input: [
           {
             type: 'image',
@@ -419,29 +424,83 @@ async function startServer() {
           },
           {
             type: 'text',
-            text: instruction,
+            text: userPrompt,
           },
         ],
+        generation_config: {
+          thinking_level: 'low',
+        },
         response_format: {
-          type: 'image',
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              cx: { type: 'number', description: 'Normalized horizontal center of fingertip pad (0..1)' },
+              cy: { type: 'number', description: 'Normalized vertical center of fingertip pad (0..1)' },
+              rx: { type: 'number', description: 'Normalized horizontal semi-axis of fingertip pad (0.08..0.48)' },
+              ry: { type: 'number', description: 'Normalized vertical semi-axis of fingertip pad (0.10..0.48)' },
+              angleDeg: { type: 'number', description: 'Tilt angle of finger axis in degrees (-45..45)' },
+              recommendedContrast: { type: 'number', description: 'Recommended ridge contrast 45..80' },
+              recommendedBrightness: { type: 'number', description: 'Recommended background threshold 42..64' },
+              qualityNote: { type: 'string', description: 'Short German assessment of ridge clarity' },
+            },
+            required: [
+              'cx',
+              'cy',
+              'rx',
+              'ry',
+              'angleDeg',
+              'recommendedContrast',
+              'recommendedBrightness',
+              'qualityNote',
+            ],
+          },
         },
         store: false,
       });
 
-      const outImage = interaction.output_image;
-      if (!outImage?.data) {
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
         res.status(502).json({
           code: 'EMPTY_OUTPUT',
           message:
-            'Es konnte kein freigestelltes Bild zurückgegeben werden. Bitte nutzen Sie alternativ den „Direkt-Kontrast-Modus (ohne KI)“.',
+            'Die Fingerkuppe konnte nicht automatisch vermessen werden. Bitte nutzen Sie alternativ den „Direkt-Kontrast-Modus (ohne KI)“.',
         });
         return;
       }
 
-      const outMime = outImage.mime_type || 'image/png';
+      const parsed = JSON.parse(rawText) as {
+        cx?: number;
+        cy?: number;
+        rx?: number;
+        ry?: number;
+        angleDeg?: number;
+        recommendedContrast?: number;
+        recommendedBrightness?: number;
+        qualityNote?: string;
+      };
+
+      const clamp = (val: unknown, min: number, max: number, fallback: number) =>
+        typeof val === 'number' && Number.isFinite(val)
+          ? Math.max(min, Math.min(max, val))
+          : fallback;
+
       res.json({
-        processedDataUrl: `data:${outMime};base64,${outImage.data}`,
-        source: 'ai',
+        fingertipMask: {
+          cx: clamp(parsed.cx, 0.18, 0.82, 0.5),
+          cy: clamp(parsed.cy, 0.18, 0.82, 0.5),
+          rx: clamp(parsed.rx, 0.10, 0.46, 0.28),
+          ry: clamp(parsed.ry, 0.12, 0.46, 0.34),
+          angleDeg: clamp(parsed.angleDeg, -45, 45, 0),
+        },
+        recommendedContrast: Math.round(clamp(parsed.recommendedContrast, 45, 80, 60)),
+        recommendedBrightness: Math.round(clamp(parsed.recommendedBrightness, 40, 64, 52)),
+        qualityNote:
+          typeof parsed.qualityNote === 'string' && parsed.qualityNote.trim()
+            ? parsed.qualityNote.trim()
+            : 'Fingerkuppe automatisch erkannt und 1:1 freigestellt.',
+        source: 'ai-vision-1to1',
       });
     } catch (error) {
       const translated = classifyErrorToGerman(error);

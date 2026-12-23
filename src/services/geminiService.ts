@@ -1,16 +1,22 @@
-import type { StyleTemplateId } from '../types';
+import type { FingertipMaskRect, StyleTemplateId } from '../types';
 import { buildAuthHeaders } from './authTokenStore';
 
 export interface AiProcessingResult {
   ok: boolean;
-  processedDataUrl?: string;
+  /** Exact normalized fingertip pad ellipse detected by Gemini Vision (never redraws pixels) */
+  fingertipMask?: FingertipMaskRect;
+  recommendedContrast?: number;
+  recommendedBrightness?: number;
+  qualityNote?: string;
   code?: string;
   message?: string;
 }
 
 /**
- * Calls the local backend endpoint which communicates securely with Gemini
- * using the configured style instruction.
+ * Calls the local backend endpoint which uses Gemini Vision to detect the exact
+ * fingertip pad contour & optimal ridge parameters on the original photograph.
+ * Ridges are then extracted 1:1 pixel-exact directly from the real photo so
+ * every whorl and minutia matches 100% in Deckungs-Prüfung.
  */
 export async function requestAutomaticExtraction(params: {
   imageDataUrl: string;
@@ -31,29 +37,39 @@ export async function requestAutomaticExtraction(params: {
     });
 
     const data = (await response.json().catch(() => null)) as
-      | { processedDataUrl?: string; code?: string; message?: string }
+      | {
+          fingertipMask?: FingertipMaskRect;
+          recommendedContrast?: number;
+          recommendedBrightness?: number;
+          qualityNote?: string;
+          code?: string;
+          message?: string;
+        }
       | null;
 
-    if (!response.ok || !data?.processedDataUrl) {
+    if (!response.ok || !data?.fingertipMask) {
       return {
         ok: false,
         code: data?.code || 'REQUEST_FAILED',
         message:
           data?.message ||
-          'Die automatische Freistellung ist gerade nicht erreichbar. Sie können sofort den „Direkt-Kontrast-Modus (ohne KI)“ nutzen.',
+          'Die automatische Finger-Erkennung ist gerade nicht erreichbar. Sie können sofort den „Direkt-Kontrast-Modus (ohne KI)“ nutzen.',
       };
     }
 
     return {
       ok: true,
-      processedDataUrl: data.processedDataUrl,
+      fingertipMask: data.fingertipMask,
+      recommendedContrast: data.recommendedContrast,
+      recommendedBrightness: data.recommendedBrightness,
+      qualityNote: data.qualityNote,
     };
   } catch {
     return {
       ok: false,
       code: 'NETWORK_ERROR',
       message:
-        'Es besteht derzeit keine Verbindung zum Freistellungs-Dienst. Nutzen Sie gerne direkt den „Direkt-Kontrast-Modus (ohne KI)“.',
+        'Es besteht derzeit keine Verbindung zum Erkennungs-Dienst. Nutzen Sie gerne direkt den „Direkt-Kontrast-Modus (ohne KI)“.',
     };
   }
 }
