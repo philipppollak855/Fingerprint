@@ -392,6 +392,64 @@ test('analyzeOvalFrame recognizes compressed smartphone video skin with subtle Â
   assert.equal(res2.state, 'green');
 });
 
+test('analyzeOvalFrame strictly rejects side-lit textured plaster walls (Raufasertapete) and room corners with no finger', () => {
+  const w = 280;
+  const h = 350;
+  const buf = new Uint8ClampedArray(w * h * 4);
+
+  const heightMap = new Float32Array(w * h);
+  let seed = 424242;
+  for (let i = 0; i < w * h; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    heightMap[i] = (seed >>> 24) / 255 - 0.5;
+  }
+
+  const bumps = new Float32Array(w * h);
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      let s = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          s += heightMap[(y + dy) * w + (x + dx)];
+        }
+      }
+      bumps[y * w + x] = s / 25;
+    }
+  }
+
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      const sideLight =
+        (bumps[idx + 1] - bumps[idx - 1]) * 95 + (bumps[idx + w] - bumps[idx - w]) * 25;
+      const corner = x > y * 0.65 + 45 ? 16 : -14;
+      const base = 165 + corner + sideLight;
+      const p = idx * 4;
+      buf[p] = Math.max(0, Math.min(255, Math.round(base + 22)));
+      buf[p + 1] = Math.max(0, Math.min(255, Math.round(base - 8)));
+      buf[p + 2] = Math.max(0, Math.min(255, Math.round(base)));
+      buf[p + 3] = 255;
+    }
+  }
+
+  const res = analyzeOvalFrame({
+    rgba: buf,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+
+  assert.equal(
+    res.state,
+    'red',
+    `Wall must stay red, got state=${res.state} score=${res.sharpnessScore} cov=${res.ridgeCoverage}`,
+  );
+  assert.equal(res.sharpnessOk, false);
+  assert.equal(res.qualityLevel, 'poor');
+  assert.ok(res.sharpnessScore < 18, `Expected plaster wall score < 18, got ${res.sharpnessScore}`);
+});
+
 
 
 

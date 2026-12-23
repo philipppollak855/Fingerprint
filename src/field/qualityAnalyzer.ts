@@ -11,9 +11,9 @@ export interface OvalQualityMetrics {
   lightOk: boolean;
   steadyOk: boolean;
   backlightDetected: boolean;
-  /** Fraction (0..1) of fingertip core blocks containing coherent parallel papillary ridges */
+  /** Fraction (0..1) of fingertip core blocks containing coherent periodic papillary ridges */
   ridgeCoverage: number;
-  /** Normalized 0..100 genuine ridge visibility score */
+  /** Normalized 0..100 genuine biometric ridge visibility score */
   sharpnessScore: number;
   /** Mean brightness 0..255 inside inner fingertip core */
   brightnessMean: number;
@@ -29,7 +29,7 @@ export interface OvalQualityMetrics {
 
 /**
  * Fast separable box blur for subtracting curved-finger illumination ramps
- * so subtle real-skin papillary ridges (±2.5..10 gray levels) oscillate cleanly around 0.
+ * so subtle real-skin papillary ridges (±2.4..10 gray levels) oscillate cleanly around 0.
  */
 function computeFastLocalMean(
   src: Float32Array,
@@ -91,17 +91,25 @@ function computeFastLocalMean(
   return out;
 }
 
+interface CandidateRidgeBlock {
+  bx: number;
+  by: number;
+  theta: number;
+  lag: number;
+  strength: number;
+}
+
 /**
- * Real-time fingerprint ridge quality analyzer calibrated for REAL smartphone skin photos.
+ * Biometric real-time fingerprint ridge verifier calibrated for real smartphone cameras.
  *
- * Balances two real-world demands simultaneously:
- * 1. Reliably detects genuine subtle papillary ridges on human skin (±2.5..10 gray levels),
- *    using the Green+Blue skin ridge channel, local illumination detrending (removing 3D
- *    curved-finger shading ramps), and a gentle center-weighted filter that preserves
- *    fine 3.5..9px ridge wavelengths.
- * 2. Strictly rejects false positives: backlit dark finger silhouettes against bright
- *    monitors/windows, blurry out-of-focus skin, random high-ISO sensor noise, and
- *    single step edges without periodic parallel ridge-valley oscillations.
+ * Strictly separates genuine human papillary ridges from non-fingerprint scenes
+ * (textured plaster walls / Raufaser, room corners, toys, fabric, blurry skin, backlit
+ * silhouettes, and high-ISO sensor noise) via 4 physical fingerprint invariants:
+ * 1. Strong 1D structure-tensor anisotropy (parallel ridge coherence >= 0.38..0.42).
+ * 2. Tangent-continuity persistence (elongated lines survive tangent averaging; stucco bumps cancel).
+ * 3. True narrow-band spatial periodicity via normalized autocorrelation: deep anti-phase
+ *    valley trough at lambda/2 followed by a strong in-phase recurrence peak at lambda (4..14px).
+ * 4. Global fingertip pitch & orientation-flow consensus across the inner oval.
  */
 export function analyzeOvalFrame(params: {
   rgba: Uint8ClampedArray;
@@ -121,18 +129,15 @@ export function analyzeOvalFrame(params: {
     const r = rgba[p];
     const g = rgba[p + 1];
     const b = rgba[p + 2];
-    // Standard luma for exposure/backlight/motion
     lumaFrame[i] = 0.299 * r + 0.587 * g + 0.114 * b;
     // Green+Blue channel preserves 2-3x stronger papillary ridges on human skin
-    skinRidge[i] = 0.10 * r + 0.60 * g + 0.30 * b;
+    skinRidge[i] = 0.1 * r + 0.6 * g + 0.3 * b;
   }
 
   const cx = width * 0.5;
   const cy = height * 0.5;
-  // Inner fingertip pad core — stays inside slender fingers & avoids background clutter
-  const coreRx = width * 0.22;
-  const coreRy = height * 0.27;
-  // Outer surround ring used solely for backlight detection
+  const coreRx = width * 0.23;
+  const coreRy = height * 0.28;
   const outerRx = width * 0.45;
   const outerRy = height * 0.45;
 
@@ -191,8 +196,8 @@ export function analyzeOvalFrame(params: {
       sharpnessScore: 0,
       brightnessMean: 0,
       motionDelta: 0,
-      guidanceText: 'Finger mittig in das Oval halten',
-      qualityRatingText: 'Linien nicht klar erkennbar – bitte nochmal aufnehmen',
+      guidanceText: 'Kein Fingerabdruck erkannt – Finger mittig ins Oval halten',
+      qualityRatingText: 'Kein klarer Fingerabdruck erkannt – bitte nochmal aufnehmen',
       lumaFrame,
     };
   }
@@ -203,7 +208,6 @@ export function analyzeOvalFrame(params: {
   const outerMean = outerCount > 0 ? outerLumaSum / outerCount : brightnessMean;
   const motionDelta = hasPrev ? motionSum / coreCount : 0;
 
-  // Backlight detection: dark fingertip core surrounded by bright monitor/window/light source
   const backlightDetected =
     (outerMean - brightnessMean >= 55 && brightnessMean < 105) ||
     (outerMean > 175 && coreDarkRatio > 0.35);
@@ -215,22 +219,20 @@ export function analyzeOvalFrame(params: {
   // ---------------------------------------------------------------------------
   // Detrended Skin-Ridge High-Pass + Light Center-Weighted Denoise
   // ---------------------------------------------------------------------------
-  // Removes curved-finger lighting gradients so genuine low-amplitude papillary ridges
-  // oscillate cleanly around zero without being masked by 3D shading slopes.
-  const detrendRadius = Math.max(4, Math.min(9, Math.round(Math.min(width, height) * 0.026)));
+  const minDim = Math.min(width, height);
+  const detrendRadius = Math.max(4, Math.min(9, Math.round(minDim * 0.026)));
   const localMean = computeFastLocalMean(skinRidge, width, height, detrendRadius);
   const rawHp = new Float32Array(total);
   for (let i = 0; i < total; i++) {
     rawHp[i] = skinRidge[i] - localMean[i];
   }
 
-  // Light center-weighted kernel [0.5 1 0.5; 1 6 1; 0.5 1 0.5] / 12
-  // Dampens single-pixel ISO speckle while preserving >78% of 3.5..5px real skin ridge contrast
   const hp = new Float32Array(total);
-  const xMin = Math.max(2, Math.floor(cx - coreRx) - 3);
-  const xMax = Math.min(width - 3, Math.ceil(cx + coreRx) + 3);
-  const yMin = Math.max(2, Math.floor(cy - coreRy) - 3);
-  const yMax = Math.min(height - 3, Math.ceil(cy + coreRy) + 3);
+  const pad = Math.min(18, Math.max(10, Math.round(minDim * 0.06)));
+  const xMin = Math.max(2, Math.floor(cx - coreRx) - pad);
+  const xMax = Math.min(width - 3, Math.ceil(cx + coreRx) + pad);
+  const yMin = Math.max(2, Math.floor(cy - coreRy) - pad);
+  const yMax = Math.min(height - 3, Math.ceil(cy + coreRy) + pad);
 
   for (let y = yMin - 1; y <= yMax + 1; y++) {
     const row = y * width;
@@ -250,7 +252,6 @@ export function analyzeOvalFrame(params: {
     }
   }
 
-  // Precompute Sobel gradients on the detrended ridge signal inside core bounding box
   const gxBuf = new Float32Array(total);
   const gyBuf = new Float32Array(total);
 
@@ -277,26 +278,38 @@ export function analyzeOvalFrame(params: {
     }
   }
 
-  // Adaptive block size scaled cleanly for 120..360px analysis buffers
-  const blockHalf = Math.max(5, Math.min(10, Math.round(Math.min(width, height) * 0.044)));
+  const blockHalf = Math.max(5, Math.min(10, Math.round(minDim * 0.04)));
   const stride = Math.max(4, Math.round(blockHalf * 0.9));
+  const halfSpan = Math.max(12, Math.min(17, Math.round(minDim * 0.06)));
+  const profileLen = halfSpan * 2 + 1;
+  const maxLag = Math.min(15, halfSpan - 1);
+  // Wide tangent strip (7..13px along ridge): true elongated papillary ridges reinforce,
+  // while isotropic Raufaser / stucco bumps cancel out sharply.
+  const tangentHalf = Math.max(3, Math.min(6, Math.round(blockHalf * 0.65)));
+
+  const coreStartX = Math.max(blockHalf + 2, Math.floor(cx - coreRx));
+  const coreEndX = Math.min(width - blockHalf - 3, Math.ceil(cx + coreRx));
+  const coreStartY = Math.max(blockHalf + 2, Math.floor(cy - coreRy));
+  const coreEndY = Math.min(height - blockHalf - 3, Math.ceil(cy + coreRy));
+
+  // Strict biometric thresholds: accept real subtle ±2.4 skin ridges while rejecting
+  // textured plaster walls (Raufaser), room corners, toys, fabric, and ISO noise.
+  const minBlockContrast = sensitivity === 'gentle' ? 0.9 : 1.05;
+  const minGradEnergy = sensitivity === 'gentle' ? 0.6 : 0.85;
+  const minBlockCoherence = sensitivity === 'gentle' ? 0.46 : 0.52;
+  const minTangentPersistence = sensitivity === 'gentle' ? 0.44 : 0.5;
+  const minPeriodicityScore = sensitivity === 'gentle' ? 0.92 : 1.05;
 
   let totalBlocks = 0;
-  let validRidgeBlocks = 0;
-  let ridgeStrengthSum = 0;
+  const candidates: CandidateRidgeBlock[] = [];
+  const profile = new Float32Array(profileLen);
+  const ac = new Float32Array(maxLag + 1);
 
-  // Calibrated specifically for real smartphone video feeds of human skin ridges
-  // (compressed H.264/VP8 fingertip detrended std typically 1.2..6.5) while staying
-  // safely above out-of-focus blur (< 0.65) and random ISO noise (coherence < 0.22)
-  const minBlockContrast = sensitivity === 'gentle' ? 0.85 : 1.05;
-  const minGradEnergy = sensitivity === 'gentle' ? 0.55 : 0.85;
-  const minBlockCoherence = sensitivity === 'gentle' ? 0.22 : 0.26;
-
-  for (let by = yMin + blockHalf; by <= yMax - blockHalf; by += stride) {
+  for (let by = coreStartY + blockHalf; by <= coreEndY - blockHalf; by += stride) {
     const dy = (by - cy) / coreRy;
     if (dy * dy > 1) continue;
 
-    for (let bx = xMin + blockHalf; bx <= xMax - blockHalf; bx += stride) {
+    for (let bx = coreStartX + blockHalf; bx <= coreEndX - blockHalf; bx += stride) {
       const dx = (bx - cx) / coreRx;
       if (dx * dx + dy * dy > 1) continue;
 
@@ -330,38 +343,32 @@ export function analyzeOvalFrame(params: {
       if (n === 0) continue;
 
       const blockLumaMean = lumaSum / n;
-      // Reject blocks that are crushed pitch-dark or clipped white
       if (blockLumaMean < 44 || blockLumaMean > 240) continue;
 
       const hpMean = hpSum / n;
-      const blockStd = Math.sqrt(Math.max(0, hpSqSum / n - hpMean * hpMean));
+      const blockVar = Math.max(0, hpSqSum / n - hpMean * hpMean);
+      const blockStd = Math.sqrt(blockVar);
       if (blockStd < minBlockContrast) continue;
 
       const trace = jxx + jyy;
       const meanGradEnergy = trace / n;
       if (meanGradEnergy < minGradEnergy) continue;
 
-      // Structure tensor orientation coherence (0 = random ISO noise, 1 = crisp parallel ridges)
       const diff = jxx - jyy;
       const coherence = Math.sqrt(diff * diff + 4 * jxy * jxy) / (trace + 1e-6);
       if (coherence < minBlockCoherence) continue;
 
-      // Dominant gradient direction (perpendicular to ridge lines)
+      // Dominant gradient direction (perpendicular to parallel ridge lines)
       const theta = 0.5 * Math.atan2(2 * jxy, jxx - jyy);
       const nx = Math.cos(theta);
       const ny = Math.sin(theta);
 
-      // Sample 1D detrended profile perpendicular to the ridges (averaging 5px along tangent
-      // suppresses remaining random noise while amplifying parallel papillary ridges)
-      const halfSpan = Math.min(blockHalf + 2, 12);
-      const profileLen = halfSpan * 2 + 1;
-      const profile = new Float32Array(profileLen);
+      // 1D profile perpendicular to ridges, averaged along the ridge tangent
       let profSum = 0;
-
       for (let s = -halfSpan; s <= halfSpan; s++) {
         let acc = 0;
         let cnt = 0;
-        for (let t = -2; t <= 2; t++) {
+        for (let t = -tangentHalf; t <= tangentHalf; t++) {
           const sx = Math.round(bx + s * nx - t * ny);
           const sy = Math.round(by + s * ny + t * nx);
           if (sx >= 1 && sx < width - 1 && sy >= 1 && sy < height - 1) {
@@ -375,36 +382,110 @@ export function analyzeOvalFrame(params: {
       }
 
       const profMean = profSum / profileLen;
-      const deadband = Math.max(0.35, blockStd * 0.14);
-      let signChanges = 0;
-      let prevSign = 0;
-      let posPeaks = 0;
-      let negPeaks = 0;
-
+      let profVar = 0;
       for (let k = 0; k < profileLen; k++) {
-        const delta = profile[k] - profMean;
-        const sign = delta > deadband ? 1 : delta < -deadband ? -1 : 0;
-        if (sign !== 0) {
-          if (prevSign === 0) {
-            if (sign > 0) posPeaks++;
-            else negPeaks++;
-          } else if (sign !== prevSign) {
-            signChanges++;
-            if (sign > 0) posPeaks++;
-            else negPeaks++;
+        const d = profile[k] - profMean;
+        profile[k] = d;
+        profVar += d * d;
+      }
+      profVar /= profileLen;
+
+      // Invariant 2: Parallel ridges survive wide tangent averaging; stucco bumps cancel out
+      const tangentPersistence = blockVar > 0.2 ? profVar / blockVar : 0;
+      if (tangentPersistence < minTangentPersistence) continue;
+
+      // Invariant 3: Multi-cycle normalized autocorrelation periodicity R(lag)
+      ac.fill(0);
+      for (let lag = 1; lag <= maxLag; lag++) {
+        let num = 0;
+        let d1 = 0;
+        let d2 = 0;
+        const limit = profileLen - lag;
+        for (let k = 0; k < limit; k++) {
+          const a = profile[k];
+          const b = profile[k + lag];
+          num += a * b;
+          d1 += a * a;
+          d2 += b * b;
+        }
+        ac[lag] = d1 > 1e-6 && d2 > 1e-6 ? num / Math.sqrt(d1 * d2) : 0;
+      }
+
+      // True papillary ridges oscillate periodically across multiple consecutive ridges:
+      // deep anti-phase trough at lam/2, strong in-phase peak at lam, AND second trough at 1.5*lam
+      let bestPeriodicity = 0;
+      let bestLag = 0;
+      for (let lam = 4; lam <= maxLag; lam++) {
+        const half = Math.round(lam / 2);
+        const halfLo = Math.max(2, half - 1);
+        const halfHi = Math.min(maxLag, half + 1);
+        const trough = Math.min(ac[half], ac[halfLo], ac[halfHi]);
+        const peak = ac[lam];
+        const isLocalPeak = peak >= ac[lam - 1] && (lam === maxLag || peak >= ac[lam + 1]);
+        const lag15 = Math.round(lam * 1.5);
+        const secondCycleOk =
+          lag15 > maxLag ||
+          Math.min(ac[lag15], ac[Math.max(2, lag15 - 1)], ac[Math.min(maxLag, lag15 + 1)]) <=
+            -0.12;
+        if (isLocalPeak && peak >= 0.4 && trough <= -0.32 && secondCycleOk) {
+          const periodicity = peak - trough;
+          if (periodicity > bestPeriodicity) {
+            bestPeriodicity = periodicity;
+            bestLag = lam;
           }
-          prevSign = sign;
         }
       }
 
-      // Real papillary ridges cross mean at least twice with recurring ridges & valleys
-      // (a single silhouette step edge has only 1 overshoot transition -> posPeaks=1, negPeaks=1, signChanges=1)
-      if (signChanges >= 2 && (posPeaks >= 2 || negPeaks >= 2)) {
-        validRidgeBlocks++;
-        // Saturate nicely for real smartphone skin contrast (~4.2 gray-level detrended std = full clarity)
+      if (bestPeriodicity >= minPeriodicityScore && bestLag >= 4) {
         const contrastFactor = Math.min(1, blockStd / 4.2);
-        const coherenceFactor = Math.min(1, (coherence - 0.18) / 0.48);
-        ridgeStrengthSum += 0.38 + 0.62 * contrastFactor * coherenceFactor;
+        const coherenceFactor = Math.min(1, (coherence - 0.34) / 0.45);
+        const periodicityFactor = Math.min(1, (bestPeriodicity - 0.65) / 0.95);
+        const strength =
+          0.32 + 0.68 * (contrastFactor * 0.38 + coherenceFactor * 0.28 + periodicityFactor * 0.34);
+        candidates.push({ bx, by, theta, lag: bestLag, strength });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Invariant 4: Global Fingertip Pitch & Smooth Orientation-Flow Consensus
+  // ---------------------------------------------------------------------------
+  let validRidgeBlocks = 0;
+  let ridgeStrengthSum = 0;
+  let flowMultiplier = 1;
+
+  if (candidates.length >= 3) {
+    const sortedLags = candidates.map((c) => c.lag).sort((a, b) => a - b);
+    const medianLag = sortedLags[Math.floor(sortedLags.length / 2)];
+    const consistent = candidates.filter((c) => Math.abs(c.lag - medianLag) <= 2.5);
+
+    validRidgeBlocks = consistent.length;
+    for (const b of consistent) {
+      ridgeStrengthSum += b.strength;
+    }
+
+    // Measure orientation flow continuity between nearby valid blocks
+    const neighborRadiusSq = Math.pow(stride * 2.25, 2);
+    let alignSum = 0;
+    let pairCount = 0;
+    for (let i = 0; i < consistent.length; i++) {
+      const a = consistent[i];
+      for (let j = i + 1; j < consistent.length; j++) {
+        const b = consistent[j];
+        const ddx = a.bx - b.bx;
+        const ddy = a.by - b.by;
+        if (ddx * ddx + ddy * ddy <= neighborRadiusSq) {
+          alignSum += Math.cos(2 * (a.theta - b.theta));
+          pairCount++;
+        }
+      }
+    }
+
+    if (pairCount >= 4) {
+      const flowSmoothness = alignSum / pairCount;
+      // Chaotic unrelated edges in clutter have low neighbor orientation agreement
+      if (flowSmoothness < 0.35) {
+        flowMultiplier = Math.max(0.25, flowSmoothness / 0.35);
       }
     }
   }
@@ -412,14 +493,16 @@ export function analyzeOvalFrame(params: {
   const ridgeCoverage = totalBlocks > 0 ? validRidgeBlocks / totalBlocks : 0;
   const meanRidgeStrength = validRidgeBlocks > 0 ? ridgeStrengthSum / validRidgeBlocks : 0;
 
-  // Normalize score so even a slender real finger covering ~28% of the oval scores cleanly green
-  const coverageNorm = Math.min(1, ridgeCoverage / 0.48);
-  const rawScore = (coverageNorm * 0.52 + meanRidgeStrength * coverageNorm * 0.58) * 100;
+  const coverageNorm = Math.min(1, ridgeCoverage / 0.46);
+  const rawScore =
+    (coverageNorm * 0.48 + meanRidgeStrength * coverageNorm * 0.62) * 100 * flowMultiplier;
   const sharpnessScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
-  const sharpGreenMin = sensitivity === 'gentle' ? 22 : 28;
-  const sharpYellowMin = sensitivity === 'gentle' ? 12 : 15;
-  const minCoverageForGreen = sensitivity === 'gentle' ? 0.13 : 0.17;
+  const sharpGreenMin = sensitivity === 'gentle' ? 32 : 38;
+  const sharpYellowMin = sensitivity === 'gentle' ? 18 : 22;
+  const minCoverageForGreen = sensitivity === 'gentle' ? 0.18 : 0.22;
+  const minCoverageForYellow = 0.11;
+
   // Calibrated for real handheld macro photography; when the operator selects one of the
   // 3 stillness levels next to the lens control, use its exact motion tolerance thresholds.
   const stillnessCfg = stillnessLevel ? STILLNESS_CONFIG[stillnessLevel] : null;
@@ -450,9 +533,9 @@ export function analyzeOvalFrame(params: {
   } else if (isTooBright) {
     state = 'red';
     guidanceText = 'Zu hell – Licht etwas reduzieren';
-  } else if (sharpnessScore < sharpYellowMin || ridgeCoverage < 0.08) {
+  } else if (sharpnessScore < sharpYellowMin || ridgeCoverage < minCoverageForYellow) {
     state = 'red';
-    guidanceText = 'Keine Linien erkennbar – näher heran oder scharfstellen';
+    guidanceText = 'Kein Fingerabdruck erkannt – Finger mittig ins Oval halten';
   } else if (!steadyOk) {
     state = motionDelta <= motionYellowMax ? 'yellow' : 'red';
     guidanceText = 'Etwas ruhiger halten';
@@ -475,15 +558,15 @@ export function analyzeOvalFrame(params: {
     qualityRatingText = isTooDark
       ? 'Aufnahme zu dunkel – bitte mit Licht neu aufnehmen'
       : 'Aufnahme zu hell – bitte erneut aufnehmen';
-  } else if (sharpnessScore >= 46 && ridgeCoverage >= 0.24) {
+  } else if (sharpnessScore >= 54 && ridgeCoverage >= 0.28) {
     qualityLevel = 'good';
     qualityRatingText = 'Sehr klare Linien erkannt';
-  } else if (sharpnessScore >= 26 && ridgeCoverage >= 0.14) {
+  } else if (sharpnessScore >= 36 && ridgeCoverage >= 0.19) {
     qualityLevel = 'fair';
     qualityRatingText = 'Gute Aufnahme – Linien sichtbar';
   } else {
     qualityLevel = 'poor';
-    qualityRatingText = 'Linien nicht klar erkennbar – bitte nochmal aufnehmen';
+    qualityRatingText = 'Kein klarer Fingerabdruck erkannt – bitte nochmal aufnehmen';
   }
 
   return {
