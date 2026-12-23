@@ -14,6 +14,7 @@ import {
   ImagePlus,
   Loader2,
   LogIn,
+  MoveHorizontal,
   Pencil,
   Plus,
   RefreshCw,
@@ -52,6 +53,10 @@ import {
   resolvePreviewTemplate,
   toggleTemplateSelection,
 } from '../../utils/templateSelection';
+import {
+  resolveActiveWorkingPhotoId,
+  resolveFocusedPhotoIndex,
+} from '../../utils/photoSelection';
 import { requestAutomaticExtraction } from '../../services/geminiService';
 import {
   collectCaseExportFiles,
@@ -149,7 +154,7 @@ export function MobileOfficeWizard({
 }: MobileOfficeWizardProps) {
   const [step, setStep] = useState<MobileOfficeStep>(selectedCase ? 0 : 0);
   const [casePage, setCasePage] = useState(0);
-  const [photoIdx, setPhotoIdx] = useState(0);
+  const [focusedPhotoId, setFocusedPhotoId] = useState<string | null>(null);
 
   // Step 3 state
   const [viewerMode, setViewerMode] = useState<ViewerMode>('result');
@@ -159,6 +164,8 @@ export function MobileOfficeWizard({
   const [renderBusy, setRenderBusy] = useState(false);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
+  const viewerStageRef = useRef<HTMLDivElement>(null);
+  const draggingSplitRef = useRef(false);
 
   // Step 4 state
   const [variantIdx, setVariantIdx] = useState(0);
@@ -179,6 +186,16 @@ export function MobileOfficeWizard({
     }
   }, [selectedCase, step]);
 
+  // Reset focused photo ONLY when switching to a genuinely different case ID
+  const lastCaseIdRef = useRef<string | null>(selectedCase?.id ?? null);
+  useEffect(() => {
+    const nextCaseId = selectedCase?.id ?? null;
+    if (nextCaseId !== lastCaseIdRef.current) {
+      lastCaseIdRef.current = nextCaseId;
+      setFocusedPhotoId(null);
+    }
+  }, [selectedCase?.id]);
+
   // Reset pagination on filter/search change
   const totalCasePages = Math.max(1, Math.ceil(cases.length / CASES_PER_PAGE));
   useEffect(() => {
@@ -188,7 +205,7 @@ export function MobileOfficeWizard({
   const pagedCases = cases.slice(casePage * CASES_PER_PAGE, (casePage + 1) * CASES_PER_PAGE);
 
   const photos = selectedCase?.photos ?? [];
-  const safePhotoIdx = Math.min(photoIdx, Math.max(0, photos.length - 1));
+  const safePhotoIdx = resolveFocusedPhotoIndex(photos, focusedPhotoId);
   const currentPhoto = photos[safePhotoIdx] ?? null;
 
   const workingPhotos = useMemo(() => {
@@ -196,8 +213,22 @@ export function MobileOfficeWizard({
     return sel.length > 0 ? sel : photos.slice(0, 1);
   }, [photos]);
 
+  const activeProcessPhotoId = resolveActiveWorkingPhotoId(
+    workingPhotos,
+    focusedPhotoId,
+    currentPhoto?.id,
+  );
   const activeProcessPhoto =
-    workingPhotos.find((p) => p.id === currentPhoto?.id) ?? workingPhotos[0] ?? null;
+    workingPhotos.find((p) => p.id === activeProcessPhotoId) ?? workingPhotos[0] ?? null;
+
+  function updateMobileSplitFromClientX(clientX: number) {
+    const el = viewerStageRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.round(((clientX - rect.left) / rect.width) * 100);
+    setSplitPos(Math.max(0, Math.min(100, pct)));
+  }
 
   // Local immediate state for Step 3 so tapping templates or dragging sliders NEVER flickers
   // or snaps back to 'classic-white' during async renders or cloud sync updates.
@@ -286,15 +317,44 @@ export function MobileOfficeWizard({
     if (activeProcessPhoto.finalPreviewDataUrl) return;
     if (autoDoneRef.current.has(activeProcessPhoto.id)) return;
     autoDoneRef.current.add(activeProcessPhoto.id);
+    const tplList = getPhotoSelectedTemplates(activeProcessPhoto);
+    const tplPreview =
+      activeProcessPhoto.templateId && tplList.includes(activeProcessPhoto.templateId)
+        ? activeProcessPhoto.templateId
+        : tplList[0] ?? 'classic-white';
     void renderPhotoOutputs(
       activeProcessPhoto,
-      previewTemplate,
-      selectedTemplates,
+      tplPreview,
+      tplList,
       activeProcessPhoto.fineTune,
       'local',
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, activeProcessPhoto?.id]);
+
+  // Hydrate crisp red 1:1 overlay when opening 1:1 view on an already-processed photo
+  useEffect(() => {
+    if (step !== 2 || viewerMode !== 'overlay' || !activeProcessPhoto) return;
+    if (!activeProcessPhoto.finalPreviewDataUrl || redOverlayMap[activeProcessPhoto.id]) return;
+    processFingerprintOutputs({
+      sourceDataUrl: activeProcessPhoto.originalDataUrl,
+      templateId: previewTemplate,
+      selectedTemplates,
+      fullName,
+      fineTune: localFineTune,
+      fingertipMask: activeProcessPhoto.fingertipMask,
+    })
+      .then((bundle) => {
+        setRedOverlayMap((prev) => ({
+          ...prev,
+          [activeProcessPhoto.id]: bundle.redOverlayDataUrl,
+        }));
+      })
+      .catch(() => {
+        // fallback to transparent PNG
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step, viewerMode, activeProcessPhoto?.id]);
 
   // Step 4 export files
   const { finishedFiles: allFinishedFiles } = useMemo(
@@ -322,6 +382,15 @@ export function MobileOfficeWizard({
 
   function jumpToStep(target: MobileOfficeStep) {
     if (target > 0 && !selectedCase) return;
+    // If the user is viewing photo 2 (or N) in Step 2 ("2. Fotos") and advances directly to
+    // Step 3 ("3. Vorlagen"), ensure that viewed photo is selected for processing so it stays active
+    // instead of silently snapping back to photo 1.
+    if (step === 1 && target === 2 && currentPhoto) {
+      setFocusedPhotoId(currentPhoto.id);
+      if (!currentPhoto.selectedForProcessing) {
+        onTogglePhotoSelection(currentPhoto.id);
+      }
+    }
     setStep(target);
     setExportNotice(null);
     setCaseMenuOpen(false);
@@ -412,7 +481,7 @@ export function MobileOfficeWizard({
     }
     if (added.length > 0) {
       onAddPhotos(added);
-      setPhotoIdx(photos.length);
+      setFocusedPhotoId(added[0].id);
     }
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
@@ -741,7 +810,7 @@ export function MobileOfficeWizard({
                       type="button"
                       onClick={() => {
                         onSelectCase(item.id);
-                        setPhotoIdx(0);
+                        setFocusedPhotoId(null);
                         jumpToStep(1);
                       }}
                       className={`flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-3 text-left transition-colors ${
@@ -842,9 +911,10 @@ export function MobileOfficeWizard({
                       <button
                         type="button"
                         aria-label="Vorheriges Foto"
-                        onClick={() =>
-                          setPhotoIdx((i) => (i - 1 + photos.length) % photos.length)
-                        }
+                        onClick={() => {
+                          const prevIdx = (safePhotoIdx - 1 + photos.length) % photos.length;
+                          setFocusedPhotoId(photos[prevIdx]?.id ?? null);
+                        }}
                         className="absolute top-1/2 left-2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#23221F] shadow-sm"
                       >
                         <ChevronLeft className="h-5 w-5" aria-hidden="true" />
@@ -852,7 +922,10 @@ export function MobileOfficeWizard({
                       <button
                         type="button"
                         aria-label="Nächstes Foto"
-                        onClick={() => setPhotoIdx((i) => (i + 1) % photos.length)}
+                        onClick={() => {
+                          const nextIdx = (safePhotoIdx + 1) % photos.length;
+                          setFocusedPhotoId(photos[nextIdx]?.id ?? null);
+                        }}
                         className="absolute top-1/2 right-2 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-white/90 text-[#23221F] shadow-sm"
                       >
                         <ChevronRight className="h-5 w-5" aria-hidden="true" />
@@ -870,7 +943,11 @@ export function MobileOfficeWizard({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onTogglePhotoSelection(currentPhoto.id)}
+                    data-testid="mobile-photo-select-btn"
+                    onClick={() => {
+                      setFocusedPhotoId(currentPhoto.id);
+                      onTogglePhotoSelection(currentPhoto.id);
+                    }}
                     className={`inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                       currentPhoto.selectedForProcessing
                         ? 'bg-[#4A6B5D] text-white'
@@ -895,6 +972,37 @@ export function MobileOfficeWizard({
         {/* STEP 2: MULTI-TEMPLATE SELECTION & LIVE VIEWER (ZERO SCROLL) */}
         {step === 2 && selectedCase && activeProcessPhoto && (
           <div className="flex min-h-0 flex-1 flex-col gap-2">
+            {/* Compact selected-photo switcher when 2+ photos are selected */}
+            {workingPhotos.length > 1 && (
+              <div
+                data-testid="mobile-photo-switcher"
+                className="flex shrink-0 items-center gap-1 overflow-x-auto rounded-xl bg-[#EFEBE2] p-0.5"
+              >
+                {workingPhotos.map((p, idx) => {
+                  const isCurrent = p.id === activeProcessPhoto.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      data-testid={`mobile-photo-tab-${idx}`}
+                      aria-pressed={isCurrent}
+                      onClick={() => setFocusedPhotoId(p.id)}
+                      className={`flex h-7 flex-1 items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                        isCurrent
+                          ? 'bg-white text-[#23221F] shadow-xs'
+                          : 'text-[#5F5C55] hover:text-[#23221F]'
+                      }`}
+                    >
+                      {p.finalPreviewDataUrl && (
+                        <Check className="h-3 w-3 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+                      )}
+                      <span className="truncate">{p.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Multi-select template bar */}
             <div className="flex shrink-0 items-center gap-1.5">
               {STYLE_TEMPLATES.map((tpl) => {
@@ -933,7 +1041,30 @@ export function MobileOfficeWizard({
 
             {/* Live Viewer Stage (flex-1 min-h-0 guarantees zero overflow) */}
             <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white">
-              <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#F7F5F0] p-2">
+              <div
+                ref={viewerStageRef}
+                onPointerDown={(e) => {
+                  if (viewerMode !== 'split' && viewerMode !== 'overlay') return;
+                  if ((e.target as HTMLElement).tagName === 'INPUT') return;
+                  draggingSplitRef.current = true;
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  updateMobileSplitFromClientX(e.clientX);
+                }}
+                onPointerMove={(e) => {
+                  if ((viewerMode !== 'split' && viewerMode !== 'overlay') || !draggingSplitRef.current)
+                    return;
+                  updateMobileSplitFromClientX(e.clientX);
+                }}
+                onPointerUp={() => {
+                  draggingSplitRef.current = false;
+                }}
+                onPointerCancel={() => {
+                  draggingSplitRef.current = false;
+                }}
+                className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#F7F5F0] p-2 ${
+                  viewerMode === 'split' || viewerMode === 'overlay' ? 'touch-none select-none' : ''
+                }`}
+              >
                 {renderBusy && !activeProcessPhoto.finalPreviewDataUrl ? (
                   <div className="flex items-center gap-2 text-xs text-[#5F5C55]">
                     <Loader2 className="h-4 w-4 animate-spin text-[#4A6B5D]" aria-hidden="true" />
@@ -945,20 +1076,51 @@ export function MobileOfficeWizard({
                       src={activeProcessPhoto.originalDataUrl}
                       alt="Original"
                       referrerPolicy="no-referrer"
+                      draggable={false}
                       className="h-full w-full object-contain"
                     />
                     {(redOverlayMap[activeProcessPhoto.id] ||
                       activeProcessPhoto.exportTransparentPngDataUrl) && (
-                      <img
-                        src={
-                          redOverlayMap[activeProcessPhoto.id] ||
-                          activeProcessPhoto.exportTransparentPngDataUrl
-                        }
-                        alt="Deckungsprüfung"
-                        referrerPolicy="no-referrer"
-                        className="pointer-events-none absolute inset-0 h-full w-full object-contain opacity-80"
-                      />
+                      <div
+                        className="pointer-events-none absolute inset-0 overflow-hidden"
+                        style={{ clipPath: `inset(0 0 0 ${splitPos}%)` }}
+                      >
+                        <img
+                          src={
+                            redOverlayMap[activeProcessPhoto.id] ||
+                            activeProcessPhoto.exportTransparentPngDataUrl
+                          }
+                          alt="Deckungsprüfung"
+                          referrerPolicy="no-referrer"
+                          draggable={false}
+                          className="h-full w-full object-contain opacity-85"
+                        />
+                      </div>
                     )}
+                    <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-[#23221F]/75 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                      Original
+                    </span>
+                    <span className="pointer-events-none absolute top-1.5 right-1.5 rounded bg-[#9B2C2C]/85 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                      1:1 Rot
+                    </span>
+                    <div
+                      className="pointer-events-none absolute inset-y-0 w-0.5 bg-[#9B2C2C]"
+                      style={{ left: `${splitPos}%` }}
+                    >
+                      <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-[#9B2C2C] text-white shadow">
+                        <MoveHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="mobile-overlay-split-slider"
+                      aria-label="1:1 Schieberegler"
+                      min={0}
+                      max={100}
+                      value={splitPos}
+                      onChange={(e) => setSplitPos(Number(e.target.value))}
+                      className="absolute inset-x-3 bottom-2 z-10 accent-[#9B2C2C]"
+                    />
                   </div>
                 ) : viewerMode === 'split' ? (
                   <div className="relative h-full w-full select-none">
@@ -966,10 +1128,11 @@ export function MobileOfficeWizard({
                       src={activeProcessPhoto.originalDataUrl}
                       alt="Original"
                       referrerPolicy="no-referrer"
+                      draggable={false}
                       className="h-full w-full object-contain"
                     />
                     <div
-                      className="absolute inset-0 overflow-hidden bg-white"
+                      className="pointer-events-none absolute inset-0 overflow-hidden bg-white"
                       style={{ clipPath: `inset(0 0 0 ${splitPos}%)` }}
                     >
                       <img
@@ -981,11 +1144,21 @@ export function MobileOfficeWizard({
                         }
                         alt="Freigestellt"
                         referrerPolicy="no-referrer"
+                        draggable={false}
                         className="h-full w-full object-contain"
                       />
                     </div>
+                    <div
+                      className="pointer-events-none absolute inset-y-0 w-0.5 bg-[#4A6B5D]"
+                      style={{ left: `${splitPos}%` }}
+                    >
+                      <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-[#4A6B5D] text-white shadow">
+                        <MoveHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                      </div>
+                    </div>
                     <input
                       type="range"
+                      data-testid="mobile-split-slider"
                       aria-label="Vorher Nachher Regler"
                       min={5}
                       max={95}

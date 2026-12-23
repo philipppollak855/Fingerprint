@@ -34,6 +34,7 @@ import {
   mergeIncomingFieldCases,
   type IncomingFieldCase,
 } from '../../utils/fieldMerge';
+import { mergeCloudCasePhotosPreservingLocal } from '../../utils/photoSelection';
 import {
   createDefaultAdminSettings,
   createInitialDemoCases,
@@ -110,6 +111,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   }, []);
 
   const [selectedCaseId, setSelectedCaseId] = useState<string>('');
+  const [preferredPhotoId, setPreferredPhotoId] = useState<string | null>(null);
   const [activeStep, setActiveStep] = useState<WorkflowStep>(1);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterTab, setFilterTab] = useState<CaseFilterTab>('alle');
@@ -130,6 +132,9 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const casesRef = useRef<CaseItem[]>([]);
   const syncInFlightRef = useRef(false);
   const dirtyCloudCaseIdsRef = useRef<Set<string>>(new Set());
+  const inFlightCloudCaseIdsRef = useRef<Set<string>>(new Set());
+  const lastLocalCloudWriteAtRef = useRef<Map<string, number>>(new Map());
+  const locallyEditedPhotoIdsRef = useRef<Set<string>>(new Set());
   const deletedIdsRef = useRef<Set<string>>(new Set());
   const knownCloudIdsRef = useRef<Set<string>>(new Set());
   const settingsDirtyForCloudRef = useRef(false);
@@ -386,65 +391,34 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           mergedById.delete(existing.id);
         }
 
-        // Merge photos while preserving locally rendered previews, multi-template selection,
-        // and fine-tune adjustments so Firestore real-time echoes never snap templates back to classic.
-        const existingPhotoById = new Map(existing.photos.map((p) => [p.id, p]));
-        const isLocallyDirty = dirtyCloudCaseIdsRef.current.has(existing.id);
-        const mergedPhotos: FingerprintPhoto[] = [];
+        // Merge photos while preserving local photo order, selectedForProcessing,
+        // rendered previews, multi-template selection, and fine-tune adjustments
+        // so Firestore real-time echoes never revert photo selection back to photo 1.
+        const lastWriteAt =
+          lastLocalCloudWriteAtRef.current.get(existing.id) ??
+          lastLocalCloudWriteAtRef.current.get(incoming.id) ??
+          0;
+        const protectCaseLocally =
+          dirtyCloudCaseIdsRef.current.has(existing.id) ||
+          dirtyCloudCaseIdsRef.current.has(incoming.id) ||
+          inFlightCloudCaseIdsRef.current.has(existing.id) ||
+          inFlightCloudCaseIdsRef.current.has(incoming.id) ||
+          Date.now() - lastWriteAt < 10_000;
 
-        for (const cp of incoming.photos) {
-          const localP = existingPhotoById.get(cp.id);
-          if (localP) {
-            const keepLocalEdits =
-              isLocallyDirty ||
-              Boolean(localP.finalPreviewDataUrl) ||
-              (Array.isArray(localP.selectedTemplates) && localP.selectedTemplates.length > 0);
-            mergedPhotos.push({
-              ...cp,
-              selectedForProcessing: keepLocalEdits
-                ? localP.selectedForProcessing
-                : cp.selectedForProcessing,
-              templateId: keepLocalEdits ? (localP.templateId ?? cp.templateId) : cp.templateId,
-              selectedTemplates:
-                localP.selectedTemplates && localP.selectedTemplates.length > 0
-                  ? localP.selectedTemplates
-                  : cp.selectedTemplates,
-              fineTune: keepLocalEdits ? localP.fineTune : cp.fineTune,
-              fingertipMask: keepLocalEdits
-                ? (localP.fingertipMask ?? cp.fingertipMask)
-                : cp.fingertipMask,
-              processedMode: keepLocalEdits
-                ? (localP.processedMode ?? cp.processedMode)
-                : cp.processedMode,
-              aiQualityNote: keepLocalEdits
-                ? (localP.aiQualityNote ?? cp.aiQualityNote)
-                : cp.aiQualityNote,
-              approvedForHandover: keepLocalEdits
-                ? (localP.approvedForHandover ?? cp.approvedForHandover)
-                : cp.approvedForHandover,
-              processedBaseDataUrl: localP.processedBaseDataUrl,
-              finalPreviewDataUrl: localP.finalPreviewDataUrl,
-              exportJpgDataUrl: localP.exportJpgDataUrl,
-              exportTransparentPngDataUrl: localP.exportTransparentPngDataUrl,
-              exportCardPngDataUrl: localP.exportCardPngDataUrl,
-            });
-            existingPhotoById.delete(cp.id);
-          } else {
-            mergedPhotos.push(cp);
-            addedPhotoCount++;
-          }
-        }
-        // Preserve any local-only photos not yet uploaded
-        for (const leftover of existingPhotoById.values()) {
-          mergedPhotos.push(leftover);
-        }
+        const mergedPhotoResult = mergeCloudCasePhotosPreservingLocal({
+          localPhotos: existing.photos,
+          cloudPhotos: incoming.photos,
+          protectCaseLocally,
+          locallyEditedPhotoIds: locallyEditedPhotoIdsRef.current,
+        });
+        addedPhotoCount += mergedPhotoResult.addedPhotoCount;
 
         mergedById.set(incoming.id, {
           ...existing,
           ...incoming,
           archived:
             typeof existing.archived === 'boolean' ? existing.archived : incoming.archived,
-          photos: mergedPhotos,
+          photos: mergedPhotoResult.photos,
         });
       }
 
@@ -535,10 +509,17 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             for (const cid of idsToSync) {
               const target = casesRef.current.find((c) => c.id === cid);
               if (target) {
-                void upsertDesktopCaseToCloud(target, user).catch(() => {
-                  // Re-queue on transient failure
-                  dirtyCloudCaseIdsRef.current.add(cid);
-                });
+                inFlightCloudCaseIdsRef.current.add(cid);
+                lastLocalCloudWriteAtRef.current.set(cid, Date.now());
+                void upsertDesktopCaseToCloud(target, user)
+                  .catch(() => {
+                    // Re-queue on transient failure
+                    dirtyCloudCaseIdsRef.current.add(cid);
+                  })
+                  .finally(() => {
+                    inFlightCloudCaseIdsRef.current.delete(cid);
+                    lastLocalCloudWriteAtRef.current.set(cid, Date.now());
+                  });
               }
             }
           }, 1400)
@@ -609,16 +590,23 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     if (!selectedCase) return;
     const targetId = selectedCase.id;
     dirtyCloudCaseIdsRef.current.add(targetId);
+    lastLocalCloudWriteAtRef.current.set(targetId, Date.now());
     setCases((prev) => prev.map((c) => (c.id === targetId ? updater(c) : c)));
   }
 
   function handleSelectCase(id: string) {
     setSelectedCaseId(id);
+    setPreferredPhotoId(null);
     setActiveStep(1);
     setIncomingBanner(null);
   }
 
   function handleTogglePhotoSelection(photoId: string) {
+    locallyEditedPhotoIdsRef.current.add(photoId);
+    const currentPhoto = selectedCase?.photos.find((p) => p.id === photoId);
+    if (currentPhoto && !currentPhoto.selectedForProcessing) {
+      setPreferredPhotoId(photoId);
+    }
     updateSelectedCase((c) => ({
       ...c,
       photos: c.photos.map((p) =>
@@ -628,6 +616,12 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   }
 
   function handleAddPhotos(newPhotos: FingerprintPhoto[]) {
+    for (const p of newPhotos) {
+      locallyEditedPhotoIdsRef.current.add(p.id);
+    }
+    if (newPhotos[0]) {
+      setPreferredPhotoId(newPhotos[0].id);
+    }
     updateSelectedCase((c) => ({
       ...c,
       photos: [...c.photos, ...newPhotos],
@@ -639,6 +633,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       const remaining = c.photos.filter((p) => p.id !== photoId);
       if (remaining.length > 0 && !remaining.some((p) => p.selectedForProcessing)) {
         remaining[0] = { ...remaining[0], selectedForProcessing: true };
+        locallyEditedPhotoIdsRef.current.add(remaining[0].id);
       }
       return { ...c, photos: remaining };
     });
@@ -648,6 +643,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     photoId: string,
     updater: (photo: FingerprintPhoto) => FingerprintPhoto,
   ) {
+    locallyEditedPhotoIdsRef.current.add(photoId);
     updateSelectedCase((c) => {
       const updatedPhotos = c.photos.map((p) => (p.id === photoId ? updater(p) : p));
       const hasProcessed = updatedPhotos.some((p) => Boolean(p.finalPreviewDataUrl));
@@ -1195,6 +1191,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             <StepProcess
               caseItem={selectedCase}
               settings={settings}
+              initialPhotoId={preferredPhotoId}
               onUpdatePhoto={handleUpdatePhoto}
               onBackToSelect={() => setActiveStep(1)}
               onApproveAndContinue={handleApproveAndContinue}

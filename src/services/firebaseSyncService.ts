@@ -334,7 +334,15 @@ export async function upsertDesktopCaseToCloud(caseItem: CaseItem, user: User): 
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, casePath);
     }
-  } else {
+  }
+
+  // Upsert each photo's metadata FIRST so Firestore already holds the latest
+  // selectedForProcessing / template / fineTune values before the parent case doc updates.
+  for (const photo of caseItem.photos) {
+    await upsertPhotoToCloud(caseDocId, photo, user);
+  }
+
+  if (snap.exists()) {
     const existingStatus = snap.data()?.status as CaseStatus | undefined;
     if (existingStatus !== 'erledigt') {
       try {
@@ -343,11 +351,6 @@ export async function upsertDesktopCaseToCloud(caseItem: CaseItem, user: User): 
         handleFirestoreError(error, OperationType.UPDATE, casePath);
       }
     }
-  }
-
-  // Upsert each photo's metadata (or create new photo doc if not yet in cloud)
-  for (const photo of caseItem.photos) {
-    await upsertPhotoToCloud(caseDocId, photo, user);
   }
 }
 

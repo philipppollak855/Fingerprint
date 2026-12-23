@@ -31,12 +31,14 @@ import {
   resolvePreviewTemplate,
   toggleTemplateSelection,
 } from '../utils/templateSelection';
+import { resolveActiveWorkingPhotoId } from '../utils/photoSelection';
 import { requestAutomaticExtraction } from '../services/geminiService';
 import { CompareSlider } from './CompareSlider';
 
 interface StepProcessProps {
   caseItem: CaseItem;
   settings: AdminSettings;
+  initialPhotoId?: string | null;
   onUpdatePhoto: (photoId: string, updater: (photo: FingerprintPhoto) => FingerprintPhoto) => void;
   onBackToSelect: () => void;
   onApproveAndContinue: () => void;
@@ -82,6 +84,7 @@ function TemplateMiniPreview({ templateId }: { templateId: StyleTemplateId }) {
 export function StepProcess({
   caseItem,
   settings,
+  initialPhotoId,
   onUpdatePhoto,
   onBackToSelect,
   onApproveAndContinue,
@@ -89,7 +92,9 @@ export function StepProcess({
   const selectedPhotos = caseItem.photos.filter((p) => p.selectedForProcessing);
   const workingPhotos = selectedPhotos.length > 0 ? selectedPhotos : caseItem.photos.slice(0, 1);
 
-  const [activePhotoId, setActivePhotoId] = useState<string>(workingPhotos[0]?.id ?? '');
+  const [activePhotoId, setActivePhotoId] = useState<string>(() =>
+    resolveActiveWorkingPhotoId(workingPhotos, null, initialPhotoId),
+  );
   const activePhoto =
     workingPhotos.find((p) => p.id === activePhotoId) ?? workingPhotos[0];
 
@@ -107,17 +112,20 @@ export function StepProcess({
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
 
-  // Sync active photo and templates when switching cases
+  // Sync active photo and templates ONLY when switching cases or if active photo is removed
   useEffect(() => {
-    if (!workingPhotos.some((p) => p.id === activePhotoId) && workingPhotos[0]) {
-      const first = workingPhotos[0];
-      const nextList = getPhotoSelectedTemplates(first);
-      setActivePhotoId(first.id);
-      setSelectedTemplates(nextList);
-      setSelectedTemplate(first.templateId ?? nextList[0] ?? 'classic-white');
-      setErrorBanner(null);
+    const resolvedId = resolveActiveWorkingPhotoId(workingPhotos, activePhotoId, initialPhotoId);
+    if (resolvedId && resolvedId !== activePhotoId) {
+      const target = workingPhotos.find((p) => p.id === resolvedId) ?? workingPhotos[0];
+      if (target) {
+        const nextList = getPhotoSelectedTemplates(target);
+        setActivePhotoId(target.id);
+        setSelectedTemplates(nextList);
+        setSelectedTemplate(target.templateId ?? nextList[0] ?? 'classic-white');
+        setErrorBanner(null);
+      }
     }
-  }, [caseItem.id, activePhotoId, workingPhotos]);
+  }, [caseItem.id, activePhotoId, initialPhotoId, workingPhotos]);
 
   const fullName = formatCardFullName(caseItem);
 

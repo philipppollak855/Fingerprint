@@ -97,7 +97,8 @@ export function CompareSlider({
 
         <p className="text-center text-xs text-[#78746B]">
           {viewerMode === 'split' && 'Regler ziehen, um Original und Freistellung zu vergleichen'}
-          {viewerMode === 'overlay' && 'Rote Linien liegen 1:1 über dem Originalfoto'}
+          {viewerMode === 'overlay' &&
+            'Schieberegler ziehen, um Originalfoto und 1:1 rote Linien direkt zu vergleichen'}
           {viewerMode === 'result' &&
             (isTransparentPreview
               ? 'Saubere Vorschau auf Weiß – die Export-PNG wird vollständig transparent gespeichert'
@@ -112,13 +113,13 @@ export function CompareSlider({
         ref={stageRef}
         data-testid="compare-viewer-stage"
         onPointerDown={(e) => {
-          if (viewerMode !== 'split') return;
+          if (viewerMode !== 'split' && viewerMode !== 'overlay') return;
           draggingRef.current = true;
           e.currentTarget.setPointerCapture(e.pointerId);
           updateSplitFromClientX(e.clientX);
         }}
         onPointerMove={(e) => {
-          if (viewerMode !== 'split' || !draggingRef.current) return;
+          if ((viewerMode !== 'split' && viewerMode !== 'overlay') || !draggingRef.current) return;
           updateSplitFromClientX(e.clientX);
         }}
         onPointerUp={() => {
@@ -131,7 +132,7 @@ export function CompareSlider({
           viewerMode === 'result' && templateId === 'memorial-card'
             ? 'bg-[#EFE9DC] p-3'
             : 'bg-white'
-        } ${viewerMode === 'split' ? 'cursor-ew-resize' : ''}`}
+        } ${viewerMode === 'split' || viewerMode === 'overlay' ? 'cursor-ew-resize touch-none' : ''}`}
       >
         {/* MODE 1: SPLIT BEFORE / AFTER */}
         {viewerMode === 'split' && (
@@ -181,7 +182,7 @@ export function CompareSlider({
           </>
         )}
 
-        {/* MODE 2: 1:1 RED OVERLAY ALIGNMENT CHECK */}
+        {/* MODE 2: 1:1 RED OVERLAY ALIGNMENT CHECK WITH HORIZONTAL WIPE SLIDER */}
         {viewerMode === 'overlay' && (
           <div className="relative h-full w-full bg-[#F4F0E8]">
             <img
@@ -191,17 +192,37 @@ export function CompareSlider({
               draggable={false}
               className="absolute inset-0 h-full w-full object-contain p-3"
             />
-            <img
-              src={redOverlayDataUrl}
-              alt={`Rot eingefärbte freigestellte Linien (${photoLabel})`}
-              referrerPolicy="no-referrer"
-              draggable={false}
-              style={{ opacity: overlayOpacity / 100 }}
-              className="absolute inset-0 h-full w-full object-contain p-3 transition-opacity duration-75"
-            />
-            <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-[#9B2C2C]/90 px-2.5 py-1 text-xs font-medium text-white">
-              Deckungs-Prüfung (Rot = freigestellte Linien)
+            <div
+              className="pointer-events-none absolute inset-0"
+              style={{ clipPath: `inset(0 0 0 ${splitPercent}%)` }}
+            >
+              <img
+                src={redOverlayDataUrl}
+                alt={`Rot eingefärbte freigestellte Linien (${photoLabel})`}
+                referrerPolicy="no-referrer"
+                draggable={false}
+                style={{ opacity: overlayOpacity / 100 }}
+                className="h-full w-full object-contain p-3 transition-opacity duration-75"
+              />
+            </div>
+
+            {/* Corner labels */}
+            <span className="pointer-events-none absolute top-3 left-3 rounded-md bg-[#23221F]/80 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-xs">
+              Originalfoto
             </span>
+            <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-[#9B2C2C]/90 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-xs">
+              1:1 Linien (Rot)
+            </span>
+
+            {/* Vertical divider line + drag handle */}
+            <div
+              className="pointer-events-none absolute inset-y-0 w-0.5 bg-[#9B2C2C] shadow-sm"
+              style={{ left: `${splitPercent}%` }}
+            >
+              <div className="absolute top-1/2 left-1/2 flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-[#9B2C2C] text-white shadow-md">
+                <MoveHorizontal className="h-4 w-4" aria-hidden="true" />
+              </div>
+            </div>
           </div>
         )}
 
@@ -249,26 +270,51 @@ export function CompareSlider({
       )}
 
       {viewerMode === 'overlay' && (
-        <div className="mx-auto flex max-w-[480px] items-center gap-3 rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-2.5">
-          <label
-            htmlFor="overlay-opacity-slider"
-            className="text-xs font-medium text-[#23221F] whitespace-nowrap"
-          >
-            Deckkraft (Rot-Prüfung)
-          </label>
-          <input
-            id="overlay-opacity-slider"
-            type="range"
-            min={0}
-            max={100}
-            value={overlayOpacity}
-            onChange={(e) => setOverlayOpacity(Number(e.target.value))}
-            aria-label="Deckkraft der roten Überlagerung in Prozent"
-            className="atelier-slider flex-1"
-          />
-          <span className="w-10 text-right text-xs font-semibold text-[#9B2C2C] tabular-nums">
-            {overlayOpacity} %
-          </span>
+        <div className="mx-auto max-w-[480px] space-y-2.5 rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-3">
+          <div className="flex items-center gap-3">
+            <label
+              htmlFor="overlay-split-slider"
+              className="w-28 text-xs font-medium text-[#23221F] whitespace-nowrap"
+            >
+              Schieberegler
+            </label>
+            <input
+              id="overlay-split-slider"
+              data-testid="overlay-split-slider"
+              type="range"
+              min={0}
+              max={100}
+              value={splitPercent}
+              onChange={(e) => setSplitPercent(Number(e.target.value))}
+              aria-label="Schieberegler für 1:1 Deckungsprüfung"
+              className="atelier-slider flex-1"
+            />
+            <span className="w-10 text-right text-xs font-semibold text-[#9B2C2C] tabular-nums">
+              {splitPercent} %
+            </span>
+          </div>
+          <div className="flex items-center gap-3">
+            <label
+              htmlFor="overlay-opacity-slider"
+              className="w-28 text-xs font-medium text-[#5F5C55] whitespace-nowrap"
+            >
+              Deckkraft (Rot)
+            </label>
+            <input
+              id="overlay-opacity-slider"
+              data-testid="overlay-opacity-slider"
+              type="range"
+              min={10}
+              max={100}
+              value={overlayOpacity}
+              onChange={(e) => setOverlayOpacity(Number(e.target.value))}
+              aria-label="Deckkraft der roten Überlagerung in Prozent"
+              className="atelier-slider flex-1"
+            />
+            <span className="w-10 text-right text-xs font-medium text-[#5F5C55] tabular-nums">
+              {overlayOpacity} %
+            </span>
+          </div>
         </div>
       )}
     </div>
