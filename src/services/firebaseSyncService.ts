@@ -162,7 +162,9 @@ export async function uploadFieldCaseToCloud(
     handleFirestoreError(error, OperationType.GET, casePath);
   }
 
-  // 1. Ensure parent case document exists first (required by Master Gate on photos subcollection)
+  // 1. Ensure parent case document exists first (required by Master Gate on photos subcollection).
+  // Initialize photoCount to 0 so the Office live listener waits until all photos are committed,
+  // then receives a fresh update once photoCount jumps to the actual uploaded count.
   if (!existingCaseSnap.exists()) {
     try {
       await setDoc(caseRef, {
@@ -172,7 +174,7 @@ export async function uploadFieldCaseToCloud(
         lastName,
         capturedAt,
         status: 'neu' as CaseStatus,
-        photoCount: Math.min(50, fieldCase.captures.length),
+        photoCount: 0,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -227,19 +229,25 @@ export async function uploadFieldCaseToCloud(
     }
   }
 
-  // 3. Update parent case photoCount if case already existed, is not terminal, and new fingers were added
-  if (existingCaseSnap.exists() && uploadedPhotos > 0) {
-    const currentStatus = (existingCaseSnap.data()?.status as CaseStatus | undefined) ?? 'neu';
-    if (currentStatus !== 'erledigt') {
-      try {
-        await updateDoc(caseRef, {
-          photoCount: Math.min(50, existingPhotoIds.size),
-          status: currentStatus,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, casePath);
-      }
+  // 3. ALWAYS commit the final photoCount AFTER all photos are stored so Desktop's onSnapshot
+  // triggers reliably with every photo already readable in the subcollection.
+  const currentStatus = (existingCaseSnap.data()?.status as CaseStatus | undefined) ?? 'neu';
+  const prevPhotoCount =
+    typeof existingCaseSnap.data()?.photoCount === 'number'
+      ? (existingCaseSnap.data()?.photoCount as number)
+      : 0;
+  if (
+    currentStatus !== 'erledigt' &&
+    (uploadedPhotos > 0 || !existingCaseSnap.exists() || prevPhotoCount !== existingPhotoIds.size)
+  ) {
+    try {
+      await updateDoc(caseRef, {
+        photoCount: Math.min(50, existingPhotoIds.size),
+        status: currentStatus,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, casePath);
     }
   }
 
@@ -374,6 +382,17 @@ export async function upsertPhotoToCloud(
 
 export async function deleteCaseFromCloud(caseId: string, user: User): Promise<void> {
   const caseDocId = sanitizeFirestoreId(caseId, 'case');
+  const casePath = `cases/${caseDocId}`;
+  const caseRef = doc(db, 'cases', caseDocId);
+
+  // Check if the document exists in Cloud first (local demo cases might not exist in Firestore)
+  try {
+    const existingSnap = await getDoc(caseRef);
+    if (!existingSnap.exists()) return;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, casePath);
+  }
+
   const photosPath = `cases/${caseDocId}/photos`;
   try {
     const photosSnap = await getDocs(
@@ -390,9 +409,8 @@ export async function deleteCaseFromCloud(caseId: string, user: User): Promise<v
     handleFirestoreError(error, OperationType.DELETE, photosPath);
   }
 
-  const casePath = `cases/${caseDocId}`;
   try {
-    await deleteDoc(doc(db, 'cases', caseDocId));
+    await deleteDoc(caseRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, casePath);
   }
@@ -474,6 +492,46 @@ export async function fetchCloudCasePhotos(
 }
 
 /**
+ * One-shot Cloud refresh for manual "Prüfen" button in the Office app.
+ */
+export async function fetchCloudCasesOnce(user: User): Promise<CaseItem[]> {
+  const casesPath = 'cases';
+  try {
+    const snapshot = await getDocs(
+      query(collection(db, casesPath), where('ownerId', '==', user.uid), limit(50)),
+    );
+    const results: CaseItem[] = [];
+    for (const docSnap of snapshot.docs) {
+      const d = docSnap.data();
+      const caseId = docSnap.id;
+      const photos = await fetchCloudCasePhotos(caseId, user);
+      if (photos.length === 0) continue;
+
+      const statusVal = (d.status as CaseStatus) || 'neu';
+      const archiveSavedVal = typeof d.archiveSaved === 'boolean' ? d.archiveSaved : undefined;
+      results.push({
+        id: caseId,
+        caseNumber: String(d.caseNumber || caseId),
+        firstName: String(d.firstName || ''),
+        lastName: String(d.lastName || 'Unbekannt'),
+        capturedAt: String(d.capturedAt || new Date().toISOString().slice(0, 10)),
+        status: statusVal,
+        photos,
+        usbSaved: typeof d.usbSaved === 'boolean' ? d.usbSaved : undefined,
+        archiveSaved: archiveSavedVal,
+        archived: statusVal === 'erledigt' && archiveSavedVal === true ? true : undefined,
+        handoverCompletedAt:
+          typeof d.handoverCompletedAt === 'string' ? d.handoverCompletedAt : undefined,
+        notes: typeof d.notes === 'string' ? d.notes : undefined,
+      });
+    }
+    return results;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, casesPath);
+  }
+}
+
+/**
  * Live-subscribes to the signed-in user's cloud cases (compact metadata docs, bounded to 50)
  * and fetches subcollection photos only when a case appears or its photoCount changes.
  */
@@ -501,6 +559,8 @@ export function subscribeCloudCases(
           const d = docSnap.data();
           const caseId = docSnap.id;
           const expectedCount = typeof d.photoCount === 'number' ? d.photoCount : 0;
+          if (expectedCount === 0) continue;
+
           const cached = photoCache.get(caseId);
 
           let photos: FingerprintPhoto[];
@@ -508,7 +568,9 @@ export function subscribeCloudCases(
             photos = cached.photos;
           } else {
             photos = await fetchCloudCasePhotos(caseId, user);
-            photoCache.set(caseId, { count: expectedCount, photos });
+            if (photos.length > 0) {
+              photoCache.set(caseId, { count: expectedCount, photos });
+            }
           }
 
           if (photos.length === 0) continue;

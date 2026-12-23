@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CheckCircle2, Clock, FolderOpen, Loader2 } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Clock, FolderOpen, Loader2, LogIn } from 'lucide-react';
 import type {
   FieldCapture,
   FieldCase,
@@ -17,7 +17,10 @@ import {
   saveVaultCases,
 } from '../../field/vaultStorage';
 import { syncCaseToOffice } from '../../services/syncService';
-import { uploadFieldCaseToCloud } from '../../services/firebaseSyncService';
+import {
+  deleteCaseFromCloud,
+  uploadFieldCaseToCloud,
+} from '../../services/firebaseSyncService';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
 import { VaultHome } from '../../components/field/VaultHome';
 import { NameEntryView } from '../../components/field/NameEntryView';
@@ -36,9 +39,17 @@ interface MobileFieldAppProps {
   onOpenHome?: () => void;
 }
 
+const LS_CASE_COUNTER_KEY = 'abdruckmobil_last_case_num_v1';
+
 function buildNextCaseId(existing: FieldCase[]): string {
   const year = new Date().getFullYear();
   let maxNum = 101;
+  try {
+    const stored = Number(localStorage.getItem(LS_CASE_COUNTER_KEY) || '0');
+    if (Number.isFinite(stored) && stored > maxNum) maxNum = stored;
+  } catch {
+    // ignore
+  }
   for (const item of existing) {
     const match = /-(\d+)$/.exec(item.caseId);
     if (match) {
@@ -46,7 +57,13 @@ function buildNextCaseId(existing: FieldCase[]): string {
       if (Number.isFinite(n) && n > maxNum) maxNum = n;
     }
   }
-  return `FA-${year}-${maxNum + 1}`;
+  const nextNum = maxNum + 1;
+  try {
+    localStorage.setItem(LS_CASE_COUNTER_KEY, String(nextNum));
+  } catch {
+    // ignore
+  }
+  return `FA-${year}-${nextNum}`;
 }
 
 export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {
@@ -117,6 +134,54 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [screen]);
+
+  // Keep refs of current mobile navigation state so device/browser Back button steps
+  // cleanly within AbdruckMobil instead of jumping back to the app chooser page.
+  const screenRef = useRef<AppScreen>(screen);
+  const settingsOpenRef = useRef<boolean>(settingsOpen);
+  const activeCaseIdRef = useRef<string | null>(activeCaseId);
+  screenRef.current = screen;
+  settingsOpenRef.current = settingsOpen;
+  activeCaseIdRef.current = activeCaseId;
+
+  const navigateScreen = useCallback((next: AppScreen) => {
+    if (next !== 'vault') {
+      window.history.pushState(
+        { appRoute: 'mobil', appGuard: 'active', mobilScreen: next },
+        '',
+        window.location.pathname,
+      );
+    }
+    setScreen(next);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (settingsOpenRef.current) {
+        setSettingsOpen(false);
+        return;
+      }
+      const cur = screenRef.current;
+      if (cur === 'review') {
+        setPendingShot(null);
+        setScreen('camera');
+      } else if (cur === 'camera') {
+        setScreen(activeCaseIdRef.current ? 'detail' : 'name_entry');
+      } else if (cur === 'name_entry' || cur === 'detail' || cur === 'sent_confirmation') {
+        setActiveCaseId(null);
+        setScreen('vault');
+      } else {
+        // Already on vault root: keep guard entry so Back never jumps to chooser
+        window.history.pushState(
+          { appRoute: 'mobil', appGuard: 'active', mobilScreen: 'vault' },
+          '',
+          window.location.pathname,
+        );
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const activeCase = useMemo(
     () => (activeCaseId ? cases.find((c) => c.caseId === activeCaseId) ?? null : null),
@@ -322,7 +387,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     fingerLabel: string;
   }) {
     commitPendingShot(meta);
-    setScreen('camera');
+    navigateScreen('camera');
   }
 
   function handleFinishAndSend(meta: {
@@ -338,22 +403,38 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     );
     casesRef.current = nextCases;
     setCases(nextCases);
+    void saveVaultCases(nextCases);
 
-    setScreen('sent_confirmation');
+    navigateScreen('sent_confirmation');
     void runSyncForCase(saved.caseId);
   }
 
-  function handleDeleteCapture(captureId: string) {
+  async function handleDeleteCapture(captureId: string) {
     if (!activeCaseId) return;
-    setCases((prev) =>
-      prev.map((c) => {
-        if (c.caseId !== activeCaseId) return c;
-        return {
-          ...c,
-          captures: c.captures.filter((cap) => cap.captureId !== captureId),
-        };
-      }),
-    );
+    const nextCases = casesRef.current.map((c) => {
+      if (c.caseId !== activeCaseId) return c;
+      return {
+        ...c,
+        captures: c.captures.filter((cap) => cap.captureId !== captureId),
+      };
+    });
+    casesRef.current = nextCases;
+    setCases(nextCases);
+    await saveVaultCases(nextCases);
+  }
+
+  async function handleDeleteCase(caseId: string) {
+    const nextCases = casesRef.current.filter((c) => c.caseId !== caseId);
+    casesRef.current = nextCases;
+    setCases(nextCases);
+    setActiveCaseId(null);
+    setScreen('vault');
+    await saveVaultCases(nextCases);
+    if (userRef.current) {
+      await deleteCaseFromCloud(caseId, userRef.current).catch(() => {
+        // Local deletion already persisted
+      });
+    }
   }
 
   function handleSaveSettings(next: FieldSettings) {
@@ -411,16 +492,23 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
             setActiveCaseId(null);
             setDraftPerson(null);
             setPendingShot(null);
-            setScreen('name_entry');
+            navigateScreen('name_entry');
           }}
           onOpenCase={(caseId) => {
             setActiveCaseId(caseId);
             setDraftPerson(null);
             setPendingShot(null);
-            setScreen('detail');
+            navigateScreen('detail');
           }}
           onSyncAllPending={() => void syncAllPending()}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            window.history.pushState(
+              { appRoute: 'mobil', appGuard: 'active', modal: 'settings' },
+              '',
+              window.location.pathname,
+            );
+            setSettingsOpen(true);
+          }}
           onDisableOfflineSim={handleDisableOfflineSim}
         />
       )}
@@ -431,7 +519,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
           onContinueToCamera={(person) => {
             setDraftPerson(person);
             setActiveCaseId(null);
-            setScreen('camera');
+            navigateScreen('camera');
           }}
         />
       )}
@@ -450,7 +538,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
           }}
           onCaptured={(shot) => {
             setPendingShot(shot);
-            setScreen('review');
+            navigateScreen('review');
           }}
         />
       )}
@@ -480,9 +568,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
           }}
           onAddMoreFingers={() => {
             setPendingShot(null);
-            setScreen('camera');
+            navigateScreen('camera');
           }}
-          onDeleteCapture={handleDeleteCapture}
+          onDeleteCapture={(captureId) => void handleDeleteCapture(captureId)}
+          onDeleteCase={() => void handleDeleteCase(activeCase.caseId)}
           onSendToOffice={() => void runSyncForCase(activeCase.caseId)}
         />
       )}
@@ -550,6 +639,22 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
             </div>
 
             <div className="space-y-3 pt-1">
+              {activeCase.syncStatus === 'local_saved' && !user && authReady && (
+                <button
+                  type="button"
+                  disabled={isSigningIn}
+                  onClick={() => void signInWithGoogle()}
+                  className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl border border-[#4A6B5D] bg-[#EDF3F0] px-5 text-sm font-semibold text-[#233E33] transition-colors hover:bg-[#DFECE5] disabled:opacity-60"
+                >
+                  {isSigningIn ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <LogIn className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>Mit Google anmelden &amp; sofort ans Büro senden</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {

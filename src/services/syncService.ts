@@ -80,17 +80,23 @@ async function uploadCaseCapturesIndividually(params: {
       }),
     });
 
-    if (!res.ok) {
-      let msg =
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.toLowerCase().includes('application/json');
+    let parsedJson: { ok?: boolean; message?: string } | null = null;
+    if (isJson) {
+      try {
+        parsedJson = (await res.json()) as { ok?: boolean; message?: string };
+      } catch {
+        parsedJson = null;
+      }
+    }
+
+    if (!res.ok || !isJson || parsedJson?.ok !== true) {
+      const msg =
         res.status === 401
           ? 'Der Geräte-Sicherheitsschlüssel wurde vom Büro-Server nicht akzeptiert. Bitte in den Einstellungen prüfen.'
-          : 'Das Büro konnte die Daten gerade nicht entgegennehmen. Der Fall bleibt sicher auf dem Gerät gespeichert.';
-      try {
-        const errJson = (await res.json()) as { message?: string };
-        if (errJson?.message) msg = errJson.message;
-      } catch {
-        // use default German message
-      }
+          : parsedJson?.message ||
+            'Es wurde kein laufender Büro-Server erreicht. Bitte melden Sie sich oben mit Google an, damit Fälle über die Cloud ins Büro übertragen werden.';
       return { ok: false, status: res.status, message: msg };
     }
 
@@ -106,6 +112,7 @@ async function uploadCaseCapturesIndividually(params: {
  * - Respects `settings.offlineSimulation` and browser connectivity.
  * - Uploads each original photo individually (without contrastPreviewDataUrl) to avoid payload limits.
  * - Automatically appends `/api/sync-case` when only a base company URL is configured.
+ * - NEVER falsely reports success if the endpoint returns HTML (e.g. SPA fallback on Netlify) or fails.
  */
 export async function syncCaseToOffice(params: {
   fieldCase: FieldCase;
@@ -127,69 +134,51 @@ export async function syncCaseToOffice(params: {
     };
   }
 
-  if (settings.syncMode === 'custom') {
-    const endpoint = normalizeSyncEndpoint(settings.officeServerUrl);
-    if (!endpoint) {
-      return {
-        ok: false,
-        message:
-          'Bitte hinterlegen Sie in den Einstellungen eine gültige Büro-Adresse oder wechseln Sie auf den Demo-Modus.',
-      };
-    }
+  const endpoint =
+    settings.syncMode === 'custom'
+      ? normalizeSyncEndpoint(settings.officeServerUrl)
+      : '/api/sync-case';
 
-    try {
-      onProgress?.(10);
-      const upload = await uploadCaseCapturesIndividually({
-        endpoint,
-        fieldCase,
-        onProgress,
-      });
-
-      if (!upload.ok) {
-        return {
-          ok: false,
-          unauthorized: upload.status === 401,
-          message:
-            upload.message ||
-            'Das Büro konnte die Daten gerade nicht entgegennehmen. Der Fall bleibt sicher auf dem Gerät gespeichert.',
-        };
-      }
-
-      return {
-        ok: true,
-        syncedAt: new Date().toISOString(),
-        message: 'Fall wurde vollständig ans Büro übertragen.',
-      };
-    } catch {
-      return {
-        ok: false,
-        offline: true,
-        message:
-          'Die Büro-Adresse ist derzeit nicht erreichbar. Der Fall bleibt sicher im lokalen Tresor gespeichert.',
-      };
-    }
+  if (!endpoint) {
+    return {
+      ok: false,
+      message:
+        'Bitte melden Sie sich oben mit Google für Cloud-Sync an oder hinterlegen Sie eine gültige Büro-Adresse.',
+    };
   }
 
-  // Demo-Sync progression: mirrors captures individually to local /api/sync-case so AbdruckAtelier receives them live
-  onProgress?.(14);
-  await wait(160);
   try {
-    await uploadCaseCapturesIndividually({
-      endpoint: '/api/sync-case',
+    onProgress?.(14);
+    await wait(120);
+    const upload = await uploadCaseCapturesIndividually({
+      endpoint,
       fieldCase,
       onProgress,
     });
-  } catch {
-    onProgress?.(70);
-    await wait(180);
-    onProgress?.(100);
-  }
 
-  return {
-    ok: true,
-    syncedAt: new Date().toISOString(),
-    message: 'Fall ist sicher im Büro angekommen.',
-  };
+    if (!upload.ok) {
+      return {
+        ok: false,
+        unauthorized: upload.status === 401,
+        message:
+          upload.message ||
+          'Das Büro konnte die Daten gerade nicht entgegennehmen. Der Fall bleibt sicher auf dem Gerät gespeichert.',
+      };
+    }
+
+    return {
+      ok: true,
+      syncedAt: new Date().toISOString(),
+      message: 'Fall ist sicher im Büro angekommen.',
+    };
+  } catch {
+    return {
+      ok: false,
+      offline: true,
+      message:
+        'Kein direkter Büro-Server erreichbar. Bitte melden Sie sich oben mit Google an, um jederzeit über die Cloud ans Büro zu senden.',
+    };
+  }
 }
 
 /**

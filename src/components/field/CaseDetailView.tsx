@@ -22,6 +22,7 @@ interface CaseDetailViewProps {
   onBack: () => void;
   onAddMoreFingers: () => void;
   onDeleteCapture: (captureId: string) => void;
+  onDeleteCase?: () => void;
   onSendToOffice: () => void;
 }
 
@@ -32,10 +33,12 @@ export function CaseDetailView({
   onBack,
   onAddMoreFingers,
   onDeleteCapture,
+  onDeleteCase,
   onSendToOffice,
 }: CaseDetailViewProps) {
   const [showContrastMap, setShowContrastMap] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteCase, setConfirmDeleteCase] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
   const [zipNotice, setZipNotice] = useState<string | null>(null);
 
@@ -180,6 +183,46 @@ export function CaseDetailView({
             </button>
             {zipNotice && (
               <p className="mt-2 text-xs font-medium text-[#215C38]">{zipNotice}</p>
+            )}
+
+            {onDeleteCase && (
+              <div className="mt-3 flex items-center justify-end">
+                {confirmDeleteCase ? (
+                  <div className="flex w-full flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5C1BC] bg-[#FDF2F2] px-3.5 py-2.5">
+                    <span className="text-xs font-medium text-[#8A2220]">
+                      Fall endgültig löschen?
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteCase(false)}
+                        className="rounded-lg border border-[#DCD6C9] bg-white px-3 py-1.5 text-xs font-medium text-[#46443F]"
+                      >
+                        Abbrechen
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmDeleteCase(false);
+                          onDeleteCase();
+                        }}
+                        className="rounded-lg bg-[#B42318] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#911C13]"
+                      >
+                        Ja, löschen
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteCase(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-[#8B4B4B] hover:bg-[#FDF2F2] hover:text-[#B42318]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Fall löschen</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         </section>

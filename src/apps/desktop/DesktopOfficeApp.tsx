@@ -41,15 +41,18 @@ import {
 } from '../../utils/fingerprintGenerator';
 import {
   fetchSharedOfficeWorkspace,
+  loadDeletedCaseIds,
   loadPersistedAdminSettings,
   loadPersistedCases,
   pushSharedOfficeCases,
   pushSharedOfficeSettings,
+  saveDeletedCaseIds,
   savePersistedAdminSettings,
   savePersistedCases,
 } from '../../services/storageService';
 import {
   deleteCaseFromCloud,
+  fetchCloudCasesOnce,
   loadCloudUserSettings,
   renameCaseInCloud,
   saveCloudUserSettings,
@@ -115,8 +118,11 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const casesRef = useRef<CaseItem[]>([]);
   const syncInFlightRef = useRef(false);
   const dirtyCloudCaseIdsRef = useRef<Set<string>>(new Set());
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const knownCloudIdsRef = useRef<Set<string>>(new Set());
   const settingsDirtyForCloudRef = useRef(false);
   const activeStepRef = useRef<WorkflowStep>(activeStep);
+  const modalsOpenRef = useRef({ newCase: false, settings: false, rename: false, del: false });
 
   useEffect(() => {
     casesRef.current = cases;
@@ -125,6 +131,61 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   useEffect(() => {
     activeStepRef.current = activeStep;
   }, [activeStep]);
+
+  useEffect(() => {
+    modalsOpenRef.current = {
+      newCase: newCaseOpen,
+      settings: settingsOpen,
+      rename: renameOpen,
+      del: Boolean(deleteConfirmCase),
+    };
+  }, [newCaseOpen, settingsOpen, renameOpen, deleteConfirmCase]);
+
+  const navigateStep = useCallback((nextStep: WorkflowStep) => {
+    if (nextStep !== activeStepRef.current && nextStep > 1) {
+      window.history.pushState(
+        { appRoute: 'buero', appGuard: 'active', step: nextStep },
+        '',
+        window.location.pathname,
+      );
+    }
+    setActiveStep(nextStep);
+  }, []);
+
+  // Device/browser Back button navigates smoothly within steps/modals and never kicks out to '/'
+  useEffect(() => {
+    const onPopState = () => {
+      if (modalsOpenRef.current.del) {
+        setDeleteConfirmCase(null);
+        return;
+      }
+      if (modalsOpenRef.current.rename) {
+        setRenameOpen(false);
+        return;
+      }
+      if (modalsOpenRef.current.newCase) {
+        setNewCaseOpen(false);
+        return;
+      }
+      if (modalsOpenRef.current.settings) {
+        setSettingsOpen(false);
+        return;
+      }
+      if (activeStepRef.current === 3) {
+        setActiveStep(2);
+      } else if (activeStepRef.current === 2) {
+        setActiveStep(1);
+      } else {
+        window.history.pushState(
+          { appRoute: 'buero', appGuard: 'active', step: 1 },
+          '',
+          window.location.pathname,
+        );
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const pullSyncedFieldCases = useCallback(
     async (baseCases?: CaseItem[], showFeedback = false) => {
@@ -147,7 +208,12 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
         setAuthRequired(false);
         const data = (await res.json()) as { cases?: IncomingFieldCase[] };
-        const incoming = Array.isArray(data.cases) ? data.cases : [];
+        const rawIncoming = Array.isArray(data.cases) ? data.cases : [];
+        const incoming = rawIncoming.filter(
+          (item) =>
+            !deletedIdsRef.current.has(item.caseId) &&
+            !deletedIdsRef.current.has(`synced-${item.caseId}`),
+        );
         const currentList = baseCases ?? casesRef.current;
 
         if (incoming.length === 0) {
@@ -189,22 +255,31 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
   // Hydrate persisted desktop cases & admin settings (shared office server + local IndexedDB)
   const hydrateWorkspace = useCallback(async () => {
-    const [storedCases, storedSettings, sharedWorkspace] = await Promise.all([
+    const [storedCases, storedSettings, sharedWorkspace, deletedIds] = await Promise.all([
       loadPersistedCases(),
       loadPersistedAdminSettings(),
       fetchSharedOfficeWorkspace(),
+      loadDeletedCaseIds(),
     ]);
+
+    deletedIdsRef.current = new Set(deletedIds);
 
     if (sharedWorkspace.authRequired) {
       setAuthRequired(true);
     }
 
-    const baseCases =
-      sharedWorkspace.cases && sharedWorkspace.cases.length > 0
+    // IMPORTANT: check `!== null` (NOT `.length > 0`) so deleting all cases permanently stays empty
+    // instead of resurrecting demo cases on reload!
+    const rawBaseCases =
+      sharedWorkspace.cases !== null
         ? sharedWorkspace.cases
-        : storedCases && storedCases.length > 0
+        : storedCases !== null
           ? storedCases
           : createInitialDemoCases();
+
+    const baseCases = rawBaseCases.filter(
+      (c) => !deletedIdsRef.current.has(c.id) && !deletedIdsRef.current.has(c.caseNumber),
+    );
 
     const baseSettings =
       sharedWorkspace.settings ?? storedSettings ?? createDefaultAdminSettings();
@@ -253,6 +328,120 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     };
   }, [hydrated, authRequired, pullSyncedFieldCases]);
 
+  // Reconciles an incoming Firestore cloud case snapshot with the local desktop workspace
+  const applyCloudCasesSnapshot = useCallback(
+    (cloudCases: CaseItem[], showFeedbackIfNoChange = false) => {
+      const current = casesRef.current;
+      const currentById = new Map(current.map((c) => [c.id, c]));
+      const incomingCloudIds = new Set(cloudCases.map((c) => c.id));
+      let addedCaseCount = 0;
+      let addedPhotoCount = 0;
+      let removedCloudCount = 0;
+      let newestCloudCase: CaseItem | null = null;
+
+      const mergedById = new Map<string, CaseItem>();
+      for (const c of current) {
+        // If this case was previously synced from Cloud and has since been deleted in Cloud, remove it locally too
+        if (knownCloudIdsRef.current.has(c.id) && !incomingCloudIds.has(c.id)) {
+          removedCloudCount++;
+          continue;
+        }
+        mergedById.set(c.id, c);
+      }
+
+      for (const incoming of cloudCases) {
+        // Respect explicit local deletions while Cloud delete settles
+        if (
+          deletedIdsRef.current.has(incoming.id) ||
+          deletedIdsRef.current.has(incoming.caseNumber)
+        ) {
+          continue;
+        }
+
+        const existing =
+          currentById.get(incoming.id) ??
+          current.find((c) => c.caseNumber === incoming.caseNumber);
+
+        if (!existing) {
+          mergedById.set(incoming.id, incoming);
+          addedCaseCount++;
+          newestCloudCase = incoming;
+          continue;
+        }
+
+        // Replace local key with canonical cloud ID if it previously used a `synced-` prefix
+        if (existing.id !== incoming.id) {
+          mergedById.delete(existing.id);
+        }
+
+        // Merge photos while preserving locally rendered previews/exports
+        const existingPhotoById = new Map(existing.photos.map((p) => [p.id, p]));
+        const mergedPhotos: FingerprintPhoto[] = [];
+
+        for (const cp of incoming.photos) {
+          const localP = existingPhotoById.get(cp.id);
+          if (localP) {
+            mergedPhotos.push({
+              ...cp,
+              processedBaseDataUrl: localP.processedBaseDataUrl,
+              finalPreviewDataUrl: localP.finalPreviewDataUrl,
+              exportJpgDataUrl: localP.exportJpgDataUrl,
+              exportTransparentPngDataUrl: localP.exportTransparentPngDataUrl,
+              exportCardPngDataUrl: localP.exportCardPngDataUrl,
+            });
+            existingPhotoById.delete(cp.id);
+          } else {
+            mergedPhotos.push(cp);
+            addedPhotoCount++;
+          }
+        }
+        // Preserve any local-only photos not yet uploaded
+        for (const leftover of existingPhotoById.values()) {
+          mergedPhotos.push(leftover);
+        }
+
+        mergedById.set(incoming.id, {
+          ...existing,
+          ...incoming,
+          archived:
+            typeof existing.archived === 'boolean' ? existing.archived : incoming.archived,
+          photos: mergedPhotos,
+        });
+      }
+
+      knownCloudIdsRef.current = incomingCloudIds;
+
+      const nextList = Array.from(mergedById.values());
+      casesRef.current = nextList;
+      setCases(nextList);
+      void savePersistedCases(nextList);
+
+      if (addedCaseCount > 0 && newestCloudCase) {
+        setIncomingBanner(
+          addedCaseCount === 1
+            ? `Neuer Cloud-Fall vom Außenteam eingetroffen: ${formatDisplayName(newestCloudCase)}`
+            : `${addedCaseCount} neue Cloud-Fälle vom Außenteam eingetroffen.`,
+        );
+        if (activeStepRef.current === 1) {
+          setSelectedCaseId(newestCloudCase.id);
+        }
+      } else if (addedPhotoCount > 0) {
+        setIncomingBanner(
+          addedPhotoCount === 1
+            ? '1 neue Fingerabdruck-Aufnahme über die Cloud ergänzt.'
+            : `${addedPhotoCount} neue Fingerabdruck-Aufnahmen über die Cloud ergänzt.`,
+        );
+      } else if (showFeedbackIfNoChange) {
+        setIncomingBanner(
+          removedCloudCount > 0
+            ? 'Cloud-Stand wurde aktualisiert.'
+            : `Cloud-Sync ist aktuell (${cloudCases.length} ${cloudCases.length === 1 ? 'Cloud-Fall' : 'Cloud-Fälle'} gefunden).`,
+        );
+      }
+    },
+    [],
+  );
+
   // Live Firebase Cloud Sync when signed in with Google (works 24/7 without local server)
   useEffect(() => {
     if (!hydrated || !authReady || !user) return;
@@ -272,83 +461,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     const unsubscribe = subscribeCloudCases(
       user,
       (cloudCases) => {
-        if (!active || cloudCases.length === 0) return;
-
-        const current = casesRef.current;
-        const currentById = new Map(current.map((c) => [c.id, c]));
-        let addedCaseCount = 0;
-        let addedPhotoCount = 0;
-        let newestCloudCase: CaseItem | null = null;
-
-        const mergedById = new Map<string, CaseItem>();
-        for (const c of current) {
-          mergedById.set(c.id, c);
-        }
-
-        for (const incoming of cloudCases) {
-          const existing = currentById.get(incoming.id);
-          if (!existing) {
-            mergedById.set(incoming.id, incoming);
-            addedCaseCount++;
-            newestCloudCase = incoming;
-            continue;
-          }
-
-          // Merge photos while preserving locally rendered previews/exports
-          const existingPhotoById = new Map(existing.photos.map((p) => [p.id, p]));
-          const mergedPhotos: FingerprintPhoto[] = [];
-
-          for (const cp of incoming.photos) {
-            const localP = existingPhotoById.get(cp.id);
-            if (localP) {
-              mergedPhotos.push({
-                ...cp,
-                processedBaseDataUrl: localP.processedBaseDataUrl,
-                finalPreviewDataUrl: localP.finalPreviewDataUrl,
-                exportJpgDataUrl: localP.exportJpgDataUrl,
-                exportTransparentPngDataUrl: localP.exportTransparentPngDataUrl,
-                exportCardPngDataUrl: localP.exportCardPngDataUrl,
-              });
-              existingPhotoById.delete(cp.id);
-            } else {
-              mergedPhotos.push(cp);
-              addedPhotoCount++;
-            }
-          }
-          // Preserve any local-only photos not yet uploaded
-          for (const leftover of existingPhotoById.values()) {
-            mergedPhotos.push(leftover);
-          }
-
-          mergedById.set(incoming.id, {
-            ...existing,
-            ...incoming,
-            archived:
-              typeof existing.archived === 'boolean' ? existing.archived : incoming.archived,
-            photos: mergedPhotos,
-          });
-        }
-
-        const nextList = Array.from(mergedById.values());
-        casesRef.current = nextList;
-        setCases(nextList);
-
-        if (addedCaseCount > 0 && newestCloudCase) {
-          setIncomingBanner(
-            addedCaseCount === 1
-              ? `Neuer Cloud-Fall vom Außenteam eingetroffen: ${formatDisplayName(newestCloudCase)}`
-              : `${addedCaseCount} neue Cloud-Fälle vom Außenteam eingetroffen.`,
-          );
-          if (activeStepRef.current === 1) {
-            setSelectedCaseId(newestCloudCase.id);
-          }
-        } else if (addedPhotoCount > 0) {
-          setIncomingBanner(
-            addedPhotoCount === 1
-              ? '1 neue Fingerabdruck-Aufnahme über die Cloud ergänzt.'
-              : `${addedPhotoCount} neue Fingerabdruck-Aufnahmen über die Cloud ergänzt.`,
-          );
-        }
+        if (!active) return;
+        applyCloudCasesSnapshot(cloudCases, false);
       },
       () => {
         // Handled cleanly; local IndexedDB workspace remains usable
@@ -360,7 +474,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydrated, authReady, user]);
+  }, [hydrated, authReady, user, applyCloudCasesSnapshot]);
 
   // Persist desktop cases locally, sync to shared office server, and debounce-sync dirty cases to Firebase Cloud
   useEffect(() => {
@@ -524,7 +638,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         p.finalPreviewDataUrl ? { ...p, approvedForHandover: true } : p,
       ),
     }));
-    setActiveStep(3);
+    navigateStep(3);
   }
 
   function handleMarkHandoverState(update: {
@@ -543,6 +657,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   }
 
   function handleCreateCase(newCase: CaseItem) {
+    deletedIdsRef.current.delete(newCase.id);
+    deletedIdsRef.current.delete(newCase.caseNumber);
     dirtyCloudCaseIdsRef.current.add(newCase.id);
     setCases((prev) => [newCase, ...prev]);
     setSelectedCaseId(newCase.id);
@@ -644,24 +760,39 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     setDeleteBusy(true);
     try {
       dirtyCloudCaseIdsRef.current.delete(target.id);
+      knownCloudIdsRef.current.delete(target.id);
+
+      // Persist permanent deletion tombstones immediately so the case can never resurrect on reload
+      deletedIdsRef.current.add(target.id);
+      if (target.caseNumber) {
+        deletedIdsRef.current.add(target.caseNumber);
+        deletedIdsRef.current.add(`synced-${target.caseNumber}`);
+      }
+      await saveDeletedCaseIds(Array.from(deletedIdsRef.current));
+
       const remaining = casesRef.current.filter((c) => c.id !== target.id);
       casesRef.current = remaining;
       setCases(remaining);
+      await savePersistedCases(remaining);
 
       const nextSameView = filterAndSortCases(remaining, searchQuery, filterTab, sortOrder);
       setSelectedCaseId(nextSameView[0]?.id ?? remaining[0]?.id ?? '');
       setActiveStep(1);
-      setDeleteConfirmCase(null);
-      setIncomingBanner(`Fall „${formatDisplayName(target)}“ wurde endgültig gelöscht.`);
 
+      const remoteDeletes: Promise<unknown>[] = [];
       if (!authRequired) {
-        void pushSharedOfficeCases(remaining);
+        remoteDeletes.push(pushSharedOfficeCases(remaining));
       }
       if (user) {
-        void deleteCaseFromCloud(target.id, user).catch(() => {
-          // Local deletion already completed
-        });
+        remoteDeletes.push(deleteCaseFromCloud(target.id, user).catch(() => {}));
+        if (target.caseNumber && target.caseNumber !== target.id) {
+          remoteDeletes.push(deleteCaseFromCloud(target.caseNumber, user).catch(() => {}));
+        }
       }
+      await Promise.all(remoteDeletes);
+
+      setDeleteConfirmCase(null);
+      setIncomingBanner(`Fall „${formatDisplayName(target)}“ wurde dauerhaft gelöscht.`);
     } finally {
       setDeleteBusy(false);
     }
@@ -812,13 +943,22 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
               <button
                 type="button"
                 disabled={syncChecking}
-                onClick={() => {
+                onClick={async () => {
                   if (user) {
-                    setIncomingBanner(
-                      `Cloud-Sync ist live verbunden (${user.email ?? 'Google-Konto'}) – neue Aufnahmen vom Außenteam erscheinen automatisch.`,
-                    );
+                    setSyncChecking(true);
+                    try {
+                      const freshCloudCases = await fetchCloudCasesOnce(user);
+                      applyCloudCasesSnapshot(freshCloudCases, true);
+                    } catch {
+                      setIncomingBanner(
+                        'Cloud-Prüfung momentan nicht möglich. Bitte Internetverbindung prüfen.',
+                      );
+                    } finally {
+                      setSyncChecking(false);
+                    }
+                  } else {
+                    void pullSyncedFieldCases(cases, true);
                   }
-                  void pullSyncedFieldCases(cases, !user);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-2.5 py-1.5 text-xs font-medium text-[#3E3C37] transition-colors hover:bg-[#EFEBE2] disabled:opacity-60 whitespace-nowrap"
                 title="Neue Aufnahmen aus der Außenteam-App abrufen"
@@ -867,7 +1007,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                     <button
                       key={step}
                       type="button"
-                      onClick={() => setActiveStep(step)}
+                      onClick={() => navigateStep(step)}
                       aria-current={isCurrent ? 'step' : undefined}
                       className={`flex items-center justify-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium transition-all sm:text-sm ${
                         isCurrent
@@ -976,7 +1116,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                 if (selectedCase.status === 'neu') {
                   updateSelectedCase((c) => ({ ...c, status: 'in_bearbeitung' }));
                 }
-                setActiveStep(2);
+                navigateStep(2);
               }}
             />
           ) : activeStep === 2 ? (

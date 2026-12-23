@@ -21,7 +21,9 @@ const DB_VERSION = 1;
 const STORE_KV = 'kv';
 const KEY_CASES = 'cases_v1';
 const KEY_SETTINGS = 'admin_settings_v1';
+const KEY_DELETED_IDS = 'deleted_case_ids_v1';
 const LS_SETTINGS_BACKUP = 'abdruckatelier_settings_meta_v1';
+const LS_DELETED_IDS_BACKUP = 'abdruckatelier_deleted_cases_v1';
 
 interface DirectoryHandleLike {
   name: string;
@@ -103,6 +105,32 @@ export async function loadPersistedCases(): Promise<CaseItem[] | null> {
 
 export async function savePersistedCases(cases: CaseItem[]): Promise<void> {
   await idbSet(KEY_CASES, cases);
+}
+
+export async function loadDeletedCaseIds(): Promise<string[]> {
+  const fromDb = await idbGet<string[]>(KEY_DELETED_IDS);
+  let fromLs: string[] = [];
+  try {
+    const raw = localStorage.getItem(LS_DELETED_IDS_BACKUP);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) fromLs = parsed.filter((x): x is string => typeof x === 'string');
+    }
+  } catch {
+    // ignore
+  }
+  const merged = new Set<string>([...(Array.isArray(fromDb) ? fromDb : []), ...fromLs]);
+  return Array.from(merged);
+}
+
+export async function saveDeletedCaseIds(ids: string[]): Promise<void> {
+  const unique = Array.from(new Set(ids.filter(Boolean))).slice(-500);
+  try {
+    localStorage.setItem(LS_DELETED_IDS_BACKUP, JSON.stringify(unique));
+  } catch {
+    // ignore
+  }
+  await idbSet(KEY_DELETED_IDS, unique);
 }
 
 export async function loadPersistedAdminSettings(): Promise<AdminSettings | null> {

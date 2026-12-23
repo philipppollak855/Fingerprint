@@ -34,8 +34,31 @@ function AppRouter() {
 
   useEffect(() => {
     if (LOCKED_APP_TARGET) return;
+    // Anchor /buero and /mobil with a guard history entry so pressing the device/browser
+    // Back button inside an app never abruptly kicks the user back to the app chooser.
+    if (route === 'buero' || route === 'mobil') {
+      const targetPath = route === 'buero' ? '/buero' : '/mobil';
+      if (!window.history.state?.appGuard) {
+        window.history.replaceState({ appRoute: route, appGuard: 'base' }, '', targetPath);
+        window.history.pushState({ appRoute: route, appGuard: 'active' }, '', targetPath);
+      }
+    }
+  }, [route]);
+
+  useEffect(() => {
+    if (LOCKED_APP_TARGET) return;
     const onPopState = () => {
-      setRoute(readRouteFromLocation());
+      const nextFromUrl = readRouteFromLocation();
+      // Never pop back to the app chooser ('home') via browser Back once inside /buero or /mobil.
+      // Users can switch apps intentionally via the explicit "Übersicht" button.
+      setRoute((current) => {
+        if ((current === 'buero' || current === 'mobil') && nextFromUrl === 'home') {
+          const stayPath = current === 'buero' ? '/buero' : '/mobil';
+          window.history.pushState({ appRoute: current, appGuard: 'active' }, '', stayPath);
+          return current;
+        }
+        return nextFromUrl;
+      });
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -54,8 +77,12 @@ function AppRouter() {
   function navigate(next: AppRoute) {
     if (LOCKED_APP_TARGET) return;
     const targetPath = next === 'buero' ? '/buero' : next === 'mobil' ? '/mobil' : '/';
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
+    if (next === 'buero' || next === 'mobil') {
+      // Replace the chooser URL in history so Back does not return to '/'
+      window.history.replaceState({ appRoute: next, appGuard: 'base' }, '', targetPath);
+      window.history.pushState({ appRoute: next, appGuard: 'active' }, '', targetPath);
+    } else if (window.location.pathname !== targetPath) {
+      window.history.replaceState({ appRoute: 'home' }, '', targetPath);
     }
     setRoute(next);
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
