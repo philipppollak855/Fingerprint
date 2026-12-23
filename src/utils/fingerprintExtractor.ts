@@ -429,9 +429,9 @@ function buildGaborBank(wavelengthPx: number, numOrientations = 16): {
   size: number;
   kernels: Float32Array[];
 } {
-  const sigmaV = Math.max(1.4, wavelengthPx * 0.42);
-  const sigmaU = Math.max(1.8, wavelengthPx * 0.58);
-  const halfSize = Math.max(4, Math.min(7, Math.round(wavelengthPx * 0.78)));
+  const sigmaV = Math.max(1.35, wavelengthPx * 0.39);
+  const sigmaU = Math.max(2.0, wavelengthPx * 0.68);
+  const halfSize = Math.max(4, Math.min(8, Math.round(wavelengthPx * 0.82)));
   const size = halfSize * 2 + 1;
   const freq = (2 * Math.PI) / wavelengthPx;
   const kernels: Float32Array[] = [];
@@ -616,6 +616,32 @@ export function computeForensicRidgeField(params: {
     mask,
   });
 
+  // 5b. Compute soft per-pixel skin mask for real finger photographs so any background
+  // (wood table, paper, shadow) falling inside the oval corners is 100% cleanly removed.
+  let centerSkinSum = 0;
+  let centerSkinCount = 0;
+  const scX0 = Math.max(0, Math.floor((mask.cx - mask.rx * 0.45) * width));
+  const scX1 = Math.min(width - 1, Math.ceil((mask.cx + mask.rx * 0.45) * width));
+  const scY0 = Math.max(0, Math.floor((mask.cy - mask.ry * 0.45) * height));
+  const scY1 = Math.min(height - 1, Math.ceil((mask.cy + mask.ry * 0.45) * height));
+  for (let y = scY0; y <= scY1; y += 3) {
+    for (let x = scX0; x <= scX1; x += 3) {
+      const p = (y * width + x) * 4;
+      centerSkinSum += computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+      centerSkinCount++;
+    }
+  }
+  const isSkinPhoto = centerSkinCount > 0 && centerSkinSum / centerSkinCount > 0.34;
+  let skinMask: Float32Array | null = null;
+  if (isSkinPhoto) {
+    const rawSkin = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      const p = i * 4;
+      rawSkin[i] = computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+    }
+    skinMask = boxBlurFloat(rawSkin, width, height, Math.max(4, Math.round(Math.min(width, height) * 0.008)));
+  }
+
   // 6. Oriented 2D Gabor filtering strictly inside the padded fingertip mask
   const numOrientations = 16;
   const { halfSize, size, kernels } = buildGaborBank(ridgeWavelengthPx, numOrientations);
@@ -647,14 +673,21 @@ export function computeForensicRidgeField(params: {
       const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
       const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
       const dist2 = rxLoc * rxLoc + ryLoc * ryLoc;
-      if (dist2 > 1.18) continue;
+      if (dist2 > 1.14) continue;
+
+      const idx = rowOffset + x;
+      let skinWeight = 1;
+      if (skinMask) {
+        const s = skinMask[idx];
+        if (s < 0.16) continue;
+        skinWeight = s < 0.55 ? (s - 0.16) / 0.39 : 1;
+      }
 
       const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
       const gi = gy * gridCols + gx;
       const coh = smoothCoh[gi];
       const eng = blockRidgeEnergy[gi];
 
-      const idx = rowOffset + x;
       if (dist2 <= 1.0) {
         maskPixels++;
         if (coh >= 0.25 && eng >= 0.05) coherentMaskPixels++;
@@ -674,14 +707,14 @@ export function computeForensicRidgeField(params: {
         }
       }
 
-      // Blend subtle un-filtered normalized ridge signal (15%) with oriented Gabor (85%)
-      // to keep sharp minutiae junctions (bifurcations/endings) razor-accurate
-      response[idx] = sum * 0.85 + norm[idx] * 0.15;
+      // 94% oriented zero-phase Gabor + 6% raw normalized signal keeps lines silky-smooth
+      // while preserving exact minutiae junctions at 1:1 original pixel coordinates
+      response[idx] = sum * 0.94 + norm[idx] * 0.06;
 
-      // Local ridge confidence suppresses smooth non-ridge background slivers inside the ellipse
-      const engFactor = Math.min(1, eng / 0.18);
-      const cohFactor = Math.max(0, Math.min(1, (coh - 0.14) / 0.34));
-      confidence[idx] = Math.min(1, engFactor * (0.28 + 0.72 * cohFactor));
+      // Local ridge confidence suppresses smooth non-ridge skin areas & background edges
+      const engFactor = Math.min(1, eng / 0.16);
+      const cohFactor = Math.max(0, Math.min(1, (coh - 0.18) / 0.34));
+      confidence[idx] = Math.min(1, engFactor * (0.2 + 0.8 * cohFactor) * skinWeight);
     }
   }
 
@@ -718,18 +751,19 @@ export function renderAlphaFromRidgeField(
   const brightnessNorm = fineTune.brightness / 100;
   const edgeSoftFactor = Math.max(0.06, fineTune.edgeSoftness / 100);
 
-  // Threshold around zero-mean Gabor wave: slightly positive for clean ridges with open valleys
-  const threshold = -0.08 + (brightnessNorm - 0.5) * 0.58;
-  // Steepness controls anti-aliased ink crispness
-  const gain = 260 + contrastNorm * 620;
+  // Slightly positive default threshold (+0.04 at brightness 50) yields crisp, balanced
+  // engraving lines (~42% ink fill) with clean, open pure-white valleys
+  const threshold = 0.04 + (brightnessNorm - 0.5) * 0.56;
+  // Crisp anti-aliased edge transition for clean, sharp lines without gray haze
+  const gain = 340 + contrastNorm * 680;
 
   const rad = (mask.angleDeg * Math.PI) / 180;
   const cosA = Math.cos(rad);
   const sinA = Math.sin(rad);
 
   // Feather zone starts inward from 1.0 based on edgeSoftness
-  const fadeStart = Math.max(0.45, 0.96 - edgeSoftFactor * 0.52);
-  const fadeEnd = 1.04;
+  const fadeStart = Math.max(0.45, 0.94 - edgeSoftFactor * 0.52);
+  const fadeEnd = 1.02;
   const fadeSpan = Math.max(0.06, fadeEnd - fadeStart);
 
   for (let y = 0; y < height; y++) {
@@ -738,7 +772,7 @@ export function renderAlphaFromRidgeField(
     for (let x = 0; x < width; x++) {
       const idx = row + x;
       const conf = confidence[idx];
-      if (conf <= 0.02) continue;
+      if (conf <= 0.05) continue;
 
       const nx = x / width - mask.cx;
       const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
@@ -749,26 +783,50 @@ export function renderAlphaFromRidgeField(
       let maskWeight = 1;
       if (dist > fadeStart) {
         const t = Math.max(0, Math.min(1, (fadeEnd - dist) / fadeSpan));
-        // Smoothstep feather
         maskWeight = t * t * (3 - 2 * t);
       }
 
       const delta = response[idx] - threshold;
       if (delta <= 0) continue;
 
-      // Confidence weighting cleanly suppresses faint non-ridge background texture
-      const confWeight = conf < 0.25 ? conf / 0.25 : 1;
-      let a = Math.round(delta * gain * maskWeight * confWeight);
-      if (a < 22) {
+      // Confidence weighting cleanly removes isolated pores & edge background remnants
+      const confWeight = conf < 0.3 ? conf / 0.3 : 1;
+      const raw = Math.min(1, (delta * gain * maskWeight * confWeight) / 255);
+      // Smooth S-curve sharpening eliminates muddy mid-gray fringes while staying anti-aliased
+      const crisp = raw * raw * (3 - 2 * raw);
+      let a = Math.round(crisp * 255);
+      if (a < 26) {
         a = 0;
-      } else if (a > 235) {
+      } else if (a > 232) {
         a = 255;
       }
       alpha[idx] = a;
     }
   }
 
-  return alpha;
+  // Fast 3x3 morphological despeckle pass: clears isolated 1-2px noise dots without touching real ridges
+  const cleaned = new Uint8ClampedArray(alpha);
+  for (let y = 1; y < height - 1; y++) {
+    const row = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const idx = row + x;
+      if (alpha[idx] === 0) continue;
+      let neighbors = 0;
+      if (alpha[idx - width - 1] > 40) neighbors++;
+      if (alpha[idx - width] > 40) neighbors++;
+      if (alpha[idx - width + 1] > 40) neighbors++;
+      if (alpha[idx - 1] > 40) neighbors++;
+      if (alpha[idx + 1] > 40) neighbors++;
+      if (alpha[idx + width - 1] > 40) neighbors++;
+      if (alpha[idx + width] > 40) neighbors++;
+      if (alpha[idx + width + 1] > 40) neighbors++;
+      if (neighbors <= 1) {
+        cleaned[idx] = 0;
+      }
+    }
+  }
+
+  return cleaned;
 }
 
 /**

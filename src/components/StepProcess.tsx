@@ -38,8 +38,8 @@ interface StepProcessProps {
 function TemplateMiniPreview({ templateId }: { templateId: StyleTemplateId }) {
   if (templateId === 'classic-white') {
     return (
-      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-[#DFD9CC] bg-white">
-        <svg viewBox="0 0 40 48" className="h-8 w-7 text-[#1B1A18]" fill="none">
+      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#DFD9CC] bg-white">
+        <svg viewBox="0 0 40 48" className="h-7 w-6 text-[#1B1A18]" fill="none">
           <ellipse cx="20" cy="24" rx="13" ry="18" stroke="currentColor" strokeWidth="1.5" strokeDasharray="6 3" />
           <ellipse cx="20" cy="24" rx="9" ry="13" stroke="currentColor" strokeWidth="1.6" />
           <ellipse cx="20" cy="24" rx="5" ry="8" stroke="currentColor" strokeWidth="1.6" />
@@ -50,8 +50,8 @@ function TemplateMiniPreview({ templateId }: { templateId: StyleTemplateId }) {
   }
   if (templateId === 'engraving-transparent') {
     return (
-      <div className="checkerboard-bg flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-[#DFD9CC]">
-        <svg viewBox="0 0 40 48" className="h-8 w-7 text-[#161615]" fill="none">
+      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-dashed border-[#C7C1B5] bg-[#FAF8F4]">
+        <svg viewBox="0 0 40 48" className="h-7 w-6 text-[#161615]" fill="none">
           <ellipse cx="20" cy="24" rx="13" ry="18" stroke="currentColor" strokeWidth="1.8" strokeDasharray="8 2.5" />
           <ellipse cx="20" cy="24" rx="9" ry="13" stroke="currentColor" strokeWidth="1.8" />
           <ellipse cx="20" cy="24" rx="5" ry="8" stroke="currentColor" strokeWidth="1.8" />
@@ -60,13 +60,13 @@ function TemplateMiniPreview({ templateId }: { templateId: StyleTemplateId }) {
     );
   }
   return (
-    <div className="flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-xl border border-[#C7AD7F] bg-[#FAF6EC] p-1">
+    <div className="flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-xl border border-[#C7AD7F] bg-[#FAF6EC] p-1">
       <div className="flex h-full w-full flex-col items-center justify-between rounded-md border border-[#C7AD7F]/60 py-1">
-        <svg viewBox="0 0 40 48" className="h-6 w-5 text-[#2E2B26]" fill="none">
+        <svg viewBox="0 0 40 48" className="h-5 w-4 text-[#2E2B26]" fill="none">
           <ellipse cx="20" cy="24" rx="12" ry="17" stroke="currentColor" strokeWidth="1.6" />
           <ellipse cx="20" cy="24" rx="7" ry="11" stroke="currentColor" strokeWidth="1.6" />
         </svg>
-        <span className="h-[1.5px] w-5 rounded-full bg-[#A98650]" />
+        <span className="h-[1.5px] w-4 rounded-full bg-[#A98650]" />
       </div>
     </div>
   );
@@ -147,6 +147,48 @@ export function StepProcess({
       exportCardPngDataUrl: bundle.exportCardPngDataUrl,
     }));
   };
+
+  // Automatically extract unprocessed photos immediately on open so the user sees the clean result without hunting for buttons
+  const autoExtractedIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!activePhoto || activePhoto.finalPreviewDataUrl || isAiRunning || isLocalRunning) {
+      return;
+    }
+    if (autoExtractedIdsRef.current.has(activePhoto.id)) return;
+    autoExtractedIdsRef.current.add(activePhoto.id);
+    setIsLocalRunning(true);
+    void applyCanvasRendering(
+      activePhoto,
+      selectedTemplate,
+      activePhoto.fineTune,
+      'local',
+      activePhoto.fingertipMask ?? null,
+    )
+      .catch(() => {
+        // user can still trigger manually
+      })
+      .finally(() => {
+        setIsLocalRunning(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePhoto?.id]);
+
+  // Re-render memorial card automatically if the person's name was edited in the office header
+  const lastRenderedNameRef = useRef(fullName);
+  useEffect(() => {
+    if (lastRenderedNameRef.current === fullName) return;
+    lastRenderedNameRef.current = fullName;
+    if (activePhoto && activePhoto.finalPreviewDataUrl && selectedTemplate === 'memorial-card') {
+      void applyCanvasRendering(
+        activePhoto,
+        'memorial-card',
+        activePhoto.fineTune,
+        activePhoto.processedMode || 'local',
+        activePhoto.fingertipMask,
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fullName]);
 
   // Ensure red overlay exists if a photo was loaded from storage already processed
   useEffect(() => {
@@ -235,7 +277,10 @@ export function StepProcess({
 
   async function handleTemplateSelect(templateId: StyleTemplateId) {
     setSelectedTemplate(templateId);
-    // If photo already has a processed output, immediately re-render in the newly chosen style
+    // Switch to clean standalone view automatically when picking the framed memorial card so the user sees the card immediately
+    if (templateId === 'memorial-card') {
+      setViewerMode('result');
+    }
     if (activePhoto.finalPreviewDataUrl) {
       const mode = activePhoto.processedMode || 'local';
       await applyCanvasRendering(
@@ -313,17 +358,14 @@ export function StepProcess({
       </div>
 
       {/* Main 2-column workspace */}
-      <div className="grid grid-cols-1 items-start gap-7 xl:grid-cols-[390px_1fr]">
-        {/* Left column: Template tiles + Extraction triggers + Fine-tuning */}
-        <div className="space-y-5">
+      <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[360px_1fr]">
+        {/* Left column: Streamlined Style Picker + One-Click Refinement + Optional Fine-Tune */}
+        <div className="space-y-4">
           {/* Style Template Selection */}
-          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-5">
-            <h3 className="text-sm font-semibold text-[#23221F]">Stil-Vorlage wählen</h3>
-            <p className="mt-0.5 text-xs text-[#78746B]">
-              Ein Klick genügt – alle Einstellungen sind fest für Sie hinterlegt.
-            </p>
+          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4">
+            <h3 className="text-sm font-semibold text-[#23221F]">1. Vorlage wählen</h3>
 
-            <div className="mt-4 space-y-2.5" role="radiogroup" aria-label="Stil-Vorlage">
+            <div className="mt-3 space-y-2" role="radiogroup" aria-label="Stil-Vorlage">
               {STYLE_TEMPLATES.map((tpl) => {
                 const active = selectedTemplate === tpl.id;
                 return (
@@ -333,9 +375,9 @@ export function StepProcess({
                     role="radio"
                     aria-checked={active}
                     onClick={() => handleTemplateSelect(tpl.id)}
-                    className={`flex w-full items-start gap-3.5 rounded-xl border p-3.5 text-left transition-all focus-visible:outline-2 focus-visible:outline-[#4A6B5D] ${
+                    className={`flex w-full items-center gap-3 rounded-xl border p-3 text-left transition-all focus-visible:outline-2 focus-visible:outline-[#4A6B5D] ${
                       active
-                        ? 'border-[#4A6B5D] bg-[#F4F8F6] ring-1 ring-[#4A6B5D]/30'
+                        ? 'border-[#4A6B5D] bg-[#F4F8F6] ring-1 ring-[#4A6B5D]/25'
                         : 'border-[#E7E2D8] bg-[#FCFBF9] hover:border-[#CFC8B9]'
                     }`}
                   >
@@ -349,10 +391,7 @@ export function StepProcess({
                           </span>
                         )}
                       </div>
-                      <p className="mt-0.5 text-xs leading-relaxed text-[#5F5C55]">
-                        {tpl.subtitle}
-                      </p>
-                      <p className="mt-1 text-[11px] text-[#888379]">{tpl.outputHint}</p>
+                      <p className="mt-0.5 text-xs text-[#6E6A61]">{tpl.subtitle}</p>
                     </div>
                   </button>
                 );
@@ -360,23 +399,23 @@ export function StepProcess({
             </div>
           </div>
 
-          {/* Processing Action Card */}
-          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-5 space-y-3">
+          {/* Simplified Processing Action Card */}
+          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 space-y-2.5">
             <button
               type="button"
               disabled={isAiRunning || isLocalRunning}
               onClick={handleRunAiExtraction}
-              className="flex w-full items-center justify-center gap-2.5 rounded-xl bg-[#4A6B5D] px-5 py-3.5 text-[15px] font-medium text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-4 py-3 text-sm font-semibold text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
             >
               {isAiRunning ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Wird automatisch freigestellt…</span>
+                  <span>Fingerkuppe wird erkannt…</span>
                 </>
               ) : (
                 <>
                   <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Jetzt automatisch freistellen</span>
+                  <span>Automatisch verfeinern (KI)</span>
                 </>
               )}
             </button>
@@ -385,45 +424,29 @@ export function StepProcess({
               type="button"
               disabled={isAiRunning || isLocalRunning}
               onClick={() => handleRunLocalDirectMode()}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#D9D2C4] bg-[#FAF8F4] px-4 py-2.5 text-sm font-medium text-[#2F2D29] transition-colors hover:bg-[#F0ECE3] disabled:opacity-60"
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-4 py-2.5 text-xs font-medium text-[#3A3833] transition-colors hover:bg-[#F0ECE3] disabled:opacity-60"
             >
               {isLocalRunning ? (
                 <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Direkt-Kontrast wird berechnet…</span>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>Wird lokal berechnet…</span>
                 </>
               ) : (
                 <>
-                  <Contrast className="h-4 w-4 shrink-0 text-[#5F5C55]" aria-hidden="true" />
-                  <span>Direkt-Kontrast-Modus (ohne KI)</span>
+                  <Contrast className="h-3.5 w-3.5 shrink-0 text-[#5F5C55]" aria-hidden="true" />
+                  <span>Direkt-Kontrast neu berechnen (offline)</span>
                 </>
               )}
             </button>
 
-            <p className="text-xs leading-relaxed text-[#78746B]">
-              Bei sehr klaren Aufnahmen oder ohne Internetverbindung liefert der Direkt-Kontrast-Modus
-              sofort ein 1:1 originalgetreues Ergebnis direkt auf diesem Computer.
-            </p>
-
-            {/* Clear, calm German error message with instant 1-click fallback */}
             {errorBanner && (
               <div
                 role="alert"
-                className="rounded-xl border border-[#E6C7BA] bg-[#FDF6F2] p-3.5 text-xs leading-relaxed text-[#7C3A24]"
+                className="rounded-xl border border-[#E6C7BA] bg-[#FDF6F2] p-3 text-xs leading-relaxed text-[#7C3A24]"
               >
                 <div className="flex items-start gap-2">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
-                  <div className="space-y-2">
-                    <p>{errorBanner}</p>
-                    <button
-                      type="button"
-                      onClick={() => handleRunLocalDirectMode()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#23221F] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#3A3833]"
-                    >
-                      <Contrast className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Jetzt im Direkt-Kontrast-Modus ausführen</span>
-                    </button>
-                  </div>
+                  <p>{errorBanner}</p>
                 </div>
               </div>
             )}

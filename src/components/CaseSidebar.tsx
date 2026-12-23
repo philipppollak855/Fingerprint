@@ -1,4 +1,5 @@
 import {
+  Archive,
   ArrowDownAZ,
   Calendar,
   CheckCircle2,
@@ -17,6 +18,7 @@ import { formatDisplayName, formatGermanDate } from '../utils/caseLogic';
 interface CaseSidebarProps {
   cases: CaseItem[];
   totalCount: number;
+  archivedCount?: number;
   selectedCaseId: string;
   searchQuery: string;
   filterTab: CaseFilterTab;
@@ -30,10 +32,10 @@ interface CaseSidebarProps {
 }
 
 const FILTER_TABS: { id: CaseFilterTab; label: string }[] = [
-  { id: 'alle', label: 'Alle' },
+  { id: 'alle', label: 'Aktiv' },
   { id: 'neu', label: 'Neu' },
-  { id: 'in_bearbeitung', label: 'In Arbeit' },
   { id: 'erledigt', label: 'Erledigt' },
+  { id: 'archiv', label: 'Archiv' },
 ];
 
 export function StatusBadge({ status }: { status: CaseStatus }) {
@@ -64,6 +66,7 @@ export function StatusBadge({ status }: { status: CaseStatus }) {
 export function CaseSidebar({
   cases,
   totalCount,
+  archivedCount = 0,
   selectedCaseId,
   searchQuery,
   filterTab,
@@ -152,6 +155,7 @@ export function CaseSidebar({
                 }`}
               >
                 {tab.label}
+                {tab.id === 'archiv' && archivedCount > 0 ? ` (${archivedCount})` : ''}
               </button>
             );
           })}
@@ -160,7 +164,9 @@ export function CaseSidebar({
         {/* Sort toggle & count */}
         <div className="flex items-center justify-between pt-0.5 text-xs text-[#78746B]">
           <span className="tabular-nums">
-            {cases.length} von {totalCount} Fällen
+            {filterTab === 'archiv'
+              ? `${cases.length} ${cases.length === 1 ? 'archiviert' : 'archiviert'}`
+              : `${cases.length} von ${totalCount} Fällen`}
           </span>
           <button
             type="button"
@@ -190,9 +196,13 @@ export function CaseSidebar({
       >
         {cases.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[#DFD9CC] bg-[#FAF8F4] px-4 py-8 text-center">
-            <p className="text-sm font-medium text-[#46443F]">Keine passenden Fälle</p>
+            <p className="text-sm font-medium text-[#46443F]">
+              {filterTab === 'archiv' ? 'Noch keine archivierten Fälle' : 'Keine passenden Fälle'}
+            </p>
             <p className="mt-1 text-xs text-[#78746B]">
-              Prüfen Sie Ihre Suche oder wechseln Sie den Filter.
+              {filterTab === 'archiv'
+                ? 'Fertiggestellte Fälle können oben über „Archivieren“ hierher verschoben werden.'
+                : 'Prüfen Sie Ihre Suche oder wechseln Sie den Filter.'}
             </p>
             {(searchQuery || filterTab !== 'alle') && (
               <button
@@ -203,7 +213,7 @@ export function CaseSidebar({
                 }}
                 className="mt-3 rounded-lg border border-[#D8D1C3] bg-white px-3 py-1.5 text-xs font-medium text-[#23221F] hover:bg-[#F3EFE7]"
               >
-                Filter zurücksetzen
+                Aktive Fälle anzeigen
               </button>
             )}
           </div>
@@ -233,7 +243,14 @@ export function CaseSidebar({
                   </span>
                 </div>
                 <div className="mt-2 flex items-center justify-between gap-2">
-                  <StatusBadge status={item.status} />
+                  {item.archived ? (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#DFD8CA] bg-[#F4F0E8] px-2 py-0.5 text-[11px] font-medium text-[#5E574A] whitespace-nowrap">
+                      <Archive className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      Archiviert
+                    </span>
+                  ) : (
+                    <StatusBadge status={item.status} />
+                  )}
                   <span className="text-[11px] text-[#888379] tabular-nums">
                     {item.photos.length}{' '}
                     {item.photos.length === 1 ? 'Aufnahme' : 'Aufnahmen'}

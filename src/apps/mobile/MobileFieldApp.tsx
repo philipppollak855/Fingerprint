@@ -17,6 +17,8 @@ import {
   saveVaultCases,
 } from '../../field/vaultStorage';
 import { syncCaseToOffice } from '../../services/syncService';
+import { uploadFieldCaseToCloud } from '../../services/firebaseSyncService';
+import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
 import { VaultHome } from '../../components/field/VaultHome';
 import { NameEntryView } from '../../components/field/NameEntryView';
 import {
@@ -48,6 +50,9 @@ function buildNextCaseId(existing: FieldCase[]): string {
 }
 
 export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {
+  const { user, authReady, isSigningIn, authError, signInWithGoogle, signOutUser } =
+    useFirebaseAuth();
+
   const [hydrated, setHydrated] = useState(false);
   const [cases, setCases] = useState<FieldCase[]>([]);
   const [settings, setSettings] = useState<FieldSettings>(DEFAULT_FIELD_SETTINGS);
@@ -64,8 +69,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
 
   const casesRef = useRef<FieldCase[]>(cases);
   const settingsRef = useRef<FieldSettings>(settings);
+  const userRef = useRef(user);
   casesRef.current = cases;
   settingsRef.current = settings;
+  userRef.current = user;
 
   // Hydrate vault & settings from IndexedDB on startup
   useEffect(() => {
@@ -116,24 +123,66 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     [activeCaseId, cases],
   );
 
-  // Encapsulated transfer runner using syncService
+  // Encapsulated transfer runner: prefers 24/7 Firebase Cloud Sync when signed in,
+  // falls back to local office server (/api/sync-case) otherwise.
   const runSyncForCase = useCallback(
     async (caseId: string, overrideSettings?: FieldSettings) => {
       const target = casesRef.current.find((c) => c.caseId === caseId);
       if (!target || target.captures.length === 0) return;
 
       const effectiveSettings = overrideSettings ?? settingsRef.current;
+      const cloudUser = userRef.current;
 
       setCases((prev) =>
         prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'syncing' } : c)),
       );
-      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 12 }));
+      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 18 }));
       setSyncNoticeMap((prev) => {
         const next = { ...prev };
         delete next[caseId];
         return next;
       });
 
+      // Path A: 24/7 Firebase Cloud Sync (works even when the office PC is switched off)
+      if (!effectiveSettings.offlineSimulation && cloudUser) {
+        try {
+          setSyncProgressMap((prev) => ({ ...prev, [caseId]: 48 }));
+          const cloudRes = await uploadFieldCaseToCloud(target, cloudUser);
+          setSyncProgressMap((prev) => ({ ...prev, [caseId]: 100 }));
+          const syncedAt = new Date().toISOString();
+          setCases((prev) =>
+            prev.map((c) =>
+              c.caseId === caseId
+                ? {
+                    ...c,
+                    status: 'completed',
+                    syncStatus: 'synced',
+                    syncedAt,
+                  }
+                : c,
+            ),
+          );
+          setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
+        } catch {
+          setCases((prev) =>
+            prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
+          );
+          setSyncNoticeMap((prev) => ({
+            ...prev,
+            [caseId]:
+              'Cloud-Übertragung momentan nicht möglich – der Fall bleibt sicher im lokalen Tresor gespeichert.',
+          }));
+        } finally {
+          setSyncProgressMap((prev) => {
+            const next = { ...prev };
+            delete next[caseId];
+            return next;
+          });
+        }
+        return;
+      }
+
+      // Path B: Local Office Server (/api/sync-case) or Offline Simulation
       const result = await syncCaseToOffice({
         fieldCase: target,
         settings: effectiveSettings,
@@ -161,7 +210,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
         );
       }
 
-      setSyncNoticeMap((prev) => ({ ...prev, [caseId]: result.message }));
+      const fallbackMessage =
+        !result.ok && !effectiveSettings.offlineSimulation && !cloudUser
+          ? `${result.message} Tipp: Melden Sie sich oben mit Google an, um jederzeit auch ohne laufenden Büro-PC über die Cloud zu senden.`
+          : result.message;
+
+      setSyncNoticeMap((prev) => ({ ...prev, [caseId]: fallbackMessage }));
       setSyncProgressMap((prev) => {
         const next = { ...prev };
         delete next[caseId];
@@ -195,6 +249,14 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
   }, [syncAllPending]);
+
+  // Auto-sync pending captures once user signs into Cloud Sync
+  useEffect(() => {
+    if (!hydrated || !user) return;
+    if (settingsRef.current.autoSyncOnWifi && !settingsRef.current.offlineSimulation) {
+      void syncAllPending(settingsRef.current);
+    }
+  }, [hydrated, user, syncAllPending]);
 
   function commitPendingShot(meta: {
     fingerType?: FingerType;
@@ -339,6 +401,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
           cases={cases}
           settings={settings}
           syncProgressMap={syncProgressMap}
+          cloudUserEmail={user?.email ?? null}
+          cloudAuthReady={authReady}
+          cloudSigningIn={isSigningIn}
+          cloudAuthError={authError}
+          onCloudSignIn={() => void signInWithGoogle()}
+          onCloudSignOut={() => void signOutUser()}
           onStartNewCase={() => {
             setActiveCaseId(null);
             setDraftPerson(null);

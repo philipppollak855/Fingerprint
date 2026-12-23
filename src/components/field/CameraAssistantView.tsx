@@ -30,6 +30,7 @@ import {
   selectInitialRearLens,
   type RearLensOption,
 } from '../../field/lensSelector';
+import { evaluateFrozenShot, updateHoldTimer } from '../../field/freezeVerify';
 import type { FingerprintPattern } from '../../utils/fingerprintGenerator';
 
 export interface RawCapturedShot {
@@ -51,7 +52,9 @@ interface CameraAssistantViewProps {
 }
 
 const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
-const HOLD_DURATION_MS = 620;
+const HOLD_DURATION_MS = 340;
+const TREMOR_GRACE_MS = 200;
+const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with near-zero latency
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
 
@@ -93,6 +96,9 @@ export function CameraAssistantView({
   const [holdProgress, setHoldProgress] = useState(0); // 0..1
   const [flashActive, setFlashActive] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [frozenFrameDataUrl, setFrozenFrameDataUrl] = useState<string | null>(null);
+  const [freezeStatus, setFreezeStatus] = useState<'live' | 'verifying' | 'accepted' | 'refocusing'>('live');
+  const [freezeMessage, setFreezeMessage] = useState<string>('');
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 390,
     h: typeof window !== 'undefined' ? window.innerHeight : 844,
@@ -109,6 +115,7 @@ export function CameraAssistantView({
   // Refs synced for the RAF/analysis loop without tearing down the camera
   const prevLumaRef = useRef<Float32Array | null>(null);
   const greenSinceRef = useRef<number | null>(null);
+  const lastGreenAtRef = useRef<number | null>(null);
   const latestScoreRef = useRef({ score: 85, label: 'Sehr klare Linien erkannt' });
   const capturingRef = useRef(false);
   const lineModeRef = useRef(lineMode);
@@ -119,6 +126,7 @@ export function CameraAssistantView({
   const sensitivityRef = useRef(sensitivity);
   const demoConditionRef = useRef(demoCondition);
   const onCapturedRef = useRef(onCaptured);
+  const macroFocusLockedRef = useRef(macroFocusLocked);
 
   lineModeRef.current = lineMode;
   lineContrastRef.current = lineContrast;
@@ -128,87 +136,210 @@ export function CameraAssistantView({
   sensitivityRef.current = sensitivity;
   demoConditionRef.current = demoCondition;
   onCapturedRef.current = onCaptured;
+  macroFocusLockedRef.current = macroFocusLocked;
 
   const currentZoom = ZOOM_STEPS[zoomIndex];
 
-  const triggerCapture = useCallback(async () => {
-    if (capturingRef.current) return;
-    capturingRef.current = true;
-    setCapturing(true);
-    setFlashActive(true);
-
-    // Subtle haptic feedback on Android devices
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      try {
-        navigator.vibrate(80);
-      } catch {
-        // ignore unsupported vibration
-      }
+  const pulseAutofocus = useCallback(() => {
+    if (!streamRef.current) return;
+    const track = streamRef.current.getVideoTracks()[0];
+    if (!track || typeof track.getCapabilities !== 'function') return;
+    const caps = track.getCapabilities() as Record<string, unknown>;
+    const modes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+    if (modes.includes('single-shot')) {
+      track
+        .applyConstraints({
+          advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
+        })
+        .then(() => {
+          if (modes.includes('continuous') && !macroFocusLockedRef.current) {
+            setTimeout(() => {
+              track
+                .applyConstraints({
+                  advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+                })
+                .catch(() => {});
+            }, 380);
+          }
+        })
+        .catch(() => {});
     }
+  }, []);
 
-    try {
-      let originalDataUrl = '';
-      let width = 900;
-      let height = 1160;
+  /**
+   * Freeze-and-Verify capture:
+   * 1. Immediately grabs & freezes the live still frame on screen ("Bild wird geprüft…").
+   * 2. Evaluates true papillary ridge sharpness on the exact frozen high-res still image.
+   * 3. If sharp -> brief green confirmation -> proceeds to Review.
+   * 4. If slightly blurred by hand movement -> brief refocus notice, fires autofocus, and smoothly resumes live camera.
+   */
+  const triggerCapture = useCallback(
+    async (manualTrigger = false) => {
+      if (capturingRef.current) return;
+      capturingRef.current = true;
+      setCapturing(true);
+      setFreezeStatus('verifying');
+      setFreezeMessage('Bild wird geprüft…');
 
-      const video = videoRef.current;
-      if (cameraMode === 'live' && video && video.videoWidth > 0 && video.videoHeight > 0) {
-        // Always capture unmodified full-resolution original frame from the live camera stream
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
-        const cropW = Math.round(vw / digitalZoom);
-        const cropH = Math.round(vh / digitalZoom);
-        const sx = Math.round((vw - cropW) / 2);
-        const sy = Math.round((vh - cropH) / 2);
+      try {
+        let originalDataUrl = '';
+        let width = 900;
+        let height = 1160;
+        let snapshotCanvas: HTMLCanvasElement | null = null;
 
-        const fullCanvas = document.createElement('canvas');
-        fullCanvas.width = cropW;
-        fullCanvas.height = cropH;
-        const fctx = fullCanvas.getContext('2d')!;
-        fctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
-        originalDataUrl = fullCanvas.toDataURL('image/jpeg', 0.94);
-        width = cropW;
-        height = cropH;
-      } else if (simCamRef.current) {
-        const snap = simCamRef.current.captureFullResolution(zoomRef.current, torchRef.current);
-        originalDataUrl = snap.dataUrl;
-        width = snap.width;
-        height = snap.height;
-      }
+        const video = videoRef.current;
+        if (cameraMode === 'live' && video && video.videoWidth > 0 && video.videoHeight > 0) {
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
+          const cropW = Math.round(vw / digitalZoom);
+          const cropH = Math.round(vh / digitalZoom);
+          const sx = Math.round((vw - cropW) / 2);
+          const sy = Math.round((vh - cropH) / 2);
 
-      if (!originalDataUrl) {
+          const fullCanvas = document.createElement('canvas');
+          fullCanvas.width = cropW;
+          fullCanvas.height = cropH;
+          const fctx = fullCanvas.getContext('2d')!;
+          fctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+          snapshotCanvas = fullCanvas;
+          originalDataUrl = fullCanvas.toDataURL('image/jpeg', 0.94);
+          width = cropW;
+          height = cropH;
+        } else if (simCamRef.current) {
+          const snap = simCamRef.current.captureFullResolution(zoomRef.current, torchRef.current);
+          originalDataUrl = snap.dataUrl;
+          width = snap.width;
+          height = snap.height;
+        }
+
+        if (!originalDataUrl) {
+          capturingRef.current = false;
+          setCapturing(false);
+          setFreezeStatus('live');
+          setFrozenFrameDataUrl(null);
+          return;
+        }
+
+        // Freeze the exact captured still visibly in the viewfinder while checking sharpness
+        setFrozenFrameDataUrl(originalDataUrl);
+
+        // Evaluate sharpness on the EXACT frozen still frame (center oval 280x350)
+        let evalMetrics: ReturnType<typeof analyzeOvalFrame> | null = null;
+        if (snapshotCanvas) {
+          const evalCanvas = document.createElement('canvas');
+          evalCanvas.width = 280;
+          evalCanvas.height = 350;
+          const ectx = evalCanvas.getContext('2d', { willReadFrequently: true });
+          if (ectx) {
+            const targetAspect = evalCanvas.width / evalCanvas.height;
+            const srcAspect = snapshotCanvas.width / Math.max(1, snapshotCanvas.height);
+            let baseW = snapshotCanvas.width;
+            let baseH = snapshotCanvas.height;
+            if (srcAspect > targetAspect) {
+              baseW = snapshotCanvas.height * targetAspect;
+            } else {
+              baseH = snapshotCanvas.width / targetAspect;
+            }
+            const roiW = baseW * 0.68;
+            const roiH = baseH * 0.68;
+            ectx.drawImage(
+              snapshotCanvas,
+              (snapshotCanvas.width - roiW) / 2,
+              (snapshotCanvas.height - roiH) / 2,
+              roiW,
+              roiH,
+              0,
+              0,
+              evalCanvas.width,
+              evalCanvas.height,
+            );
+            const imgData = ectx.getImageData(0, 0, evalCanvas.width, evalCanvas.height);
+            evalMetrics = analyzeOvalFrame({
+              rgba: imgData.data,
+              width: evalCanvas.width,
+              height: evalCanvas.height,
+              prevLuma: null,
+              sensitivity: sensitivityRef.current,
+            });
+          }
+        }
+
+        // Brief visual freeze beat (~220ms) so the user clearly sees the check
+        const previewPromise = createContrastPreviewDataUrl(
+          originalDataUrl,
+          lineContrastRef.current,
+          sensitivityRef.current,
+        );
+        const [preview] = await Promise.all([
+          previewPromise,
+          new Promise((r) => setTimeout(r, 220)),
+        ]);
+
+        const decision = evaluateFrozenShot({
+          sharpnessOk: evalMetrics ? evalMetrics.sharpnessOk : preview.qualityLevel !== 'poor',
+          lightOk: evalMetrics ? evalMetrics.lightOk : true,
+          sharpnessScore: evalMetrics ? evalMetrics.sharpnessScore : preview.qualityScore,
+          manualTrigger,
+          sensitivity: sensitivityRef.current,
+        });
+
+        if (!decision.accepted) {
+          // Blurred by micro-movement during capture -> show calm refocus feedback, trigger autofocus, and resume live camera
+          setFreezeStatus('refocusing');
+          setFreezeMessage(decision.feedbackText);
+          if (decision.shouldRefocus) {
+            pulseAutofocus();
+          }
+          await new Promise((r) => setTimeout(r, 520));
+          prevLumaRef.current = null;
+          greenSinceRef.current = null;
+          lastGreenAtRef.current = null;
+          setHoldProgress(0);
+          setFrozenFrameDataUrl(null);
+          setFreezeStatus('live');
+          setFreezeMessage('');
+          capturingRef.current = false;
+          setCapturing(false);
+          return;
+        }
+
+        // Sharp & accepted! Subtle haptic feedback + crisp confirmation before entering Review
+        setFreezeStatus('accepted');
+        setFreezeMessage(decision.feedbackText);
+        setFlashActive(true);
+
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          try {
+            navigator.vibrate(70);
+          } catch {
+            // ignore unsupported vibration
+          }
+        }
+
+        await new Promise((r) => setTimeout(r, 220));
+        setFlashActive(false);
+
+        onCapturedRef.current({
+          originalDataUrl,
+          contrastPreviewDataUrl: preview.previewDataUrl,
+          qualityScore: preview.qualityScore,
+          qualityLabel: preview.qualityLabel,
+          qualityLevel: preview.qualityLevel,
+          width,
+          height,
+        });
+      } catch {
         capturingRef.current = false;
         setCapturing(false);
         setFlashActive(false);
-        return;
+        setFrozenFrameDataUrl(null);
+        setFreezeStatus('live');
+        setFreezeMessage('');
       }
-
-      const preview = await createContrastPreviewDataUrl(
-        originalDataUrl,
-        lineContrastRef.current,
-        sensitivityRef.current,
-      );
-
-      // Brief pause so user sees the clean shutter flash
-      await new Promise((r) => setTimeout(r, 180));
-      setFlashActive(false);
-
-      onCapturedRef.current({
-        originalDataUrl,
-        contrastPreviewDataUrl: preview.previewDataUrl,
-        qualityScore: preview.qualityScore,
-        qualityLabel: preview.qualityLabel,
-        qualityLevel: preview.qualityLevel,
-        width,
-        height,
-      });
-    } catch {
-      capturingRef.current = false;
-      setCapturing(false);
-      setFlashActive(false);
-    }
-  }, [cameraMode]);
+    },
+    [cameraMode, pulseAutofocus],
+  );
 
   const applyTrackHardwareSettings = useCallback(
     async (track: MediaStreamTrack, desiredZoom: number, desiredMacroLock: boolean) => {
@@ -500,13 +631,9 @@ export function CameraAssistantView({
     analysisCanvasRef.current = analysisCanvas;
     const analysisCtx = analysisCanvas.getContext('2d', { willReadFrequently: true });
 
-    const lineBufCanvas = document.createElement('canvas');
-    lineBufCanvas.width = 360;
-    lineBufCanvas.height = 480;
-    const lineBufCtx = lineBufCanvas.getContext('2d');
-
     let rafId = 0;
     let lastAnalyzeTime = 0;
+    let lastLineRenderTime = 0;
 
     // Computes aspect-ratio-safe centered crop rectangle inside raw camera video
     // matching what the user actually sees inside the white oval guide.
@@ -544,28 +671,30 @@ export function CameraAssistantView({
       const dCtx = displayCanvas?.getContext('2d', { willReadFrequently: true });
       const video = videoRef.current;
 
-      // 1. Render live camera or simulated feed onto display canvas (and apply Linien-Ansicht if toggled)
+      // 1. Render simulated feed OR throttled low-latency 24fps Linien-Modus directly onto compact 216x288 canvas
       if (displayCanvas && dCtx) {
         const w = displayCanvas.width;
         const h = displayCanvas.height;
 
         if (cameraMode === 'simulated' && simCamRef.current?.isReady()) {
-          if (lineModeRef.current && lineBufCtx) {
-            simCamRef.current.drawFrame({
-              ctx: lineBufCtx,
-              width: lineBufCanvas.width,
-              height: lineBufCanvas.height,
-              zoom: zoomRef.current,
-              torchOn: torchRef.current,
-              condition: demoConditionRef.current,
-            });
-            renderLiveLineOverlay({
-              sourceCanvas: lineBufCanvas,
-              targetCtx: dCtx,
-              width: w,
-              height: h,
-              contrastLevel: lineContrastRef.current,
-            });
+          if (lineModeRef.current) {
+            if (now - lastLineRenderTime >= LINE_MODE_INTERVAL_MS) {
+              lastLineRenderTime = now;
+              simCamRef.current.drawFrame({
+                ctx: dCtx,
+                width: w,
+                height: h,
+                zoom: zoomRef.current,
+                torchOn: torchRef.current,
+                condition: demoConditionRef.current,
+              });
+              renderLiveLineOverlay({
+                targetCtx: dCtx,
+                width: w,
+                height: h,
+                contrastLevel: lineContrastRef.current,
+              });
+            }
           } else {
             simCamRef.current.drawFrame({
               ctx: dCtx,
@@ -576,37 +705,25 @@ export function CameraAssistantView({
               condition: demoConditionRef.current,
             });
           }
-        } else if (cameraMode === 'live' && video && video.videoWidth > 0) {
-          if (lineModeRef.current && lineBufCtx) {
-            const vw = video.videoWidth;
-            const vh = video.videoHeight;
-            const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
-            const { sx, sy, sw, sh } = computeVideoCrop(
-              vw,
-              vh,
-              lineBufCanvas.width / lineBufCanvas.height,
-              digitalZoom,
-              1.0,
-            );
-            lineBufCtx.drawImage(
-              video,
-              sx,
-              sy,
-              sw,
-              sh,
-              0,
-              0,
-              lineBufCanvas.width,
-              lineBufCanvas.height,
-            );
-            renderLiveLineOverlay({
-              sourceCanvas: lineBufCanvas,
-              targetCtx: dCtx,
-              width: w,
-              height: h,
-              contrastLevel: lineContrastRef.current,
-            });
-          }
+        } else if (
+          cameraMode === 'live' &&
+          lineModeRef.current &&
+          video &&
+          video.videoWidth > 0 &&
+          now - lastLineRenderTime >= LINE_MODE_INTERVAL_MS
+        ) {
+          lastLineRenderTime = now;
+          const vw = video.videoWidth;
+          const vh = video.videoHeight;
+          const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
+          const { sx, sy, sw, sh } = computeVideoCrop(vw, vh, w / h, digitalZoom, 1.0);
+          dCtx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+          renderLiveLineOverlay({
+            targetCtx: dCtx,
+            width: w,
+            height: h,
+            contrastLevel: lineContrastRef.current,
+          });
         }
       }
 
@@ -620,7 +737,6 @@ export function CameraAssistantView({
           const vh = video.videoHeight;
           const digitalZoom = hardwareZoomActiveRef.current ? 1 : zoomRef.current;
           // Crop strictly the central oval zone (62% of viewport) at native camera pixels
-          // so real human papillary ridges retain 4..10 px wavelength instead of shrinking below Nyquist.
           const { sx, sy, sw, sh } = computeVideoCrop(
             vw,
             vh,
@@ -683,21 +799,28 @@ export function CameraAssistantView({
               : result.guidanceText,
           );
 
-          if (result.state === 'green' && autoTriggerRef.current) {
-            if (greenSinceRef.current === null) {
-              greenSinceRef.current = now;
-            }
-            const elapsed = now - greenSinceRef.current;
-            const progress = Math.max(0, Math.min(1, elapsed / HOLD_DURATION_MS));
-            setHoldProgress(progress);
+          if (autoTriggerRef.current) {
+            const hold = updateHoldTimer({
+              state: result.state,
+              now,
+              greenSince: greenSinceRef.current,
+              lastGreenAt: lastGreenAtRef.current,
+              holdDurationMs: HOLD_DURATION_MS,
+              tremorGraceMs: TREMOR_GRACE_MS,
+            });
+            greenSinceRef.current = hold.greenSince;
+            lastGreenAtRef.current = hold.lastGreenAt;
+            setHoldProgress(hold.progress);
 
-            if (elapsed >= HOLD_DURATION_MS) {
+            if (hold.shouldFreezeCapture) {
               greenSinceRef.current = null;
+              lastGreenAtRef.current = null;
               setHoldProgress(1);
-              triggerCapture();
+              void triggerCapture(false);
             }
           } else {
             greenSinceRef.current = null;
+            lastGreenAtRef.current = null;
             setHoldProgress(0);
           }
         }
@@ -773,15 +896,24 @@ export function CameraAssistantView({
         style={{ transform: hardwareZoomActive ? 'none' : `scale(${currentZoom})` }}
       />
 
-      {/* Display Canvas (used for simulated camera feed OR live Linien-Ansicht overlay) */}
+      {/* Display Canvas (compact 216x288 for ultra-low-latency live Linien-Ansicht or simulated camera) */}
       <canvas
         ref={displayCanvasRef}
-        width={420}
-        height={560}
+        width={216}
+        height={288}
         className={`absolute inset-0 h-full w-full object-cover ${
           cameraMode === 'simulated' || lineMode ? 'opacity-100' : 'opacity-0 pointer-events-none'
         }`}
       />
+
+      {/* Frozen still-frame overlay while checking sharpness */}
+      {frozenFrameDataUrl && (
+        <img
+          src={frozenFrameDataUrl}
+          alt="Eingefrorene Aufnahme zur Schärfeprüfung"
+          className="pointer-events-none absolute inset-0 z-10 h-full w-full object-cover"
+        />
+      )}
 
       {/* Darkened surround outside the centered finger oval + live colored ring */}
       <div className="pointer-events-none absolute inset-0">
@@ -884,15 +1016,23 @@ export function CameraAssistantView({
         </div>
       </header>
 
-      {/* TOP 1-LINE GUIDANCE BANNER */}
+      {/* TOP 1-LINE GUIDANCE BANNER (shows Freeze-Verify status while inspecting still frame) */}
       <div className="relative z-20 flex flex-col items-center gap-2 px-4 pt-1">
         <div
           role="status"
           aria-live="polite"
           data-testid="camera-guidance"
-          className={`rounded-full border px-4 py-2 text-center text-sm font-semibold shadow-md backdrop-blur-md transition-colors ${guidanceBgClass}`}
+          className={`rounded-full border px-4 py-2 text-center text-sm font-semibold shadow-md backdrop-blur-md transition-colors ${
+            freezeStatus === 'verifying'
+              ? 'border-white/50 bg-[#1F2421]/92 text-white'
+              : freezeStatus === 'accepted'
+                ? 'border-[#4ADE80]/70 bg-[#155E34]/95 text-white'
+                : freezeStatus === 'refocusing'
+                  ? 'border-[#FBBF24]/70 bg-[#784A0A]/95 text-white'
+                  : guidanceBgClass
+          }`}
         >
-          {guidanceText}
+          {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
         </div>
 
         {/* Live Rear Lens (Makro / Ultra-Wide) & Nahfokus Controls on Real Smartphones */}
@@ -1064,7 +1204,7 @@ export function CameraAssistantView({
             <button
               type="button"
               disabled={capturing}
-              onClick={triggerCapture}
+              onClick={() => void triggerCapture(true)}
               aria-label="Manuell auslösen"
               className="flex h-[68px] w-[68px] items-center justify-center rounded-full border-4 border-white bg-white/15 p-1 transition-transform active:scale-95 disabled:opacity-60"
             >

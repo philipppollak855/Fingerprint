@@ -1,0 +1,339 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Global Security Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'philipp.pollak855@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Validation Blueprints (Anti-Update-Gap & Volumetric Caps)
+    // -------------------------------------------------------------------------
+    function isValidFineTune(ft) {
+      return ft is map &&
+        ft.keys().hasAll(['contrast', 'brightness', 'edgeSoftness']) &&
+        ft.keys().hasOnly(['contrast', 'brightness', 'edgeSoftness']) &&
+        ft.contrast is number && ft.contrast >= 0 && ft.contrast <= 100 &&
+        ft.brightness is number && ft.brightness >= 0 && ft.brightness <= 100 &&
+        ft.edgeSoftness is number && ft.edgeSoftness >= 0 && ft.edgeSoftness <= 100;
+    }
+
+    function isValidFingertipMask(mask) {
+      return mask is map &&
+        mask.keys().hasAll(['cx', 'cy', 'rx', 'ry', 'angleDeg']) &&
+        mask.keys().hasOnly(['cx', 'cy', 'rx', 'ry', 'angleDeg']) &&
+        mask.cx is number && mask.cx >= 0 && mask.cx <= 1 &&
+        mask.cy is number && mask.cy >= 0 && mask.cy <= 1 &&
+        mask.rx is number && mask.rx >= 0.05 && mask.rx <= 0.6 &&
+        mask.ry is number && mask.ry >= 0.05 && mask.ry <= 0.6 &&
+        mask.angleDeg is number && mask.angleDeg >= -45 && mask.angleDeg <= 45;
+    }
+
+    function isValidCaseRecord(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'caseNumber',
+          'firstName',
+          'lastName',
+          'capturedAt',
+          'status',
+          'photoCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'caseNumber',
+          'firstName',
+          'lastName',
+          'capturedAt',
+          'status',
+          'photoCount',
+          'usbSaved',
+          'archiveSaved',
+          'handoverCompletedAt',
+          'notes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.caseNumber is string && data.caseNumber.size() >= 1 && data.caseNumber.size() <= 40 &&
+        data.firstName is string && data.firstName.size() <= 80 &&
+        data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 80 &&
+        data.capturedAt is string && data.capturedAt.size() >= 4 && data.capturedAt.size() <= 20 &&
+        data.status in ['neu', 'in_bearbeitung', 'bereit', 'erledigt'] &&
+        data.photoCount is int && data.photoCount >= 0 && data.photoCount <= 50 &&
+        (!('usbSaved' in data) || data.usbSaved is bool) &&
+        (!('archiveSaved' in data) || data.archiveSaved is bool) &&
+        (!('handoverCompletedAt' in data) || (data.handoverCompletedAt is string && data.handoverCompletedAt.size() <= 40)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCasePhoto(data, caseId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'caseId',
+          'label',
+          'capturedAt',
+          'quality',
+          'selectedForProcessing',
+          'originalDataUrl',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'caseId',
+          'label',
+          'capturedAt',
+          'quality',
+          'selectedForProcessing',
+          'originalDataUrl',
+          'templateId',
+          'processedMode',
+          'fineTune',
+          'fingertipMask',
+          'aiQualityNote',
+          'approvedForHandover',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.caseId == caseId &&
+        data.label is string && data.label.size() >= 1 && data.label.size() <= 80 &&
+        data.capturedAt is string && data.capturedAt.size() >= 4 && data.capturedAt.size() <= 20 &&
+        data.quality in ['Sehr scharf', 'Gut geeignet', 'Prüfen empfohlen'] &&
+        data.selectedForProcessing is bool &&
+        data.originalDataUrl is string && data.originalDataUrl.size() >= 20 && data.originalDataUrl.size() <= 750000 &&
+        (!('templateId' in data) || data.templateId in ['classic-white', 'engraving-transparent', 'memorial-card']) &&
+        (!('processedMode' in data) || data.processedMode in ['ai', 'local']) &&
+        (!('fineTune' in data) || isValidFineTune(data.fineTune)) &&
+        (!('fingertipMask' in data) || isValidFingertipMask(data.fingertipMask)) &&
+        (!('aiQualityNote' in data) || (data.aiQualityNote is string && data.aiQualityNote.size() <= 240)) &&
+        (!('approvedForHandover' in data) || data.approvedForHandover is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTemplateInstructions(ti) {
+      return ti is map &&
+        ti.keys().hasAll(['classic-white', 'engraving-transparent', 'memorial-card']) &&
+        ti.keys().hasOnly(['classic-white', 'engraving-transparent', 'memorial-card']) &&
+        ti['classic-white'] is string && ti['classic-white'].size() <= 1000 &&
+        ti['engraving-transparent'] is string && ti['engraving-transparent'].size() <= 1000 &&
+        ti['memorial-card'] is string && ti['memorial-card'].size() <= 1000;
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'archivePathSyntax',
+          'usbFolderPrefix',
+          'templateInstructions',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'archivePathSyntax',
+          'usbFolderPrefix',
+          'templateInstructions',
+          'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        data.archivePathSyntax is string && data.archivePathSyntax.size() >= 1 && data.archivePathSyntax.size() <= 160 &&
+        data.usbFolderPrefix is string && data.usbFolderPrefix.size() >= 1 && data.usbFolderPrefix.size() <= 80 &&
+        isValidTemplateInstructions(data.templateInstructions) &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /test/connection (startup connectivity probe only)
+    // -------------------------------------------------------------------------
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /admins/{uid} (read own marker only; never client-writable)
+    // -------------------------------------------------------------------------
+    match /admins/{uid} {
+      allow get: if isVerified() && isValidId(uid) && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /userSettings/{userId} (strict PII & owner isolation)
+    // -------------------------------------------------------------------------
+    match /userSettings/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if false;
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserSettings(incoming(), userId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidUserSettings(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'archivePathSyntax',
+          'usbFolderPrefix',
+          'templateInstructions',
+          'updatedAt'
+        ]) &&
+        (request.auth.uid == userId || isAdmin());
+      allow delete: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /cases/{caseId}
+    // -------------------------------------------------------------------------
+    match /cases/{caseId} {
+      allow get: if isVerified() && isValidId(caseId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified() &&
+        isValidId(caseId) &&
+        isValidCaseRecord(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(caseId) &&
+        isValidCaseRecord(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid &&
+            existing().status != 'erledigt' &&
+            (
+              // Action 1: Update workflow status, photoCount, or handover completion
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'status',
+                'photoCount',
+                'usbSaved',
+                'archiveSaved',
+                'handoverCompletedAt',
+                'notes',
+                'updatedAt'
+              ]) ||
+              // Action 2: Correct person name or metadata
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'firstName',
+                'lastName',
+                'notes',
+                'updatedAt'
+              ])
+            )
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(caseId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /cases/{caseId}/photos/{photoId} (Master Gate Enforced)
+      // -----------------------------------------------------------------------
+      match /photos/{photoId} {
+        function parentCase() {
+          return get(/databases/$(database)/documents/cases/$(caseId));
+        }
+
+        function parentExistsAndOwned() {
+          return exists(/databases/$(database)/documents/cases/$(caseId)) &&
+            (parentCase().data.ownerId == request.auth.uid || isAdmin());
+        }
+
+        allow get: if isVerified() && isValidId(caseId) && isValidId(photoId) && parentExistsAndOwned();
+        allow list: if isVerified() && isValidId(caseId) &&
+          (resource.data.ownerId == request.auth.uid || isAdmin()) &&
+          parentExistsAndOwned();
+
+        allow create: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(photoId) &&
+          isValidCasePhoto(incoming(), caseId) &&
+          incoming().ownerId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          parentExistsAndOwned();
+
+        allow update: if isVerified() &&
+          isValidId(caseId) &&
+          isValidId(photoId) &&
+          isValidCasePhoto(incoming(), caseId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().caseId == existing().caseId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          parentExistsAndOwned() &&
+          (
+            isAdmin() ||
+            (
+              existing().ownerId == request.auth.uid &&
+              (
+                // Action 1: Selection / approval / non-destructive extraction parameters
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'selectedForProcessing',
+                  'templateId',
+                  'processedMode',
+                  'fineTune',
+                  'fingertipMask',
+                  'aiQualityNote',
+                  'approvedForHandover',
+                  'updatedAt'
+                ]) ||
+                // Action 2: Update finger label or quality assessment
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'label',
+                  'quality',
+                  'updatedAt'
+                ])
+              )
+            )
+          );
+
+        allow delete: if isVerified() && isValidId(caseId) && isValidId(photoId) && parentExistsAndOwned();
+      }
+    }
+  }
+}

@@ -173,15 +173,21 @@ export function filterAndSortCases(
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   const filtered = cases.filter((item) => {
-    if (filterTab === 'neu' && item.status !== 'neu') return false;
-    if (
-      filterTab === 'in_bearbeitung' &&
-      item.status !== 'in_bearbeitung' &&
-      item.status !== 'bereit'
-    ) {
-      return false;
+    const isArchived = Boolean(item.archived);
+    if (filterTab === 'archiv') {
+      if (!isArchived) return false;
+    } else {
+      if (isArchived) return false;
+      if (filterTab === 'neu' && item.status !== 'neu') return false;
+      if (
+        filterTab === 'in_bearbeitung' &&
+        item.status !== 'in_bearbeitung' &&
+        item.status !== 'bereit'
+      ) {
+        return false;
+      }
+      if (filterTab === 'erledigt' && item.status !== 'erledigt') return false;
     }
-    if (filterTab === 'erledigt' && item.status !== 'erledigt') return false;
 
     if (!normalizedQuery) return true;
 

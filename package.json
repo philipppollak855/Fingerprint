@@ -14,17 +14,20 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-buero dist-mobil server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/backend.test.ts src/utils/syncAndImport.test.ts src/utils/caseLogic.test.ts src/utils/fingerprintExtractor.test.ts src/field/fieldLogic.test.ts"
+    "test": "tsx --test firestore.rules.test.ts server/backend.test.ts src/utils/syncAndImport.test.ts src/utils/caseLogic.test.ts src/utils/fingerprintExtractor.test.ts src/field/fieldLogic.test.ts src/field/freezeVerify.test.ts"
   },
   "dependencies": {
     "@capacitor/cli": "^9.2.1",
     "@capacitor/core": "^9.2.1",
     "@capacitor/filesystem": "^9.0.0",
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
+    "eslint": "^10.17.0",
     "express": "^4.21.2",
+    "firebase": "^13.5.1",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",

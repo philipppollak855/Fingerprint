@@ -113,6 +113,31 @@ test('filterAndSortCases handles search, status tabs, and alphabetical vs date s
   assert.equal(onlyDone[0].lastName, 'Steiner');
 });
 
+test('filterAndSortCases separates archived cases into the archiv tab', () => {
+  const withArchived: CaseItem[] = [
+    ...sampleCases,
+    {
+      id: '4',
+      caseNumber: 'FA-2026-004',
+      firstName: 'Hermine',
+      lastName: 'Albrecht',
+      capturedAt: '2026-12-15',
+      status: 'erledigt',
+      archiveSaved: true,
+      archived: true,
+      photos: [],
+    },
+  ];
+
+  const activeAll = filterAndSortCases(withArchived, '', 'alle', 'name');
+  assert.equal(activeAll.length, 3);
+  assert.ok(!activeAll.some((c) => c.id === '4'));
+
+  const onlyArchived = filterAndSortCases(withArchived, '', 'archiv', 'name');
+  assert.equal(onlyArchived.length, 1);
+  assert.equal(onlyArchived[0].lastName, 'Albrecht');
+});
+
 test('generateNextCaseNumber increments cleanly and formatGermanDate formats DD.MM.YYYY', () => {
   assert.equal(generateNextCaseNumber(sampleCases, 2026), 'FA-2026-004');
   assert.equal(formatGermanDate('2026-12-23'), '23.12.2026');

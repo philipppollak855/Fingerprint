@@ -61,7 +61,7 @@ export function CompareSlider({
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Vorher / Nachher</span>
+            <span>Vergleich</span>
           </button>
 
           <button
@@ -76,7 +76,7 @@ export function CompareSlider({
             }`}
           >
             <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Deckungs-Prüfung (Overlay)</span>
+            <span>Deckungs-Prüfung</span>
           </button>
 
           <button
@@ -91,21 +91,23 @@ export function CompareSlider({
             }`}
           >
             <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Fertige Ansicht</span>
+            <span>Endergebnis</span>
           </button>
         </div>
 
         <p className="text-center text-xs text-[#78746B]">
-          {viewerMode === 'split' && 'Regler ziehen, um Originalfoto und Ergebnis direkt zu vergleichen'}
-          {viewerMode === 'overlay' && 'Die roten Linien liegen 1:1 über dem Originalfoto zur schnellen Echtheitsprüfung'}
+          {viewerMode === 'split' && 'Regler ziehen, um Original und Freistellung zu vergleichen'}
+          {viewerMode === 'overlay' && 'Rote Linien liegen 1:1 über dem Originalfoto'}
           {viewerMode === 'result' &&
             (isTransparentPreview
-              ? 'Das dezente Schachbrettmuster zeigt den vollständig freigestellten Hintergrund'
-              : 'Endgültige Vorschau der fertigen Datei')}
+              ? 'Saubere Vorschau auf Weiß – die Export-PNG wird vollständig transparent gespeichert'
+              : templateId === 'memorial-card'
+                ? 'Druckfertige Ansicht der edlen Erinnerungskarte'
+                : 'Fertige Druck- und Übergabeansicht')}
         </p>
       </div>
 
-      {/* Main visual stage */}
+      {/* Main visual stage — always clean solid white/alabaster, never distracting checkerboards */}
       <div
         ref={stageRef}
         data-testid="compare-viewer-stage"
@@ -126,20 +128,16 @@ export function CompareSlider({
           draggingRef.current = false;
         }}
         className={`relative mx-auto flex aspect-[4/4.8] max-h-[540px] w-full max-w-[480px] select-none items-center justify-center overflow-hidden rounded-2xl border border-[#DFD9CC] ${
-          viewerMode === 'result' && isTransparentPreview
-            ? 'checkerboard-bg'
-            : 'bg-[#FAF8F4]'
+          viewerMode === 'result' && templateId === 'memorial-card'
+            ? 'bg-[#EFE9DC] p-3'
+            : 'bg-white'
         } ${viewerMode === 'split' ? 'cursor-ew-resize' : ''}`}
       >
         {/* MODE 1: SPLIT BEFORE / AFTER */}
         {viewerMode === 'split' && (
           <>
-            {/* Background layer: processed result */}
-            <div
-              className={`absolute inset-0 flex items-center justify-center ${
-                isTransparentPreview ? 'checkerboard-bg' : 'bg-white'
-              }`}
-            >
+            {/* Background layer: processed result on pure white (zero checkerboards) */}
+            <div className="absolute inset-0 flex items-center justify-center bg-white">
               <img
                 src={splitResultDataUrl || resultDataUrl}
                 alt={`Aufbereitetes Ergebnis (${photoLabel})`}
@@ -209,13 +207,17 @@ export function CompareSlider({
 
         {/* MODE 3: STANDALONE FINAL RESULT */}
         {viewerMode === 'result' && (
-          <div className="flex h-full w-full items-center justify-center p-3">
+          <div className="flex h-full w-full items-center justify-center p-2">
             <img
               src={resultDataUrl}
-              alt={`Fertige Ansicht (${photoLabel})`}
+              alt={`Endergebnis (${photoLabel})`}
               referrerPolicy="no-referrer"
               draggable={false}
-              className="h-full w-full object-contain"
+              className={`h-full w-full object-contain ${
+                templateId === 'memorial-card'
+                  ? 'rounded-lg shadow-md'
+                  : 'p-2'
+              }`}
             />
           </div>
         )}

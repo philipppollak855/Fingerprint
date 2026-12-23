@@ -8,68 +8,86 @@ import {
 } from './qualityAnalyzer';
 import type { TriggerSensitivity } from './types';
 
+// Reusable scratch buffers for zero-GC-lag live Linien-Modus rendering
+let liveLineBufW = 0;
+let liveLineBufH = 0;
+let liveLineGray: Uint8Array | null = null;
+let liveLineSat: Int32Array | null = null;
+
 /**
  * Renders a real-time local-adaptive grayscale ridge view directly onto a target 2D context.
- * Uses a fast Summed-Area Table (Integral Image) to subtract local lighting/shadows instead of
- * a fixed global threshold — so shaded or backlit fingertips are never crushed to solid black
- * and genuine papillary ridges (or their absence) are immediately obvious to the user.
+ * Uses pre-allocated Int32Array Summed-Area Table + skin-ridge channel (Green+Blue) with
+ * zero per-frame allocations so mobile live Linien-Modus runs smoothly in ~2-3 ms/frame.
  */
 export function renderLiveLineOverlay(params: {
-  sourceCanvas: HTMLCanvasElement;
+  sourceCanvas?: HTMLCanvasElement;
   targetCtx: CanvasRenderingContext2D;
   width: number;
   height: number;
   contrastLevel: number; // 0..100, default 65
 }) {
   const { sourceCanvas, targetCtx, width, height, contrastLevel } = params;
-  targetCtx.drawImage(sourceCanvas, 0, 0, width, height);
+  if (sourceCanvas) {
+    targetCtx.drawImage(sourceCanvas, 0, 0, width, height);
+  }
   const imgData = targetCtx.getImageData(0, 0, width, height);
   const data = imgData.data;
   const total = width * height;
-  const gray = new Float32Array(total);
+  const stride = width + 1;
 
-  for (let i = 0; i < total; i++) {
-    const p = i * 4;
-    gray[i] = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+  if (liveLineBufW !== width || liveLineBufH !== height || !liveLineGray || !liveLineSat) {
+    liveLineBufW = width;
+    liveLineBufH = height;
+    liveLineGray = new Uint8Array(total);
+    liveLineSat = new Int32Array(stride * (height + 1));
   }
 
-  // Build 1-padded Summed-Area Table (Integral Image) for O(1) local box mean
-  const stride = width + 1;
-  const sat = new Float64Array(stride * (height + 1));
+  const gray = liveLineGray;
+  const sat = liveLineSat;
+
+  // Skin-ridge weighted integer channel (~0.66*G + 0.34*B) makes faint ridges pop cleanly
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    gray[i] = (data[p + 1] * 170 + data[p + 2] * 86) >> 8;
+  }
+
+  // Clear first row of SAT
+  sat.fill(0, 0, stride);
+
+  // Build 1-padded Int32 Summed-Area Table for O(1) local box mean
   for (let y = 0; y < height; y++) {
     let rowSum = 0;
     const srcRow = y * width;
     const satRow = (y + 1) * stride;
     const prevRow = y * stride;
+    sat[satRow] = 0;
     for (let x = 0; x < width; x++) {
       rowSum += gray[srcRow + x];
       sat[satRow + x + 1] = sat[prevRow + x + 1] + rowSum;
     }
   }
 
-  const radius = Math.max(6, Math.min(14, Math.round(Math.min(width, height) * 0.028)));
-  const gain = 2.4 + (contrastLevel / 100) * 4.4;
+  const radius = Math.max(5, Math.min(11, Math.round(Math.min(width, height) * 0.032)));
+  const gain = 2.6 + (contrastLevel / 100) * 4.6;
 
   for (let y = 0; y < height; y++) {
-    const y0 = Math.max(0, y - radius);
-    const y1 = Math.min(height - 1, y + radius);
+    const y0 = y > radius ? y - radius : 0;
+    const y1 = y + radius < height ? y + radius : height - 1;
     const r0 = y0 * stride;
     const r1 = (y1 + 1) * stride;
+    const hSpan = y1 - y0 + 1;
     const row = y * width;
 
     for (let x = 0; x < width; x++) {
-      const x0 = Math.max(0, x - radius);
-      const x1 = Math.min(width - 1, x + radius);
-      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const x0 = x > radius ? x - radius : 0;
+      const x1 = x + radius < width ? x + radius : width - 1;
+      const area = (x1 - x0 + 1) * hSpan;
       const localSum = sat[r1 + x1 + 1] - sat[r0 + x1 + 1] - sat[r1 + x0] + sat[r0 + x0];
-      const localMean = localSum / area;
-
       const idx = row + x;
-      const diff = gray[idx] - localMean;
-      // Preserve slight natural shading context while making local ridges pop cleanly around mid-gray
-      const enhanced = 148 + diff * gain;
-      const v = Math.max(0, Math.min(255, Math.round(enhanced)));
-      const p = idx * 4;
+      const diff = gray[idx] - localSum / area;
+      let v = (152 + diff * gain) | 0;
+      if (v < 0) v = 0;
+      else if (v > 255) v = 255;
+      const p = idx << 2;
       data[p] = v;
       data[p + 1] = v;
       data[p + 2] = v;

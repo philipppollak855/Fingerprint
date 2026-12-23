@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   ArrowLeft,
   Check,
   CheckCircle2,
@@ -41,6 +42,7 @@ interface StepHandoverProps {
     archiveSaved?: boolean;
     completed?: boolean;
   }) => void;
+  onArchiveCase?: () => void;
   onBackToProcess: () => void;
 }
 
@@ -48,6 +50,7 @@ export function StepHandover({
   caseItem,
   settings,
   onMarkHandoverState,
+  onArchiveCase,
   onBackToProcess,
 }: StepHandoverProps) {
   const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>(() =>
@@ -592,8 +595,8 @@ export function StepHandover({
         </button>
       </div>
 
-      {/* Back navigation */}
-      <div className="flex items-center justify-between pt-1">
+      {/* Back navigation + one-click archive */}
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
         <button
           type="button"
           onClick={onBackToProcess}
@@ -602,6 +605,17 @@ export function StepHandover({
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           <span>Zurück zur Aufbereitung</span>
         </button>
+
+        {onArchiveCase && !caseItem.archived && (
+          <button
+            type="button"
+            onClick={onArchiveCase}
+            className="inline-flex items-center gap-2 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-4 py-2.5 text-sm font-medium text-[#27463A] transition-colors hover:bg-[#DFECE5]"
+          >
+            <Archive className="h-4 w-4" aria-hidden="true" />
+            <span>Fall abschließen &amp; archivieren</span>
+          </button>
+        )}
       </div>
     </section>
   );

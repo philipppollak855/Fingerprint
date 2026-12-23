@@ -1,6 +1,6 @@
 export type CaseStatus = 'neu' | 'in_bearbeitung' | 'bereit' | 'erledigt';
 
-export type CaseFilterTab = 'alle' | 'neu' | 'in_bearbeitung' | 'erledigt';
+export type CaseFilterTab = 'alle' | 'neu' | 'in_bearbeitung' | 'erledigt' | 'archiv';
 
 export type SortOrder = 'name' | 'date';
 
@@ -71,6 +71,7 @@ export interface CaseItem {
   handoverCompletedAt?: string;
   usbSaved?: boolean;
   archiveSaved?: boolean;
+  archived?: boolean;
   notes?: string;
 }
 

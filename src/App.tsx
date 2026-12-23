@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { ArrowRight, Fingerprint, Monitor, Smartphone } from 'lucide-react';
 import { DesktopOfficeApp } from './apps/desktop/DesktopOfficeApp';
 import { MobileFieldApp } from './apps/mobile/MobileFieldApp';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { FirebaseAuthProvider } from './context/FirebaseAuthContext';
 
 type AppRoute = 'home' | 'buero' | 'mobil';
 
@@ -27,7 +29,7 @@ function readRouteFromLocation(): AppRoute {
   return 'home';
 }
 
-export default function App() {
+function AppRouter() {
   const [route, setRoute] = useState<AppRoute>(() => readRouteFromLocation());
 
   useEffect(() => {
@@ -193,3 +195,14 @@ export default function App() {
     </div>
   );
 }
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <FirebaseAuthProvider>
+        <AppRouter />
+      </FirebaseAuthProvider>
+    </ErrorBoundary>
+  );
+}
+

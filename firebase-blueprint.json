@@ -1,0 +1,258 @@
+{
+  "entities": {
+    "CaseRecord": {
+      "title": "CaseRecord",
+      "description": "Compact metadata record for a funeral-home fingerprint case synchronized between AbdruckMobil and AbdruckAtelier.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning staff member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseNumber": {
+          "type": "string",
+          "description": "Human-readable case number such as FA-2026-101.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "firstName": {
+          "type": "string",
+          "description": "First name of the deceased.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "lastName": {
+          "type": "string",
+          "description": "Last name of the deceased.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "capturedAt": {
+          "type": "string",
+          "description": "ISO date YYYY-MM-DD when the case was created.",
+          "minLength": 4,
+          "maxLength": 20
+        },
+        "status": {
+          "type": "string",
+          "description": "Workflow state of the case.",
+          "enum": ["neu", "in_bearbeitung", "bereit", "erledigt"]
+        },
+        "photoCount": {
+          "type": "integer",
+          "description": "Count of fingerprint photos stored in the case photos subcollection."
+        },
+        "usbSaved": {
+          "type": "boolean",
+          "description": "Whether the finished handover package was written to a USB stick."
+        },
+        "archiveSaved": {
+          "type": "boolean",
+          "description": "Whether the case was archived into the company archive."
+        },
+        "handoverCompletedAt": {
+          "type": "string",
+          "description": "ISO date when handover was completed.",
+          "maxLength": 40
+        },
+        "notes": {
+          "type": "string",
+          "description": "Optional internal notes.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every mutation."
+        }
+      },
+      "required": [
+        "ownerId",
+        "caseNumber",
+        "firstName",
+        "lastName",
+        "capturedAt",
+        "status",
+        "photoCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CasePhoto": {
+      "title": "CasePhoto",
+      "description": "Individual compressed fingerprint photograph and non-destructive 1:1 extraction parameters belonging to a parent case.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning staff member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "caseId": {
+          "type": "string",
+          "description": "Parent case document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Finger label such as Daumen rechts.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "capturedAt": {
+          "type": "string",
+          "description": "ISO date YYYY-MM-DD when photo was captured.",
+          "minLength": 4,
+          "maxLength": 20
+        },
+        "quality": {
+          "type": "string",
+          "description": "Quality classification label.",
+          "enum": ["Sehr scharf", "Gut geeignet", "Prüfen empfohlen"]
+        },
+        "selectedForProcessing": {
+          "type": "boolean",
+          "description": "Whether this photo is selected for processing in Step 1."
+        },
+        "originalDataUrl": {
+          "type": "string",
+          "description": "Compressed high-clarity JPEG data URL (<= 750 KB) of the original fingerprint photo.",
+          "minLength": 20,
+          "maxLength": 750000
+        },
+        "templateId": {
+          "type": "string",
+          "description": "Selected output style template.",
+          "enum": ["classic-white", "engraving-transparent", "memorial-card"]
+        },
+        "processedMode": {
+          "type": "string",
+          "description": "Extraction mode used.",
+          "enum": ["ai", "local"]
+        },
+        "fineTune": {
+          "type": "object",
+          "description": "Non-destructive fine-tune slider values (contrast, brightness, edgeSoftness)."
+        },
+        "fingertipMask": {
+          "type": "object",
+          "description": "Normalized fingertip pad ellipse (cx, cy, rx, ry, angleDeg)."
+        },
+        "aiQualityNote": {
+          "type": "string",
+          "description": "Short German quality note from automatic fingertip analysis.",
+          "maxLength": 240
+        },
+        "approvedForHandover": {
+          "type": "boolean",
+          "description": "Whether this photo is approved for handover."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every mutation."
+        }
+      },
+      "required": [
+        "ownerId",
+        "caseId",
+        "label",
+        "capturedAt",
+        "quality",
+        "selectedForProcessing",
+        "originalDataUrl",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserOfficeSettings": {
+      "title": "UserOfficeSettings",
+      "description": "Synchronized office workflow preferences per authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the settings owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "archivePathSyntax": {
+          "type": "string",
+          "description": "Folder pattern for archiving finished cases.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "usbFolderPrefix": {
+          "type": "string",
+          "description": "Prefix for USB stick export folders.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "templateInstructions": {
+          "type": "object",
+          "description": "Map of custom German instructions per style template."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every settings save."
+        }
+      },
+      "required": [
+        "ownerId",
+        "archivePathSyntax",
+        "usbFolderPrefix",
+        "templateInstructions",
+        "updatedAt"
+      ]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Server-managed admin allowlist marker document.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/cases/{caseId}": {
+      "schema": { "$ref": "#/entities/CaseRecord" },
+      "description": "Top-level case metadata documents scoped strictly to ownerId (or verified admin)."
+    },
+    "/cases/{caseId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/CasePhoto" },
+      "description": "Individual fingerprint photos and non-destructive extraction settings gated by parent case ownership."
+    },
+    "/userSettings/{userId}": {
+      "schema": { "$ref": "#/entities/UserOfficeSettings" },
+      "description": "Private office settings synchronized across all office devices of the authenticated user."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Read-only admin allowlist documents (never writable from client SDK)."
+    }
+  }
+}
