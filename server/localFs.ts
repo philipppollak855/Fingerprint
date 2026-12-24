@@ -177,6 +177,31 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
   return drives;
 }
 
+/**
+ * Ensures a directory exists without calling `fs.mkdirSync` on an already-existing
+ * directory or Windows drive root (e.g. `G:\`), where Node.js on Windows throws
+ * `EPERM: operation not permitted, mkdir 'G:\'`.
+ */
+export function ensureDirectoryExists(dirPath: string): void {
+  const normalized = dirPath.trim();
+  try {
+    if (fs.existsSync(normalized) && fs.statSync(normalized).isDirectory()) {
+      return;
+    }
+  } catch {
+    // Fall through to root check / mkdirSync
+  }
+
+  // Windows drive root (e.g. "G:\", "G:/", "G:") can never be created with mkdir
+  if (/^[a-zA-Z]:[\\/]?$/.test(normalized)) {
+    throw new Error(
+      `Das Laufwerk ${normalized} ist nicht erreichbar. Bitte prüfen Sie, ob der USB-Stick korrekt eingesteckt ist.`,
+    );
+  }
+
+  fs.mkdirSync(normalized, { recursive: true });
+}
+
 const CASE_MARKER_FILENAME = '.abdruck-fall.json';
 
 interface FolderCaseMarker {
@@ -287,7 +312,7 @@ export async function writeHandoverToLocalUsb(params: {
   }
 
   const targetDir = path.resolve(matched.mountPath);
-  fs.mkdirSync(targetDir, { recursive: true });
+  ensureDirectoryExists(targetDir);
 
   let written = 0;
   for (const file of params.files) {
@@ -295,7 +320,17 @@ export async function writeHandoverToLocalUsb(params: {
     if (!buf) continue;
     const safeName = sanitizeFilename(file.filename, `Datei_${written + 1}`);
     const outPath = resolveConfinedPath(targetDir, safeName);
-    fs.writeFileSync(outPath, buf);
+    try {
+      fs.writeFileSync(outPath, buf);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM' || code === 'EACCES' || code === 'EROFS') {
+        throw new Error(
+          `Kein Schreibzugriff auf ${targetDir} (${safeName}). Bitte prüfen Sie, ob der USB-Stick schreibgeschützt ist oder eine Datei geöffnet ist.`,
+        );
+      }
+      throw err;
+    }
     written++;
   }
 
@@ -337,7 +372,7 @@ export function writeCaseToLocalArchive(params: {
   const leafSegment = safeSegments[safeSegments.length - 1];
   const parentDir =
     parentSegments.length > 0 ? resolveConfinedPath(baseDir, ...parentSegments) : path.resolve(baseDir);
-  fs.mkdirSync(parentDir, { recursive: true });
+  ensureDirectoryExists(parentDir);
 
   const caseDir = resolveNonCollidingFsDir(
     parentDir,

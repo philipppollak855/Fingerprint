@@ -13,6 +13,7 @@ import {
 import { createDiskStore } from './store';
 import {
   detectRemovableDrives,
+  ensureDirectoryExists,
   writeCaseToLocalArchive,
   writeHandoverToLocalUsb,
 } from './localFs';
@@ -223,6 +224,27 @@ test('writeHandoverToLocalUsb copies files directly into USB root without creati
     if (prevEnv === undefined) delete process.env.LOCAL_USB_MOUNT_DIR;
     else process.env.LOCAL_USB_MOUNT_DIR = prevEnv;
     fs.rmSync(tmpUsb, { recursive: true, force: true });
+  }
+});
+
+test('ensureDirectoryExists skips mkdir on existing directories and rejects unreachable Windows drive roots cleanly instead of EPERM', () => {
+  const existingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'abdruck-ensure-'));
+  try {
+    // Existing directory succeeds cleanly without calling mkdir
+    assert.doesNotThrow(() => ensureDirectoryExists(existingDir));
+
+    // Nested non-existent subdirectory is created cleanly
+    const nested = path.join(existingDir, 'sub', 'dir');
+    ensureDirectoryExists(nested);
+    assert.equal(fs.existsSync(nested), true);
+
+    // Unreachable Windows drive root throws clean German error rather than Node EPERM mkdir 'G:\'
+    assert.throws(
+      () => ensureDirectoryExists('G:\\'),
+      /nicht erreichbar/i,
+    );
+  } finally {
+    fs.rmSync(existingDir, { recursive: true, force: true });
   }
 });
 

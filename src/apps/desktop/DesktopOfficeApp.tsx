@@ -335,8 +335,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     );
     setHydrated(true);
 
-    // Check for newly synced field team cases (including incremental fingers on existing cases)
-    await pullSyncedFieldCases(baseCases, false);
+    // Check for newly synced field team cases (use latest casesRef so Cloud cases arriving at startup are never clobbered)
+    await pullSyncedFieldCases(undefined, false);
   }, [pullSyncedFieldCases]);
 
   useEffect(() => {
