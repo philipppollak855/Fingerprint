@@ -1,22 +1,30 @@
 package de.abdruckatelier.mobil;
 
 import android.Manifest;
+import android.app.Dialog;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Message;
 import android.provider.Settings;
+import android.view.ViewGroup;
+import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
@@ -32,8 +40,10 @@ import java.util.Locale;
 
 /**
  * Custom Capacitor MainActivity for AbdruckMobil.
- * 1. Ensures Android runtime CAMERA permission is granted and forwards WebView getUserMedia requests.
- * 2. Exposes native AbdruckAndroidUpdater JS bridge to check GitHub Release manifests without CORS,
+ * 1. Keeps Firebase Google signInWithPopup inside an in-app WebView Dialog (onCreateWindow)
+ *    so sessionStorage and window.opener stay intact and never bounce to an external browser.
+ * 2. Ensures Android runtime CAMERA permission is granted and forwards WebView getUserMedia requests.
+ * 3. Exposes native AbdruckAndroidUpdater JS bridge to check GitHub Release manifests without CORS,
  *    download updated APKs with progress + SHA-256 verification, and open Android's native installer.
  */
 public class MainActivity extends BridgeActivity {
@@ -46,15 +56,112 @@ public class MainActivity extends BridgeActivity {
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
-            String ua = webView.getSettings().getUserAgentString();
-            if (ua != null && ua.contains("; wv")) {
-                webView.getSettings().setUserAgentString(
-                        ua.replace("; wv", "").replace("Version/4.0 ", "")
-                );
+            WebSettings settings = webView.getSettings();
+
+            // Clean Android WebView marker so Google OAuth does not block login with disallowed_useragent
+            String ua = settings.getUserAgentString();
+            if (ua != null) {
+                String cleanUa = ua
+                        .replace("; wv)", ")")
+                        .replace("; wv", "")
+                        .replaceAll("Version/[0-9.]+\\s*", "");
+                settings.setUserAgentString(cleanUa);
             }
+
+            // Enable in-app popup windows and third-party cookies for Firebase signInWithPopup
+            settings.setDomStorageEnabled(true);
+            settings.setJavaScriptCanOpenWindowsAutomatically(true);
+            settings.setSupportMultipleWindows(true);
+
+            CookieManager cookieManager = CookieManager.getInstance();
+            cookieManager.setAcceptCookie(true);
+            cookieManager.setAcceptThirdPartyCookies(webView, true);
+
             webView.addJavascriptInterface(new AndroidUpdaterBridge(), "AbdruckAndroidUpdater");
 
-            webView.setWebChromeClient(new WebChromeClient() {
+            webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                @Override
+                public boolean onCreateWindow(
+                        WebView view,
+                        boolean isDialog,
+                        boolean isUserGesture,
+                        Message resultMsg
+                ) {
+                    if (resultMsg == null || !(resultMsg.obj instanceof WebView.WebViewTransport)) {
+                        return false;
+                    }
+
+                    final Dialog popupDialog = new Dialog(
+                            MainActivity.this,
+                            android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen
+                    );
+                    final WebView popupWebView = new WebView(MainActivity.this);
+                    WebSettings ps = popupWebView.getSettings();
+                    ps.setJavaScriptEnabled(true);
+                    ps.setDomStorageEnabled(true);
+                    ps.setJavaScriptCanOpenWindowsAutomatically(true);
+                    ps.setSupportMultipleWindows(false);
+
+                    String mainUa = view.getSettings().getUserAgentString();
+                    if (mainUa != null && !mainUa.isEmpty()) {
+                        ps.setUserAgentString(mainUa);
+                    }
+
+                    CookieManager cm = CookieManager.getInstance();
+                    cm.setAcceptCookie(true);
+                    cm.setAcceptThirdPartyCookies(popupWebView, true);
+
+                    popupWebView.setWebViewClient(new WebViewClient() {
+                        @Override
+                        public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+                            Uri uri = request != null ? request.getUrl() : null;
+                            String scheme = uri != null ? uri.getScheme() : null;
+                            if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                                return false;
+                            }
+                            return true;
+                        }
+                    });
+
+                    popupWebView.setWebChromeClient(new WebChromeClient() {
+                        @Override
+                        public void onCloseWindow(WebView window) {
+                            runOnUiThread(() -> {
+                                try {
+                                    if (popupDialog.isShowing()) {
+                                        popupDialog.dismiss();
+                                    }
+                                } catch (Exception ignored) {
+                                }
+                            });
+                        }
+                    });
+
+                    popupDialog.setContentView(
+                            popupWebView,
+                            new ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                    );
+                    popupDialog.setCancelable(true);
+                    popupDialog.setOnDismissListener(d -> {
+                        try {
+                            CookieManager.getInstance().flush();
+                            popupWebView.stopLoading();
+                            popupWebView.loadUrl("about:blank");
+                            popupWebView.destroy();
+                        } catch (Exception ignored) {
+                        }
+                    });
+                    popupDialog.show();
+
+                    WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                    transport.setWebView(popupWebView);
+                    resultMsg.sendToTarget();
+                    return true;
+                }
+
                 @Override
                 public void onPermissionRequest(final PermissionRequest request) {
                     runOnUiThread(() -> {

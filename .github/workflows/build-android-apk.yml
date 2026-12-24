@@ -92,6 +92,7 @@ jobs:
           cp android-templates/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
           mkdir -p android/app/src/main/java/de/abdruckatelier/mobil
           cp android-templates/MainActivity.java android/app/src/main/java/de/abdruckatelier/mobil/MainActivity.java
+          node scripts/apply-android-icons.mjs
           node -e "
             const fs = require('node:fs');
             const gradlePath = 'android/app/build.gradle';

@@ -35,10 +35,7 @@ import {
   type IncomingFieldCase,
 } from '../../utils/fieldMerge';
 import { mergeCloudCasePhotosPreservingLocal } from '../../utils/photoSelection';
-import {
-  createDefaultAdminSettings,
-  createInitialDemoCases,
-} from '../../utils/fingerprintGenerator';
+import { createDefaultAdminSettings } from '../../utils/fingerprintGenerator';
 import {
   fetchSharedOfficeWorkspace,
   loadDeletedCaseIds,
@@ -289,14 +286,13 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       setAuthRequired(true);
     }
 
-    // IMPORTANT: check `!== null` (NOT `.length > 0`) so deleting all cases permanently stays empty
-    // instead of resurrecting demo cases on reload!
+    // Start with a clean empty case list on fresh installs (no demo/test entries)
     const rawBaseCases =
       sharedWorkspace.cases !== null
         ? sharedWorkspace.cases
         : storedCases !== null
           ? storedCases
-          : createInitialDemoCases();
+          : [];
 
     const baseCases = rawBaseCases.filter(
       (c) => !deletedIdsRef.current.has(c.id) && !deletedIdsRef.current.has(c.caseNumber),

@@ -10,7 +10,6 @@ import type {
 import { DEFAULT_FIELD_SETTINGS } from '../../field/types';
 import { formatSortedPersonName, type ParsedFieldName } from '../../field/nameParser';
 import {
-  createSeedFieldCases,
   loadFieldSettings,
   loadVaultCases,
   saveFieldSettings,
@@ -104,9 +103,9 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
         loadFieldSettings(),
       ]);
 
-      let initialCases = storedCases;
-      if (!initialCases) {
-        initialCases = await createSeedFieldCases();
+      // Start with a clean empty vault on fresh installs (no demo/test entries)
+      const initialCases = storedCases ?? [];
+      if (!storedCases) {
         await saveVaultCases(initialCases);
       }
 
