@@ -31,6 +31,18 @@ if (typeof window !== 'undefined') {
 
 function checkIsStandalone(): boolean {
   if (typeof window === 'undefined') return false;
+  const win = window as Window & {
+    Capacitor?: { isNativePlatform?: () => boolean };
+    abdruckDesktopUpdater?: unknown;
+    AbdruckAndroidUpdater?: unknown;
+  };
+  const isNativeInstalledApp =
+    Boolean(win.abdruckDesktopUpdater) ||
+    Boolean(win.AbdruckAndroidUpdater) ||
+    Boolean(win.Capacitor?.isNativePlatform?.()) ||
+    /Electron\//i.test(window.navigator.userAgent || '');
+  if (isNativeInstalledApp) return true;
+
   const standaloneMq =
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(display-mode: standalone)').matches;
