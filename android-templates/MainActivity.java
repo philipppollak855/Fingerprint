@@ -46,6 +46,12 @@ public class MainActivity extends BridgeActivity {
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
+            String ua = webView.getSettings().getUserAgentString();
+            if (ua != null && ua.contains("; wv")) {
+                webView.getSettings().setUserAgentString(
+                        ua.replace("; wv", "").replace("Version/4.0 ", "")
+                );
+            }
             webView.addJavascriptInterface(new AndroidUpdaterBridge(), "AbdruckAndroidUpdater");
 
             webView.setWebChromeClient(new WebChromeClient() {

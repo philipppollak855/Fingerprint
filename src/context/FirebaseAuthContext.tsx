@@ -119,8 +119,12 @@ export function FirebaseAuthProvider({ children }: { children: ReactNode }) {
           'Das Anmelde-Fenster wurde vom Browser blockiert. Bitte Pop-ups für diese Seite erlauben und erneut tippen.',
         );
       } else if (code === 'auth/unauthorized-domain') {
+        const currentHost =
+          typeof window !== 'undefined' && window.location?.hostname
+            ? window.location.hostname
+            : 'localhost';
         setAuthError(
-          'Diese Domain ist in Firebase Authentication noch nicht freigeschaltet. Bitte in der Firebase-Konsole unter Authentication → Einstellungen → Autorisierte Domains hinzufügen.',
+          `Die Domain „${currentHost}“ ist in Firebase Authentication noch nicht freigeschaltet. Bitte in der Firebase-Konsole unter Authentication → Einstellungen → Autorisierte Domains „${currentHost}“ hinzufügen.`,
         );
       } else {
         setAuthError('Anmeldung mit Google konnte nicht abgeschlossen werden. Bitte erneut versuchen.');

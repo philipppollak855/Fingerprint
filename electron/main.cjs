@@ -535,6 +535,9 @@ function isAuthPopupUrl(rawUrl) {
       host === 'localhost' ||
       host === '127.0.0.1' ||
       host === 'accounts.google.com' ||
+      host === 'accounts.youtube.com' ||
+      host.endsWith('.google.com') ||
+      host.endsWith('.gstatic.com') ||
       host.endsWith('.firebaseapp.com') ||
       host.endsWith('.web.app') ||
       host.endsWith('.googleapis.com')
@@ -542,6 +545,14 @@ function isAuthPopupUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function getCleanChromeUserAgent() {
+  const raw = app.userAgentFallback || '';
+  return raw
+    .replace(/\s+Electron\/[^\s]+/gi, '')
+    .replace(/\s+abdruckatelier-buero\/[^\s]+/gi, '')
+    .trim();
 }
 
 function createMainWindow(port) {
@@ -626,6 +637,10 @@ if (!singleLock) {
 
   app.whenReady().then(async () => {
     try {
+      const cleanUa = getCleanChromeUserAgent();
+      if (cleanUa) {
+        app.userAgentFallback = cleanUa;
+      }
       registerUpdaterIpc();
       const port = await pickServerPort();
       serverProcess = startEmbeddedServer(port);
