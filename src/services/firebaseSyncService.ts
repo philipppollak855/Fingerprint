@@ -597,18 +597,14 @@ export function subscribeCloudCases(
           const d = docSnap.data();
           const caseId = docSnap.id;
           const expectedCount = typeof d.photoCount === 'number' ? d.photoCount : 0;
-          if (expectedCount === 0) continue;
-
           const cached = photoCache.get(caseId);
 
           let photos: FingerprintPhoto[];
-          if (cached && cached.count === expectedCount && cached.photos.length > 0) {
+          if (cached && cached.count === expectedCount && (expectedCount === 0 || cached.photos.length > 0)) {
             photos = cached.photos;
           } else {
             photos = await fetchCloudCasePhotos(caseId, user);
-            if (photos.length > 0) {
-              photoCache.set(caseId, { count: expectedCount, photos });
-            }
+            photoCache.set(caseId, { count: expectedCount, photos });
           }
 
           if (photos.length === 0) continue;

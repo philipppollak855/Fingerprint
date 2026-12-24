@@ -58,7 +58,7 @@ function buildNextCaseId(existing: FieldCase[]): string {
     // ignore
   }
   for (const item of existing) {
-    const match = /-(\d+)$/.exec(item.caseId);
+    const match = /^FA-\d{4}-(\d+)/.exec(item.caseId);
     if (match) {
       const n = Number(match[1]);
       if (Number.isFinite(n) && n > maxNum) maxNum = n;
@@ -70,7 +70,8 @@ function buildNextCaseId(existing: FieldCase[]): string {
   } catch {
     // ignore
   }
-  return `FA-${year}-${nextNum}`;
+  const suffix = Math.random().toString(36).slice(2, 5).toUpperCase().padEnd(3, 'X');
+  return `FA-${year}-${nextNum}-${suffix}`;
 }
 
 export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {

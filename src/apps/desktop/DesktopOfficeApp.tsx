@@ -34,7 +34,11 @@ import {
   mergeIncomingFieldCases,
   type IncomingFieldCase,
 } from '../../utils/fieldMerge';
-import { mergeCloudCasePhotosPreservingLocal } from '../../utils/photoSelection';
+import {
+  PENDING_CLOUD_DELETE_GRACE_MS,
+  reconcileCloudCasesSnapshot,
+  resolvePostSyncVisibility,
+} from '../../utils/cloudCaseReconcile';
 import { createDefaultAdminSettings } from '../../utils/fingerprintGenerator';
 import {
   fetchSharedOfficeWorkspace,
@@ -138,9 +142,13 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const lastLocalCloudWriteAtRef = useRef<Map<string, number>>(new Map());
   const locallyEditedPhotoIdsRef = useRef<Set<string>>(new Set());
   const deletedIdsRef = useRef<Set<string>>(new Set());
+  const pendingCloudDeletesRef = useRef<Map<string, number>>(new Map());
   const knownCloudIdsRef = useRef<Set<string>>(new Set());
   const settingsDirtyForCloudRef = useRef(false);
   const activeStepRef = useRef<WorkflowStep>(activeStep);
+  const selectedCaseIdRef = useRef<string>(selectedCaseId);
+  const filterTabRef = useRef<CaseFilterTab>(filterTab);
+  const searchQueryRef = useRef<string>(searchQuery);
   const modalsOpenRef = useRef({ newCase: false, settings: false, rename: false, del: false });
 
   useEffect(() => {
@@ -150,6 +158,18 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   useEffect(() => {
     activeStepRef.current = activeStep;
   }, [activeStep]);
+
+  useEffect(() => {
+    selectedCaseIdRef.current = selectedCaseId;
+  }, [selectedCaseId]);
+
+  useEffect(() => {
+    filterTabRef.current = filterTab;
+  }, [filterTab]);
+
+  useEffect(() => {
+    searchQueryRef.current = searchQuery;
+  }, [searchQuery]);
 
   useEffect(() => {
     modalsOpenRef.current = {
@@ -296,7 +316,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           : [];
 
     const baseCases = rawBaseCases.filter(
-      (c) => !deletedIdsRef.current.has(c.id) && !deletedIdsRef.current.has(c.caseNumber),
+      (c) => !deletedIdsRef.current.has(c.id),
     );
 
     const baseSettings =
@@ -349,108 +369,90 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   // Reconciles an incoming Firestore cloud case snapshot with the local desktop workspace
   const applyCloudCasesSnapshot = useCallback(
     (cloudCases: CaseItem[], showFeedbackIfNoChange = false) => {
-      const current = casesRef.current;
-      const currentById = new Map(current.map((c) => [c.id, c]));
-      const incomingCloudIds = new Set(cloudCases.map((c) => c.id));
-      let addedCaseCount = 0;
-      let addedPhotoCount = 0;
-      let removedCloudCount = 0;
-      let newestCloudCase: CaseItem | null = null;
+      const nowMs = Date.now();
+      const result = reconcileCloudCasesSnapshot({
+        currentCases: casesRef.current,
+        cloudCases,
+        knownCloudIds: knownCloudIdsRef.current,
+        pendingCloudDeletes: pendingCloudDeletesRef.current,
+        deletedIds: deletedIdsRef.current,
+        locallyEditedPhotoIds: locallyEditedPhotoIdsRef.current,
+        nowMs,
+        isCaseProtectedLocally: (localId, cloudId) => {
+          const lastWriteAt =
+            lastLocalCloudWriteAtRef.current.get(localId) ??
+            lastLocalCloudWriteAtRef.current.get(cloudId) ??
+            0;
+          return (
+            dirtyCloudCaseIdsRef.current.has(localId) ||
+            dirtyCloudCaseIdsRef.current.has(cloudId) ||
+            inFlightCloudCaseIdsRef.current.has(localId) ||
+            inFlightCloudCaseIdsRef.current.has(cloudId) ||
+            nowMs - lastWriteAt < 10_000
+          );
+        },
+      });
 
-      const mergedById = new Map<string, CaseItem>();
-      for (const c of current) {
-        // If this case was previously synced from Cloud and has since been deleted in Cloud, remove it locally too
-        if (knownCloudIdsRef.current.has(c.id) && !incomingCloudIds.has(c.id)) {
-          removedCloudCount++;
-          continue;
-        }
-        mergedById.set(c.id, c);
+      knownCloudIdsRef.current = result.nextKnownCloudIds;
+
+      if (result.deletedIdsChanged) {
+        deletedIdsRef.current = result.cleanedDeletedIds;
+        void saveDeletedCaseIds(Array.from(result.cleanedDeletedIds));
       }
 
-      for (const incoming of cloudCases) {
-        // Respect explicit local deletions while Cloud delete settles
-        if (
-          deletedIdsRef.current.has(incoming.id) ||
-          deletedIdsRef.current.has(incoming.caseNumber)
-        ) {
-          continue;
-        }
+      casesRef.current = result.nextCases;
+      setCases(result.nextCases);
+      void savePersistedCases(result.nextCases);
 
-        const existing =
-          currentById.get(incoming.id) ??
-          current.find((c) => c.caseNumber === incoming.caseNumber);
+      const visibility = resolvePostSyncVisibility({
+        nextCases: result.nextCases,
+        currentSelectedId: selectedCaseIdRef.current,
+        currentFilterTab: filterTabRef.current,
+        currentSearchQuery: searchQueryRef.current,
+        activeStep: activeStepRef.current,
+        addedCaseCount: result.addedCaseCount,
+        newestCloudCase: result.newestCloudCase,
+        isManualRefresh: showFeedbackIfNoChange,
+      });
 
-        if (!existing) {
-          mergedById.set(incoming.id, incoming);
-          addedCaseCount++;
-          newestCloudCase = incoming;
-          continue;
-        }
-
-        // Replace local key with canonical cloud ID if it previously used a `synced-` prefix
-        if (existing.id !== incoming.id) {
-          mergedById.delete(existing.id);
-        }
-
-        // Merge photos while preserving local photo order, selectedForProcessing,
-        // rendered previews, multi-template selection, and fine-tune adjustments
-        // so Firestore real-time echoes never revert photo selection back to photo 1.
-        const lastWriteAt =
-          lastLocalCloudWriteAtRef.current.get(existing.id) ??
-          lastLocalCloudWriteAtRef.current.get(incoming.id) ??
-          0;
-        const protectCaseLocally =
-          dirtyCloudCaseIdsRef.current.has(existing.id) ||
-          dirtyCloudCaseIdsRef.current.has(incoming.id) ||
-          inFlightCloudCaseIdsRef.current.has(existing.id) ||
-          inFlightCloudCaseIdsRef.current.has(incoming.id) ||
-          Date.now() - lastWriteAt < 10_000;
-
-        const mergedPhotoResult = mergeCloudCasePhotosPreservingLocal({
-          localPhotos: existing.photos,
-          cloudPhotos: incoming.photos,
-          protectCaseLocally,
-          locallyEditedPhotoIds: locallyEditedPhotoIdsRef.current,
-        });
-        addedPhotoCount += mergedPhotoResult.addedPhotoCount;
-
-        mergedById.set(incoming.id, {
-          ...existing,
-          ...incoming,
-          archived:
-            typeof existing.archived === 'boolean' ? existing.archived : incoming.archived,
-          photos: mergedPhotoResult.photos,
-        });
+      if (visibility.nextFilterTab !== filterTabRef.current) {
+        filterTabRef.current = visibility.nextFilterTab;
+        setFilterTab(visibility.nextFilterTab);
+      }
+      if (visibility.nextSearchQuery !== searchQueryRef.current) {
+        searchQueryRef.current = visibility.nextSearchQuery;
+        setSearchQuery(visibility.nextSearchQuery);
+      }
+      if (visibility.nextSelectedCaseId) {
+        selectedCaseIdRef.current = visibility.nextSelectedCaseId;
+        setSelectedCaseId(visibility.nextSelectedCaseId);
       }
 
-      knownCloudIdsRef.current = incomingCloudIds;
-
-      const nextList = Array.from(mergedById.values());
-      casesRef.current = nextList;
-      setCases(nextList);
-      void savePersistedCases(nextList);
-
-      if (addedCaseCount > 0 && newestCloudCase) {
+      if (result.addedCaseCount > 0 && result.newestCloudCase) {
         setIncomingBanner(
-          addedCaseCount === 1
-            ? `Neuer Cloud-Fall vom Außenteam eingetroffen: ${formatDisplayName(newestCloudCase)}`
-            : `${addedCaseCount} neue Cloud-Fälle vom Außenteam eingetroffen.`,
+          result.addedCaseCount === 1
+            ? `Neuer Cloud-Fall vom Außenteam eingetroffen: ${formatDisplayName(result.newestCloudCase)}`
+            : `${result.addedCaseCount} neue Cloud-Fälle vom Außenteam eingetroffen.`,
         );
-        if (activeStepRef.current === 1) {
-          setSelectedCaseId(newestCloudCase.id);
-        }
-      } else if (addedPhotoCount > 0) {
+      } else if (result.addedPhotoCount > 0) {
         setIncomingBanner(
-          addedPhotoCount === 1
+          result.addedPhotoCount === 1
             ? '1 neue Fingerabdruck-Aufnahme über die Cloud ergänzt.'
-            : `${addedPhotoCount} neue Fingerabdruck-Aufnahmen über die Cloud ergänzt.`,
+            : `${result.addedPhotoCount} neue Fingerabdruck-Aufnahmen über die Cloud ergänzt.`,
         );
       } else if (showFeedbackIfNoChange) {
-        setIncomingBanner(
-          removedCloudCount > 0
-            ? 'Cloud-Stand wurde aktualisiert.'
-            : `Cloud-Sync ist aktuell (${cloudCases.length} ${cloudCases.length === 1 ? 'Cloud-Fall' : 'Cloud-Fälle'} gefunden).`,
-        );
+        if (result.removedCloudCount > 0) {
+          setIncomingBanner('Cloud-Stand wurde aktualisiert.');
+        } else if (visibility.revealedHiddenCases) {
+          const tabHint = visibility.nextFilterTab === 'archiv' ? ' im Tab „Archiv“' : '';
+          setIncomingBanner(
+            `Cloud-Sync ist aktuell (${result.activeCloudCount} ${result.activeCloudCount === 1 ? 'Cloud-Fall' : 'Cloud-Fälle'} gefunden und${tabHint} eingeblendet).`,
+          );
+        } else {
+          setIncomingBanner(
+            `Cloud-Sync ist aktuell (${result.activeCloudCount} ${result.activeCloudCount === 1 ? 'Cloud-Fall' : 'Cloud-Fälle'} gefunden).`,
+          );
+        }
       }
     },
     [],
@@ -790,12 +792,10 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       dirtyCloudCaseIdsRef.current.delete(target.id);
       knownCloudIdsRef.current.delete(target.id);
 
-      // Persist permanent deletion tombstones immediately so the case can never resurrect on reload
+      // Guard racing Firestore echoes during delete (exact ID only, short grace window)
+      // and persist only target.id locally (never caseNumber, so future cases cannot be shadowed)
+      pendingCloudDeletesRef.current.set(target.id, Date.now() + PENDING_CLOUD_DELETE_GRACE_MS);
       deletedIdsRef.current.add(target.id);
-      if (target.caseNumber) {
-        deletedIdsRef.current.add(target.caseNumber);
-        deletedIdsRef.current.add(`synced-${target.caseNumber}`);
-      }
 
       const remaining = casesRef.current.filter((c) => c.id !== target.id);
       casesRef.current = remaining;
@@ -819,10 +819,11 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         void pushSharedOfficeCases(remaining).catch(() => {});
       }
       if (user) {
-        void deleteCaseFromCloud(target.id, user).catch(() => {});
-        if (target.caseNumber && target.caseNumber !== target.id) {
-          void deleteCaseFromCloud(target.caseNumber, user).catch(() => {});
-        }
+        void deleteCaseFromCloud(target.id, user).catch((err) => {
+          setIncomingBanner(
+            `Lokal gelöscht, aber Cloud-Löschung fehlgeschlagen: ${formatCloudSyncError(err)}`,
+          );
+        });
       }
     } finally {
       setDeleteBusy(false);
