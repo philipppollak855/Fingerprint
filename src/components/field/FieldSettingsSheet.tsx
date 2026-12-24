@@ -11,10 +11,13 @@ import {
   X,
 } from 'lucide-react';
 import type { FieldSettings, TriggerSensitivity } from '../../field/types';
+import type { UseAppUpdaterResult } from '../../hooks/useAppUpdater';
+import { AppUpdateSettingsCard } from '../AppUpdateBanner';
 
 interface FieldSettingsSheetProps {
   open: boolean;
   settings: FieldSettings;
+  updater?: UseAppUpdaterResult;
   cloudUserEmail?: string | null;
   cloudSigningIn?: boolean;
   cloudAuthError?: string | null;
@@ -29,6 +32,7 @@ interface FieldSettingsSheetProps {
 export function FieldSettingsSheet({
   open,
   settings,
+  updater,
   cloudUserEmail,
   cloudSigningIn = false,
   cloudAuthError,
@@ -234,6 +238,8 @@ export function FieldSettingsSheet({
               })}
             </div>
           </div>
+
+          {updater && <AppUpdateSettingsCard updater={updater} compact />}
 
           {(onOpenDesktopApp || onOpenHome) && (
             <div className="space-y-2 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Download,
   FileText,
   FolderCog,
   Plus,
@@ -12,15 +13,18 @@ import {
 import type { AdminSettings, StandardAttachment, StyleTemplateId } from '../types';
 import { DEFAULT_ARCHIVE_SYNTAX, STYLE_TEMPLATES } from '../types';
 import { buildUsbFolderName, formatArchivePreviewPath } from '../utils/caseLogic';
+import type { UseAppUpdaterResult } from '../hooks/useAppUpdater';
+import { AppUpdateSettingsCard } from './AppUpdateBanner';
 
 interface AdminSettingsModalProps {
   isOpen: boolean;
   settings: AdminSettings;
+  updater?: UseAppUpdaterResult;
   onSave: (nextSettings: AdminSettings) => void;
   onClose: () => void;
 }
 
-type SettingsTab = 'files' | 'folders' | 'templates';
+type SettingsTab = 'files' | 'folders' | 'templates' | 'updates';
 
 const PLACEHOLDERS = [
   { token: '{JAHR}', label: 'Jahr (z. B. 2026)' },
@@ -42,6 +46,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
 export function AdminSettingsModal({
   isOpen,
   settings,
+  updater,
   onSave,
   onClose,
 }: AdminSettingsModalProps) {
@@ -235,6 +240,23 @@ export function AdminSettingsModal({
               <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
               <span>Stil-Vorlagen anpassen</span>
             </button>
+
+            {updater && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'updates'}
+                onClick={() => setActiveTab('updates')}
+                className={`inline-flex items-center gap-2 border-b-2 px-3 pb-3 text-sm font-medium transition-colors whitespace-nowrap ${
+                  activeTab === 'updates'
+                    ? 'border-[#4A6B5D] text-[#23221F]'
+                    : 'border-transparent text-[#6E6A61] hover:text-[#23221F]'
+                }`}
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>Updates</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -487,6 +509,13 @@ export function AdminSettingsModal({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {/* TAB 4: APP UPDATES */}
+          {activeTab === 'updates' && updater && (
+            <div className="space-y-4">
+              <AppUpdateSettingsCard updater={updater} />
             </div>
           )}
         </div>

@@ -9,6 +9,8 @@
   },
   "files": [
     "main.cjs",
+    "preload.cjs",
+    "build-info.json",
     "server-bundle.cjs",
     "icon.png",
     "dist-buero/**/*",
@@ -32,6 +34,7 @@
     "shortcutName": "AbdruckAtelier",
     "installerLanguages": ["de_DE"],
     "language": "1031",
-    "deleteAppDataOnUninstall": false
+    "deleteAppDataOnUninstall": false,
+    "runAfterFinish": true
   }
 }

@@ -70,6 +70,8 @@ import { NewCaseModal } from '../../components/NewCaseModal';
 import { AdminSettingsModal } from '../../components/AdminSettingsModal';
 import { MobileOfficeWizard } from '../../components/mobile/MobileOfficeWizard';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
+import { AppUpdateBanner } from '../../components/AppUpdateBanner';
+import { useAppUpdater } from '../../hooks/useAppUpdater';
 
 interface DesktopOfficeAppProps {
   onOpenMobileApp?: () => void;
@@ -95,6 +97,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     clearAuthError,
   } = useFirebaseAuth();
 
+  const updater = useAppUpdater('buero');
   const [hydrated, setHydrated] = useState(false);
   const [cases, setCases] = useState<CaseItem[]>([]);
   const [settings, setSettings] = useState<AdminSettings>(() => createDefaultAdminSettings());
@@ -1111,6 +1114,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
         {/* Active Step Content */}
         <main className="mx-auto w-full max-w-6xl flex-1 space-y-5 px-6 py-7 pb-14">
+          <AppUpdateBanner updater={updater} />
+
           {authError && (
             <div
               role="alert"
@@ -1224,6 +1229,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       <AdminSettingsModal
         isOpen={settingsOpen}
         settings={settings}
+        updater={updater}
         onSave={handleSaveAdminSettings}
         onClose={() => setSettingsOpen(false)}
       />

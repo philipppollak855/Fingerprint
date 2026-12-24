@@ -8,12 +8,6 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      create_release:
-        description: 'Fertigen Windows-Installer zusätzlich als GitHub Release veröffentlichen'
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
@@ -40,6 +34,11 @@ jobs:
         run: npm install --no-audit --no-fund
 
       - name: Desktop-Paket & lokalen Büro-Server bauen
+        env:
+          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
+          VITE_APP_COMMIT_SHA: ${{ github.sha }}
+          VITE_UPDATE_REPO: ${{ github.repository }}
         run: node scripts/build-desktop-bundle.mjs
 
       - name: Electron & electron-builder installieren
@@ -48,14 +47,11 @@ jobs:
       - name: Windows-Installer (.exe) erstellen
         shell: pwsh
         run: |
-          $root = (Get-Location).Path
-          $configPath = Join-Path $root "electron/electron-builder.json"
-          $releaseDir = Join-Path $root "release-exe"
-          $electronVer = (node -p "require('./node_modules/electron/package.json').version").Trim()
-          Write-Host "Verwende Electron $electronVer -> Ausgabe: $releaseDir"
-          npx electron-builder --projectDir desktop-build --win nsis --x64 --config "$configPath" -c.electronVersion="$electronVer" -c.directories.output="$releaseDir" --publish never
+          node scripts/write-builder-config.mjs
+          $configPath = Join-Path (Get-Location).Path "electron-builder-ci.json"
+          npx electron-builder --projectDir desktop-build --win nsis --x64 --config "$configPath" --publish never
 
-      - name: Fertige EXE-Datei prüfen
+      - name: Fertige EXE-Datei prüfen & Update-Manifest erstellen
         shell: pwsh
         run: |
           $exe = Get-ChildItem -Path "release-exe" -Filter "*.exe" | Select-Object -First 1
@@ -66,27 +62,34 @@ jobs:
           if ($exe.Name -ne "AbdruckAtelier-Buero-Setup.exe") {
             Copy-Item $exe.FullName "release-exe/AbdruckAtelier-Buero-Setup.exe" -Force
           }
-          Get-Item "release-exe/AbdruckAtelier-Buero-Setup.exe" | Format-List Name, Length
+          node scripts/generate-update-manifest.mjs buero release-exe/AbdruckAtelier-Buero-Setup.exe release-exe
+          Get-Item "release-exe/AbdruckAtelier-Buero-Setup.exe", "release-exe/update-manifest.json" | Format-List Name, Length
 
       - name: Windows-Installer als Download-Artefakt hochladen
         uses: actions/upload-artifact@v4
         with:
           name: AbdruckAtelier-Buero-Windows-EXE
-          path: release-exe/AbdruckAtelier-Buero-Setup.exe
+          path: |
+            release-exe/AbdruckAtelier-Buero-Setup.exe
+            release-exe/update-manifest.json
           retention-days: 90
           if-no-files-found: error
 
-      - name: Optionales GitHub Release mit EXE erstellen
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+      - name: Auto-Update-Tag buero-latest aktualisieren
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f buero-latest
+          git push -f origin buero-latest
+
+      - name: Auto-Update-Release für Windows-Büro-App veröffentlichen
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('exe-build-{0}', github.run_number) }}
-          name: AbdruckAtelier Büro-Installer (.exe) – Build #${{ github.run_number }}
-          body: |
-            Automatisch gebauter Windows-Installer (**AbdruckAtelier**) für das Büroteam.
-
-            **Installation auf Windows-Büro-PCs (Windows 10 / 11):**
-            1. `AbdruckAtelier-Buero-Setup.exe` unten herunterladen.
-            2. Doppelklick auf die Datei (bei Windows-SmartScreen-Hinweis auf „Weitere Informationen“ → „Trotzdem ausführen“ klicken).
-            3. Nach der Installation direkt über das Desktop-Symbol **AbdruckAtelier** starten – inkl. direkter USB-Stick-Erkennung und Firmenarchiv.
-          files: release-exe/AbdruckAtelier-Buero-Setup.exe
+          tag_name: buero-latest
+          name: AbdruckAtelier Büro-App – v1.0.${{ github.run_number }} (Build #${{ github.run_number }})
+          body_path: release-exe/release-body.md
+          make_latest: 'false'
+          files: |
+            release-exe/AbdruckAtelier-Buero-Setup.exe
+            release-exe/update-manifest.json

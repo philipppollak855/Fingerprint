@@ -9,9 +9,30 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const outDir = path.join(rootDir, 'desktop-build');
 
-// 1. Build office web bundle (dist-buero)
-console.log('1/4 Baue Büro-Oberfläche (dist-buero)...');
-execSync('npm run build:buero', { cwd: rootDir, stdio: 'inherit' });
+const buildNumber = Number.parseInt(
+  process.env.VITE_APP_BUILD_NUMBER || process.env.GITHUB_RUN_NUMBER || '0',
+  10,
+) || 0;
+const appVersion =
+  (process.env.VITE_APP_VERSION || '').trim() || (buildNumber > 0 ? `1.0.${buildNumber}` : '1.0.0');
+const commitSha = (process.env.VITE_APP_COMMIT_SHA || process.env.GITHUB_SHA || '').trim().slice(0, 40);
+const updateRepo = (process.env.VITE_UPDATE_REPO || process.env.GITHUB_REPOSITORY || '').trim();
+const builtAt = (process.env.VITE_APP_BUILD_DATE || new Date().toISOString()).trim();
+
+// 1. Build office web bundle (dist-buero) with embedded build & auto-update metadata
+console.log(`1/4 Baue Büro-Oberfläche (dist-buero) v${appVersion} (Build #${buildNumber})...`);
+execSync('npm run build:buero', {
+  cwd: rootDir,
+  stdio: 'inherit',
+  env: {
+    ...process.env,
+    VITE_APP_VERSION: appVersion,
+    VITE_APP_BUILD_NUMBER: String(buildNumber),
+    VITE_APP_COMMIT_SHA: commitSha,
+    VITE_APP_BUILD_DATE: builtAt,
+    VITE_UPDATE_REPO: updateRepo,
+  },
+});
 
 // 2. Prepare clean desktop-build staging folder
 console.log('2/4 Bereite Desktop-Paket vor...');
@@ -31,9 +52,10 @@ await esbuild({
   logLevel: 'info',
 });
 
-// 4. Copy Electron shell, built office frontend, icon, and minimal package.json
+// 4. Copy Electron shell, preload, build metadata, built office frontend, icon, and minimal package.json
 console.log('4/4 Kopiere Electron-Dateien & Frontend...');
 fs.copyFileSync(path.join(rootDir, 'electron', 'main.cjs'), path.join(outDir, 'main.cjs'));
+fs.copyFileSync(path.join(rootDir, 'electron', 'preload.cjs'), path.join(outDir, 'preload.cjs'));
 fs.copyFileSync(
   path.join(rootDir, 'public', 'pwa-512x512.png'),
   path.join(outDir, 'icon.png'),
@@ -42,10 +64,23 @@ fs.cpSync(path.join(rootDir, 'dist-buero'), path.join(outDir, 'dist-buero'), {
   recursive: true,
 });
 
-const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+const buildInfo = {
+  channel: 'buero',
+  version: appVersion,
+  buildNumber,
+  commitSha,
+  builtAt,
+  repo: updateRepo,
+};
+fs.writeFileSync(
+  path.join(outDir, 'build-info.json'),
+  `${JSON.stringify(buildInfo, null, 2)}\n`,
+  'utf8',
+);
+
 const desktopPkg = {
   name: 'abdruckatelier-buero',
-  version: rootPkg.version && rootPkg.version !== '0.0.0' ? rootPkg.version : '1.0.0',
+  version: appVersion,
   description: 'AbdruckAtelier – Desktop-Büro-Software für Fingerabdrücke',
   author: 'AbdruckAtelier',
   main: 'main.cjs',
@@ -57,4 +92,4 @@ fs.writeFileSync(
   'utf8',
 );
 
-console.log(`Fertig: Desktop-Staging liegt bereit unter ${outDir}`);
+console.log(`Fertig: Desktop-Staging liegt bereit unter ${outDir} (Repo: ${updateRepo || 'lokal'})`);

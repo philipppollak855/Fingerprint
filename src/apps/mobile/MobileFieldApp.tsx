@@ -32,6 +32,8 @@ import {
 import { CaptureReviewView } from '../../components/field/CaptureReviewView';
 import { CaseDetailView } from '../../components/field/CaseDetailView';
 import { FieldSettingsSheet } from '../../components/field/FieldSettingsSheet';
+import { AppUpdateBanner } from '../../components/AppUpdateBanner';
+import { useAppUpdater } from '../../hooks/useAppUpdater';
 
 type AppScreen = 'vault' | 'name_entry' | 'camera' | 'review' | 'detail' | 'sent_confirmation';
 
@@ -71,6 +73,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
   const { user, isSigningIn, authError, signInWithGoogle, signOutUser } =
     useFirebaseAuth();
 
+  const updater = useAppUpdater('mobil');
   const [hydrated, setHydrated] = useState(false);
   const [cases, setCases] = useState<FieldCase[]>([]);
   const [settings, setSettings] = useState<FieldSettings>(DEFAULT_FIELD_SETTINGS);
@@ -459,8 +462,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
   return (
     <>
       {screen === 'vault' && (
-        <VaultHome
-          cases={cases}
+        <>
+          <div className="bg-[#F7F5F0]">
+            <AppUpdateBanner updater={updater} compact />
+          </div>
+          <VaultHome
+            cases={cases}
           syncProgressMap={syncProgressMap}
           syncNoticeMap={syncNoticeMap}
           cloudUserEmail={user?.email ?? null}
@@ -490,6 +497,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
             setSettingsOpen(true);
           }}
         />
+        </>
       )}
 
       {screen === 'name_entry' && (
@@ -672,6 +680,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
       <FieldSettingsSheet
         open={settingsOpen}
         settings={settings}
+        updater={updater}
         cloudUserEmail={user?.email ?? null}
         cloudSigningIn={isSigningIn}
         cloudAuthError={authError}
