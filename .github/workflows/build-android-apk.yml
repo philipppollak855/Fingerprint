@@ -31,10 +31,10 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v4
 
-      - name: Node.js 22 einrichten
+      - name: Node.js 24 einrichten
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Java 21 (Temurin) einrichten
         uses: actions/setup-java@v4
