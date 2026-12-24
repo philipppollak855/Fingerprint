@@ -19,6 +19,10 @@ import {
   writeHandoverToLocalUsb,
   type WritableFilePayload,
 } from './server/localFs';
+import {
+  createDesktopAuthBridge,
+  isLoopbackAddress,
+} from './server/desktopAuthBridge';
 
 const currentDir =
   typeof __dirname !== 'undefined'
@@ -53,6 +57,7 @@ const allowedOrigins = buildAllowedOrigins({
 });
 
 const store = createDiskStore(DATA_DIR);
+const desktopAuthBridge = createDesktopAuthBridge();
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -179,6 +184,47 @@ async function startServer() {
 
   app.get('/api/auth/status', (_req, res) => {
     res.json({ tokenRequired: Boolean(SYNC_API_TOKEN) });
+  });
+
+  // ---------------------------------------------------------------------------
+  // 0. Loopback-Only Desktop Electron -> System Browser Google Auth Handoff
+  // ---------------------------------------------------------------------------
+  function requireLoopback(req: Request, res: Response, next: NextFunction) {
+    if (!isLoopbackAddress(req.socket.remoteAddress)) {
+      res.status(403).json({ ok: false, message: 'Nur lokal auf diesem PC erlaubt.' });
+      return;
+    }
+    next();
+  }
+
+  app.post('/api/desktop-auth/start', requireLoopback, (_req, res) => {
+    const started = desktopAuthBridge.startSession();
+    res.json({ ok: true, ...started });
+  });
+
+  app.post('/api/desktop-auth/complete', requireLoopback, (req, res) => {
+    const body = req.body as { sessionId?: string; idToken?: string; accessToken?: string };
+    const result = desktopAuthBridge.completeSession(body?.sessionId || '', {
+      idToken: body?.idToken,
+      accessToken: body?.accessToken,
+    });
+    if (!result.ok) {
+      res.status(400).json({ ok: false, message: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/desktop-auth/cancel', requireLoopback, (req, res) => {
+    const body = req.body as { sessionId?: string; message?: string };
+    desktopAuthBridge.failSession(body?.sessionId || '', body?.message || 'Anmeldung abgebrochen.');
+    res.json({ ok: true });
+  });
+
+  app.post('/api/desktop-auth/poll', requireLoopback, (req, res) => {
+    const body = req.body as { sessionId?: string; pollSecret?: string };
+    const polled = desktopAuthBridge.pollSession(body?.sessionId || '', body?.pollSecret || '');
+    res.json({ ok: true, ...polled });
   });
 
   // ---------------------------------------------------------------------------

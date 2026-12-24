@@ -17,6 +17,11 @@ import {
   writeCaseToLocalArchive,
   writeHandoverToLocalUsb,
 } from './localFs';
+import {
+  createDesktopAuthBridge,
+  DESKTOP_AUTH_TTL_MS,
+  isLoopbackAddress,
+} from './desktopAuthBridge';
 
 const TINY_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -277,4 +282,63 @@ test('loadPersistentEnv falls back to ~/.abdruckatelier.env when project .env is
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('desktopAuthBridge enforces loopback-only, single-use credential handoff with secret verification and expiry', () => {
+  assert.equal(isLoopbackAddress('127.0.0.1'), true);
+  assert.equal(isLoopbackAddress('::1'), true);
+  assert.equal(isLoopbackAddress('::ffff:127.0.0.1'), true);
+  assert.equal(isLoopbackAddress('192.168.1.25'), false);
+  assert.equal(isLoopbackAddress('8.8.8.8'), false);
+
+  const bridge = createDesktopAuthBridge();
+  const t0 = 1_000_000;
+  const started = bridge.startSession(t0);
+
+  // Pending while waiting for user in system browser
+  assert.deepEqual(bridge.pollSession(started.sessionId, started.pollSecret, t0 + 500), {
+    status: 'pending',
+  });
+
+  // Wrong pollSecret must never read session
+  assert.deepEqual(bridge.pollSession(started.sessionId, 'wrong-secret', t0 + 500), {
+    status: 'expired',
+  });
+
+  // Completing with OAuth tokens succeeds once and rejects replay
+  const done = bridge.completeSession(
+    started.sessionId,
+    { idToken: 'fake-id-token', accessToken: 'fake-access-token' },
+    t0 + 1000,
+  );
+  assert.equal(done.ok, true);
+  assert.equal(
+    bridge.completeSession(started.sessionId, { idToken: 'replay' }, t0 + 1100).ok,
+    false,
+  );
+
+  // First poll consumes tokens; second poll returns expired (strict single-use)
+  assert.deepEqual(bridge.pollSession(started.sessionId, started.pollSecret, t0 + 1200), {
+    status: 'completed',
+    idToken: 'fake-id-token',
+    accessToken: 'fake-access-token',
+  });
+  assert.deepEqual(bridge.pollSession(started.sessionId, started.pollSecret, t0 + 1300), {
+    status: 'expired',
+  });
+
+  // Expiry check
+  const expiring = bridge.startSession(t0);
+  assert.deepEqual(
+    bridge.pollSession(expiring.sessionId, expiring.pollSecret, t0 + DESKTOP_AUTH_TTL_MS + 1),
+    { status: 'expired' },
+  );
+
+  // Cancel check
+  const cancelled = bridge.startSession(t0);
+  bridge.failSession(cancelled.sessionId, 'Abgebrochen', t0 + 100);
+  assert.deepEqual(bridge.pollSession(cancelled.sessionId, cancelled.pollSecret, t0 + 200), {
+    status: 'failed',
+    error: 'Abgebrochen',
+  });
 });

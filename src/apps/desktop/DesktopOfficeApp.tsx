@@ -92,8 +92,10 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     user,
     authReady,
     isSigningIn,
+    awaitingExternalBrowser,
     authError,
     signInWithGoogle,
+    cancelSignIn,
     signOutUser,
     clearAuthError,
   } = useFirebaseAuth();
@@ -1119,6 +1121,25 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         {/* Active Step Content */}
         <main className="mx-auto w-full max-w-6xl flex-1 space-y-5 px-6 py-7 pb-14">
           <AppUpdateBanner updater={updater} />
+
+          {awaitingExternalBrowser && (
+            <div
+              role="status"
+              className="flex items-center justify-between gap-3 rounded-2xl border border-[#C6E0CE] bg-[#ECF6EF] px-4 py-3 text-sm text-[#215134]"
+            >
+              <span>
+                Ihr Standard-Browser wurde zur sicheren Google-Anmeldung geöffnet. Bitte dort
+                bestätigen – AbdruckAtelier meldet sich danach automatisch an.
+              </span>
+              <button
+                type="button"
+                onClick={cancelSignIn}
+                className="shrink-0 rounded-lg border border-[#A9CFB6] bg-white px-2.5 py-1 text-xs font-semibold text-[#1B422A] hover:bg-[#F5FAF7]"
+              >
+                Abbrechen
+              </button>
+            </div>
+          )}
 
           {authError && (
             <div

@@ -10,6 +10,7 @@ const path = require('node:path');
 
 let mainWindow = null;
 let serverProcess = null;
+let embeddedServerPort = 3000;
 let latestRemoteUpdate = null;
 let updateCheckInterval = null;
 
@@ -438,6 +439,32 @@ function registerUpdaterIpc() {
       };
     }
   });
+
+  ipcMain.handle('abdruck-desktop:open-external-auth', async (_event, sessionId) => {
+    const cleanId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!/^[a-f0-9]{32,128}$/i.test(cleanId)) {
+      return { ok: false, error: 'Ungültige Anmelde-Sitzung.' };
+    }
+    try {
+      const authUrl = `http://localhost:${embeddedServerPort}/buero?desktopAuth=${encodeURIComponent(cleanId)}`;
+      await shell.openExternal(authUrl);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Standard-Browser konnte nicht geöffnet werden.',
+      };
+    }
+  });
+
+  ipcMain.handle('abdruck-desktop:focus-window', async () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    return { ok: true };
+  });
 }
 
 function scheduleBackgroundUpdateChecks() {
@@ -664,6 +691,7 @@ if (!singleLock) {
       }
       registerUpdaterIpc();
       const port = await pickServerPort();
+      embeddedServerPort = port;
       serverProcess = startEmbeddedServer(port);
       await waitForHealth(port);
       createMainWindow(port);

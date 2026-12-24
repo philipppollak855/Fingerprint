@@ -9,8 +9,16 @@ interface DeviceLoginGateProps {
 }
 
 export function DeviceLoginGate({ appTarget, children }: DeviceLoginGateProps) {
-  const { user, authReady, isSigningIn, authError, lastSignedInEmail, signInWithGoogle } =
-    useFirebaseAuth();
+  const {
+    user,
+    authReady,
+    isSigningIn,
+    awaitingExternalBrowser,
+    authError,
+    lastSignedInEmail,
+    signInWithGoogle,
+    cancelSignIn,
+  } = useFirebaseAuth();
 
   const [offlineBypass, setOfflineBypass] = useState<boolean>(false);
   const autostart =
@@ -113,8 +121,30 @@ export function DeviceLoginGate({ appTarget, children }: DeviceLoginGateProps) {
             ) : (
               <LogIn className="h-5 w-5" aria-hidden="true" />
             )}
-            <span>{isSigningIn ? 'Anmeldung läuft…' : 'Mit Google anmelden'}</span>
+            <span>
+              {awaitingExternalBrowser
+                ? 'Warte auf Anmeldung im Browser…'
+                : isSigningIn
+                  ? 'Anmeldung läuft…'
+                  : 'Mit Google anmelden'}
+            </span>
           </button>
+
+          {awaitingExternalBrowser && (
+            <div className="flex items-center justify-between gap-3 rounded-2xl border border-[#C6E0CE] bg-[#ECF6EF] px-4 py-3 text-xs leading-relaxed text-[#215134]">
+              <span>
+                Ihr Standard-Browser wurde zur sicheren Google-Anmeldung geöffnet. Bitte dort
+                bestätigen.
+              </span>
+              <button
+                type="button"
+                onClick={cancelSignIn}
+                className="shrink-0 rounded-lg border border-[#A9CFB6] bg-white px-2.5 py-1 font-semibold text-[#1B422A] hover:bg-[#F5FAF7]"
+              >
+                Abbrechen
+              </button>
+            </div>
+          )}
 
           {authError && (
             <div

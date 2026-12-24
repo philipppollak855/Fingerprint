@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowRight, Cloud, Fingerprint, LogOut, Monitor, Smartphone } from 'lucide-react';
 import { DesktopOfficeApp } from './apps/desktop/DesktopOfficeApp';
 import { MobileFieldApp } from './apps/mobile/MobileFieldApp';
+import { DesktopSystemBrowserAuthPage } from './components/DesktopSystemBrowserAuthPage';
 import { DeviceLoginGate } from './components/DeviceLoginGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
@@ -247,7 +248,22 @@ function AppRouter() {
   return <DeviceLoginGate appTarget={activeTarget}>{content}</DeviceLoginGate>;
 }
 
+function readDesktopAuthSessionFromLocation(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = new URLSearchParams(window.location.search).get('desktopAuth')?.trim() ?? '';
+  return /^[a-f0-9]{32,128}$/i.test(raw) ? raw : null;
+}
+
 export default function App() {
+  const desktopAuthSession = readDesktopAuthSessionFromLocation();
+  if (desktopAuthSession) {
+    return (
+      <ErrorBoundary>
+        <DesktopSystemBrowserAuthPage sessionId={desktopAuthSession} />
+      </ErrorBoundary>
+    );
+  }
+
   return (
     <ErrorBoundary>
       <FirebaseAuthProvider>

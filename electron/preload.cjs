@@ -24,4 +24,7 @@ contextBridge.exposeInMainWorld('abdruckDesktopUpdater', {
 contextBridge.exposeInMainWorld('abdruckDesktop', {
   selectArchiveDirectory: (defaultPath) =>
     ipcRenderer.invoke('abdruck-desktop:select-directory', defaultPath || ''),
+  openExternalAuth: (sessionId) =>
+    ipcRenderer.invoke('abdruck-desktop:open-external-auth', sessionId || ''),
+  focusWindow: () => ipcRenderer.invoke('abdruck-desktop:focus-window'),
 });
