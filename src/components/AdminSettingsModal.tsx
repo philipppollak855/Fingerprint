@@ -27,6 +27,7 @@ const PLACEHOLDERS = [
   { token: '{NACHNAME}', label: 'Nachname' },
   { token: '{VORNAME}', label: 'Vorname' },
   { token: '{DATUM}', label: 'Datum (JJJJ-MM-TT)' },
+  { token: '{FALLNR}', label: 'Eindeutige Fallnummer (z. B. FA-2026-001)' },
 ];
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -69,6 +70,7 @@ export function AdminSettingsModal({
     firstName: 'Max',
     lastName: 'Mustermann',
     capturedAt: '2026-12-23',
+    caseNumber: 'FA-2026-001',
   };
 
   async function handleUploadAttachment(files: FileList | null) {
@@ -428,6 +430,14 @@ export function AdminSettingsModal({
                     USB-Stick / {buildUsbFolderName(sampleCase, draft.usbFolderPrefix)} /
                   </p>
                 </div>
+                <p className="border-t border-[#EAE4D8] pt-2.5 text-[11px] leading-relaxed text-[#5F5C55]">
+                  <strong className="font-semibold text-[#233E33]">Schutz bei Namensgleichheit:</strong>{' '}
+                  Jeder Fall erhält automatisch seine eindeutige Fallnummer im Ordnernamen. Existiert
+                  auf dem Laufwerk bereits ein gleichnamiger Ordner eines anderen Falls, wird
+                  automatisch ein eigener Ordner (<span className="font-mono">_2</span>,{' '}
+                  <span className="font-mono">_3</span>, …) angelegt – es wird niemals zusammengefasst
+                  oder überschrieben.
+                </p>
               </div>
             </div>
           )}

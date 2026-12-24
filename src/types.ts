@@ -32,6 +32,17 @@ export interface FingertipMaskRect {
   angleDeg: number;
 }
 
+export interface MemorialCardText {
+  /** Optional header line above the fingerprint (e.g. "In stiller Trauer") */
+  topLine?: string;
+  /** Main title / name (undefined = auto case full name; "" = explicitly hidden) */
+  title?: string;
+  /** Subtitle below the name (e.g. "* 14.03.1942  † 18.12.2026" or "In liebevoller Erinnerung") */
+  subtitle?: string;
+  /** Optional second subtitle / quote / dedication below subtitle (wraps cleanly up to 2 lines) */
+  footerLine?: string;
+}
+
 export interface FingerprintPhoto {
   id: string;
   label: string; // e.g. "Daumen rechts", "Zeigefinger rechts"
@@ -50,6 +61,8 @@ export interface FingerprintPhoto {
   templateId?: StyleTemplateId;
   /** Multiple selected templates to render & export together (1..3) */
   selectedTemplates?: StyleTemplateId[];
+  /** Optional custom text lines for the decorative memorial card */
+  cardText?: MemorialCardText;
   fineTune: FineTuneSettings;
   /** Final rendered output (with fine-tune & template applied) */
   finalPreviewDataUrl?: string;
@@ -143,4 +156,4 @@ export const STYLE_TEMPLATES: TemplateConfig[] = [
   },
 ];
 
-export const DEFAULT_ARCHIVE_SYNTAX = '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}';
+export const DEFAULT_ARCHIVE_SYNTAX = '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}_{FALLNR}';

@@ -15,6 +15,7 @@ import {
 import type { FieldCase, FieldSyncStatus } from '../../field/types';
 import { SYNC_STATUS_META } from '../../field/types';
 import { formatGermanDateTime, formatSortedPersonName } from '../../field/nameParser';
+import { PWAInstallButton } from '../PWAInstallButton';
 
 interface VaultHomeProps {
   cases: FieldCase[];
@@ -132,6 +133,9 @@ export function VaultHome({
                 <span>{cloudSigningIn ? 'Anmelden…' : 'Google-Login'}</span>
               </button>
             )}
+
+            <PWAInstallButton compact className="lg:hidden" />
+            <PWAInstallButton className="hidden lg:inline-flex" />
 
             <button
               type="button"

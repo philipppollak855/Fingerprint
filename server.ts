@@ -269,6 +269,8 @@ async function startServer() {
     const body = req.body as {
       drivePath?: string;
       folderName?: string;
+      caseId?: string;
+      caseNumber?: string;
       files?: WritableFilePayload[];
     };
 
@@ -284,6 +286,8 @@ async function startServer() {
       const result = await writeHandoverToLocalUsb({
         drivePath: body.drivePath,
         folderName: body.folderName,
+        caseId: typeof body.caseId === 'string' ? body.caseId : undefined,
+        caseNumber: typeof body.caseNumber === 'string' ? body.caseNumber : undefined,
         files: body.files,
       });
       res.json({
@@ -305,6 +309,8 @@ async function startServer() {
   app.post('/api/local/write-archive', requireSyncAuth, (req, res) => {
     const body = req.body as {
       segments?: string[];
+      caseId?: string;
+      caseNumber?: string;
       originalFiles?: WritableFilePayload[];
       finishedFiles?: WritableFilePayload[];
     };
@@ -327,6 +333,8 @@ async function startServer() {
       const result = writeCaseToLocalArchive({
         archiveBaseDir: ARCHIVE_BASE_DIR,
         segments: body.segments,
+        caseId: typeof body.caseId === 'string' ? body.caseId : undefined,
+        caseNumber: typeof body.caseNumber === 'string' ? body.caseNumber : undefined,
         originalFiles: Array.isArray(body.originalFiles) ? body.originalFiles : [],
         finishedFiles: Array.isArray(body.finishedFiles) ? body.finishedFiles : [],
       });

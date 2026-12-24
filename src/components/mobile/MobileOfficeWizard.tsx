@@ -26,6 +26,7 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  Type,
   Usb,
   X,
 } from 'lucide-react';
@@ -35,6 +36,7 @@ import type {
   CaseItem,
   FineTuneSettings,
   FingerprintPhoto,
+  MemorialCardText,
   StyleTemplateId,
   ViewerMode,
   WorkflowStep,
@@ -45,6 +47,10 @@ import {
   formatDisplayName,
   formatGermanDate,
 } from '../../utils/caseLogic';
+import {
+  DEFAULT_MEMORIAL_SUBTITLE,
+  MEMORIAL_CARD_SUBTITLE_PRESETS,
+} from '../../utils/cardText';
 import { processFingerprintOutputs } from '../../utils/imageProcessor';
 import {
   ALL_STYLE_TEMPLATE_IDS,
@@ -68,6 +74,7 @@ import {
   writeHandoverToUsb,
 } from '../../services/storageService';
 import { StatusBadge } from '../CaseSidebar';
+import { PWAInstallButton } from '../PWAInstallButton';
 
 type MobileOfficeStep = 0 | 1 | 2 | 3;
 
@@ -160,6 +167,7 @@ export function MobileOfficeWizard({
   const [viewerMode, setViewerMode] = useState<ViewerMode>('result');
   const [splitPos, setSplitPos] = useState(50);
   const [fineTuneSheetOpen, setFineTuneSheetOpen] = useState(false);
+  const [cardTextSheetOpen, setCardTextSheetOpen] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [renderBusy, setRenderBusy] = useState(false);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
@@ -244,6 +252,9 @@ export function MobileOfficeWizard({
   const [localFineTune, setLocalFineTune] = useState<FineTuneSettings>(() =>
     activeProcessPhoto?.fineTune ? { ...activeProcessPhoto.fineTune } : { ...DEFAULT_FINE_TUNE },
   );
+  const [localCardText, setLocalCardText] = useState<MemorialCardText>(() =>
+    activeProcessPhoto?.cardText ? { ...activeProcessPhoto.cardText } : {},
+  );
 
   // Resync local Step 3 controls ONLY when switching to a different photo ID
   const syncedPhotoIdRef = useRef<string | null>(activeProcessPhoto?.id ?? null);
@@ -261,6 +272,9 @@ export function MobileOfficeWizard({
       setLocalFineTune(
         activeProcessPhoto?.fineTune ? { ...activeProcessPhoto.fineTune } : { ...DEFAULT_FINE_TUNE },
       );
+      setLocalCardText(
+        activeProcessPhoto?.cardText ? { ...activeProcessPhoto.cardText } : {},
+      );
     }
   }, [activeProcessPhoto]);
 
@@ -277,7 +291,9 @@ export function MobileOfficeWizard({
     mode: 'ai' | 'local',
     mask = photo.fingertipMask ?? null,
     note?: string,
+    cardTextOverride?: MemorialCardText,
   ) => {
+    const effectiveCardText = cardTextOverride ?? localCardText;
     const job = ++renderJobRef.current;
     setRenderBusy(true);
     try {
@@ -286,6 +302,7 @@ export function MobileOfficeWizard({
         templateId: tpl,
         selectedTemplates: tplList,
         fullName,
+        cardText: effectiveCardText,
         fineTune: tune,
         fingertipMask: mask,
       });
@@ -300,6 +317,7 @@ export function MobileOfficeWizard({
         templateId: tpl,
         selectedTemplates: tplList,
         fineTune: tune,
+        cardText: effectiveCardText,
         finalPreviewDataUrl: bundle.finalPreviewDataUrl,
         exportJpgDataUrl: bundle.exportJpgDataUrl,
         exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
@@ -309,6 +327,54 @@ export function MobileOfficeWizard({
       if (job === renderJobRef.current) setRenderBusy(false);
     }
   };
+
+  function handleMobileCardTextChange(patch: Partial<MemorialCardText>) {
+    if (!activeProcessPhoto) return;
+    const nextCardText: MemorialCardText = { ...localCardText, ...patch };
+    setLocalCardText(nextCardText);
+    const nextTemplates = selectedTemplates.includes('memorial-card')
+      ? selectedTemplates
+      : [...selectedTemplates, 'memorial-card' as StyleTemplateId];
+    setLocalSelectedTemplates(nextTemplates);
+    setLocalPreviewTemplate('memorial-card');
+    setViewerMode('result');
+    onUpdatePhoto(activeProcessPhoto.id, (p) => ({
+      ...p,
+      cardText: nextCardText,
+      templateId: 'memorial-card',
+      selectedTemplates: nextTemplates,
+    }));
+    void renderPhotoOutputs(
+      activeProcessPhoto,
+      'memorial-card',
+      nextTemplates,
+      localFineTune,
+      activeProcessPhoto.processedMode || 'local',
+      activeProcessPhoto.fingertipMask ?? null,
+      undefined,
+      nextCardText,
+    );
+  }
+
+  function handleMobileResetCardText() {
+    if (!activeProcessPhoto) return;
+    const emptyText: MemorialCardText = {};
+    setLocalCardText(emptyText);
+    onUpdatePhoto(activeProcessPhoto.id, (p) => ({
+      ...p,
+      cardText: emptyText,
+    }));
+    void renderPhotoOutputs(
+      activeProcessPhoto,
+      'memorial-card',
+      selectedTemplates,
+      localFineTune,
+      activeProcessPhoto.processedMode || 'local',
+      activeProcessPhoto.fingertipMask ?? null,
+      undefined,
+      emptyText,
+    );
+  }
 
   // Auto-process active photo when entering Step 3
   const autoDoneRef = useRef<Set<string>>(new Set());
@@ -328,6 +394,9 @@ export function MobileOfficeWizard({
       tplList,
       activeProcessPhoto.fineTune,
       'local',
+      activeProcessPhoto.fingertipMask ?? null,
+      undefined,
+      activeProcessPhoto.cardText ?? {},
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, activeProcessPhoto?.id]);
@@ -341,6 +410,7 @@ export function MobileOfficeWizard({
       templateId: previewTemplate,
       selectedTemplates,
       fullName,
+      cardText: localCardText,
       fineTune: localFineTune,
       fingertipMask: activeProcessPhoto.fingertipMask,
     })
@@ -642,6 +712,8 @@ export function MobileOfficeWizard({
               <Smartphone className="h-4 w-4" aria-hidden="true" />
             </button>
           )}
+
+          <PWAInstallButton compact />
 
           <button
             type="button"
@@ -1061,7 +1133,9 @@ export function MobileOfficeWizard({
                 onPointerCancel={() => {
                   draggingSplitRef.current = false;
                 }}
-                className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#F7F5F0] p-2 ${
+                className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-[#F7F5F0] p-2 transition-all ${
+                  cardTextSheetOpen ? 'pb-[228px]' : ''
+                } ${
                   viewerMode === 'split' || viewerMode === 'overlay' ? 'touch-none select-none' : ''
                 }`}
               >
@@ -1210,6 +1284,23 @@ export function MobileOfficeWizard({
                 </div>
 
                 <div className="flex items-center gap-1">
+                  {(previewTemplate === 'memorial-card' ||
+                    selectedTemplates.includes('memorial-card')) && (
+                    <button
+                      type="button"
+                      data-testid="mobile-card-text-btn"
+                      onClick={() => {
+                        setFineTuneSheetOpen(false);
+                        setLocalPreviewTemplate('memorial-card');
+                        setViewerMode('result');
+                        setCardTextSheetOpen(true);
+                      }}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#4A6B5D]/45 bg-[#EDF3F0] px-2 text-[11px] font-semibold text-[#233E33]"
+                    >
+                      <Type className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Text</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={aiBusy}
@@ -1225,7 +1316,10 @@ export function MobileOfficeWizard({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setFineTuneSheetOpen(true)}
+                    onClick={() => {
+                      setCardTextSheetOpen(false);
+                      setFineTuneSheetOpen(true);
+                    }}
                     className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#D8D1C3] bg-[#FAF8F4] px-2 text-[11px] font-semibold text-[#23221F]"
                   >
                     <Sliders className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1596,6 +1690,122 @@ export function MobileOfficeWizard({
                 />
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Live-Preview Memorial Card Text Drawer (keeps card visible above while typing) */}
+      {cardTextSheetOpen && activeProcessPhoto && (
+        <div
+          role="dialog"
+          aria-modal="false"
+          aria-label="Kartentext gestalten"
+          data-testid="mobile-card-text-drawer"
+          className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col justify-end"
+        >
+          <div className="pointer-events-auto w-full rounded-t-3xl border-t border-[#DED8CB] bg-white/97 px-4 pt-3.5 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-12px_32px_rgba(0,0,0,0.14)] backdrop-blur-md space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-[#23221F]">Kartentext gestalten</h3>
+                {renderBusy && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4A6B5D]" aria-hidden="true" />
+                )}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleMobileResetCardText}
+                  className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2 text-[11px] font-medium text-[#5F5C55]"
+                >
+                  <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                  <span>Standard</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="mobile-card-text-done"
+                  onClick={() => setCardTextSheetOpen(false)}
+                  className="h-8 rounded-lg bg-[#4A6B5D] px-3 text-xs font-semibold text-white"
+                >
+                  Fertig
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="block space-y-0.5">
+                <span className="text-[10px] font-semibold text-[#5F5C55]">Kopfzeile oben</span>
+                <input
+                  type="text"
+                  data-testid="mobile-card-text-topline"
+                  value={localCardText.topLine ?? ''}
+                  onChange={(e) => handleMobileCardTextChange({ topLine: e.target.value })}
+                  placeholder="z. B. In stiller Trauer"
+                  maxLength={60}
+                  className="h-8 w-full rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
+                />
+              </label>
+
+              <label className="block space-y-0.5">
+                <span className="text-[10px] font-semibold text-[#5F5C55]">Hauptzeile / Name</span>
+                <input
+                  type="text"
+                  data-testid="mobile-card-text-title"
+                  value={localCardText.title !== undefined ? localCardText.title : fullName}
+                  onChange={(e) => handleMobileCardTextChange({ title: e.target.value })}
+                  placeholder={fullName || 'Name'}
+                  maxLength={70}
+                  className="h-8 w-full rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
+                />
+              </label>
+
+              <label className="block space-y-0.5">
+                <span className="text-[10px] font-semibold text-[#5F5C55]">Unterzeile (z. B. Daten)</span>
+                <input
+                  type="text"
+                  data-testid="mobile-card-text-subtitle"
+                  value={
+                    localCardText.subtitle !== undefined
+                      ? localCardText.subtitle
+                      : DEFAULT_MEMORIAL_SUBTITLE
+                  }
+                  onChange={(e) => handleMobileCardTextChange({ subtitle: e.target.value })}
+                  placeholder="* 12.04.1942  † 18.12.2026"
+                  maxLength={80}
+                  className="h-8 w-full rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
+                />
+              </label>
+
+              <label className="block space-y-0.5">
+                <span className="text-[10px] font-semibold text-[#5F5C55]">2. Unterzeile / Spruch</span>
+                <input
+                  type="text"
+                  data-testid="mobile-card-text-footer"
+                  value={localCardText.footerLine ?? ''}
+                  onChange={(e) => handleMobileCardTextChange({ footerLine: e.target.value })}
+                  placeholder="z. B. Für immer im Herzen"
+                  maxLength={120}
+                  className="h-8 w-full rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:bg-white focus:outline-none"
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {MEMORIAL_CARD_SUBTITLE_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    handleMobileCardTextChange({
+                      subtitle: preset.subtitle,
+                      ...(preset.footerLine !== undefined ? { footerLine: preset.footerLine } : {}),
+                    })
+                  }
+                  className="shrink-0 rounded-lg border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 py-1 text-[11px] font-medium text-[#3E3C37] active:bg-[#EDF3F0]"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       )}

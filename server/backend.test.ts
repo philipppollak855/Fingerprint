@@ -118,12 +118,65 @@ test('writeCaseToLocalArchive writes 01_Original and 02_Fertig strictly inside a
     const res = writeCaseToLocalArchive({
       archiveBaseDir: tmpArchive,
       segments: ['2026', 'Mustermann_Max_2026-12-23'],
+      caseId: 'case-1',
+      caseNumber: 'FA-2026-001',
       originalFiles: [{ filename: 'orig.png', dataUrl: TINY_PNG_DATA_URL }],
       finishedFiles: [{ filename: 'fertig.png', dataUrl: TINY_PNG_DATA_URL }],
     });
     assert.equal(res.fileCount, 2);
     assert.equal(fs.existsSync(path.join(res.archivePath, '01_Original', 'orig.png')), true);
     assert.equal(fs.existsSync(path.join(res.archivePath, '02_Fertig', 'fertig.png')), true);
+  } finally {
+    fs.rmSync(tmpArchive, { recursive: true, force: true });
+  }
+});
+
+test('writeCaseToLocalArchive never merges or overwrites a different case or unmarked legacy folder on collision', () => {
+  const tmpArchive = fs.mkdtempSync(path.join(os.tmpdir(), 'abdruck-archive-collision-'));
+  try {
+    // 1) Pre-existing unmarked legacy folder (e.g. manually created earlier)
+    const legacyDir = path.join(tmpArchive, '2026', 'Gruber_Johann_2026-12-23');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, 'altes_dokument.txt'), 'wichtig');
+
+    // 2) Case A requests the exact same folder -> MUST NOT touch legacy folder, creates _2
+    const resA = writeCaseToLocalArchive({
+      archiveBaseDir: tmpArchive,
+      segments: ['2026', 'Gruber_Johann_2026-12-23'],
+      caseId: 'case-A',
+      caseNumber: 'FA-2026-001',
+      originalFiles: [{ filename: 'a_orig.png', dataUrl: TINY_PNG_DATA_URL }],
+      finishedFiles: [{ filename: 'a_fertig.png', dataUrl: TINY_PNG_DATA_URL }],
+    });
+    assert.equal(path.basename(resA.archivePath), 'Gruber_Johann_2026-12-23_2');
+    assert.equal(fs.existsSync(path.join(legacyDir, 'altes_dokument.txt')), true);
+    assert.equal(fs.existsSync(path.join(legacyDir, '01_Original')), false);
+
+    // 3) Case B (different caseId, identical name & requested path) -> MUST NOT merge into Case A, creates _3
+    const resB = writeCaseToLocalArchive({
+      archiveBaseDir: tmpArchive,
+      segments: ['2026', 'Gruber_Johann_2026-12-23'],
+      caseId: 'case-B',
+      caseNumber: 'FA-2026-001',
+      originalFiles: [{ filename: 'b_orig.png', dataUrl: TINY_PNG_DATA_URL }],
+      finishedFiles: [{ filename: 'b_fertig.png', dataUrl: TINY_PNG_DATA_URL }],
+    });
+    assert.equal(path.basename(resB.archivePath), 'Gruber_Johann_2026-12-23_3');
+    assert.equal(fs.existsSync(path.join(resA.archivePath, '01_Original', 'a_orig.png')), true);
+    assert.equal(fs.existsSync(path.join(resA.archivePath, '01_Original', 'b_orig.png')), false);
+    assert.equal(fs.existsSync(path.join(resB.archivePath, '01_Original', 'b_orig.png')), true);
+
+    // 4) Re-exporting the exact same Case A safely updates Case A's own folder (_2)
+    const resA2 = writeCaseToLocalArchive({
+      archiveBaseDir: tmpArchive,
+      segments: ['2026', 'Gruber_Johann_2026-12-23'],
+      caseId: 'case-A',
+      caseNumber: 'FA-2026-001',
+      originalFiles: [{ filename: 'a_orig.png', dataUrl: TINY_PNG_DATA_URL }],
+      finishedFiles: [{ filename: 'a_fertig_v2.png', dataUrl: TINY_PNG_DATA_URL }],
+    });
+    assert.equal(resA2.archivePath, resA.archivePath);
+    assert.equal(fs.existsSync(path.join(resA.archivePath, '02_Fertig', 'a_fertig_v2.png')), true);
   } finally {
     fs.rmSync(tmpArchive, { recursive: true, force: true });
   }

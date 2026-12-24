@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {
   buildArchivePathSegments,
   buildUsbFolderName,
+  ensureUniqueFilename,
   filterAndSortCases,
   formatArchivePreviewPath,
   formatGermanDate,
   generateNextCaseNumber,
   parseFullName,
+  resolveUniqueFolderName,
   sanitizePathSegment,
   swapNameParts,
 } from './caseLogic';
@@ -141,4 +143,66 @@ test('filterAndSortCases separates archived cases into the archiv tab', () => {
 test('generateNextCaseNumber increments cleanly and formatGermanDate formats DD.MM.YYYY', () => {
   assert.equal(generateNextCaseNumber(sampleCases, 2026), 'FA-2026-004');
   assert.equal(formatGermanDate('2026-12-23'), '23.12.2026');
+});
+
+test('same-name cases on the same day always get separate USB and archive folders even without {FALLNR}', () => {
+  const caseA = {
+    firstName: 'Johann',
+    lastName: 'Gruber',
+    capturedAt: '2026-12-23',
+    caseNumber: 'FA-2026-001',
+  };
+  const caseB = {
+    firstName: 'Johann',
+    lastName: 'Gruber',
+    capturedAt: '2026-12-23',
+    caseNumber: 'FA-2026-002',
+  };
+
+  // USB folder includes unique case number
+  const usbA = buildUsbFolderName(caseA);
+  const usbB = buildUsbFolderName(caseB);
+  assert.equal(usbA, 'Fingerabdruck_Gruber_Johann_FA-2026-001');
+  assert.equal(usbB, 'Fingerabdruck_Gruber_Johann_FA-2026-002');
+  assert.notEqual(usbA, usbB);
+
+  // Archive path with explicit {FALLNR}
+  const archExplicitA = buildArchivePathSegments(
+    '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}_{FALLNR}',
+    caseA,
+  );
+  const archExplicitB = buildArchivePathSegments(
+    '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}_{FALLNR}',
+    caseB,
+  );
+  assert.deepEqual(archExplicitA, ['2026', 'Gruber_Johann_2026-12-23_FA-2026-001']);
+  assert.deepEqual(archExplicitB, ['2026', 'Gruber_Johann_2026-12-23_FA-2026-002']);
+
+  // Legacy admin syntax WITHOUT {FALLNR} still auto-appends caseNumber to prevent collision
+  const archLegacyA = buildArchivePathSegments('{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}', caseA);
+  const archLegacyB = buildArchivePathSegments('{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}', caseB);
+  assert.deepEqual(archLegacyA, ['2026', 'Gruber_Johann_2026-12-23_FA-2026-001']);
+  assert.deepEqual(archLegacyB, ['2026', 'Gruber_Johann_2026-12-23_FA-2026-002']);
+});
+
+test('ensureUniqueFilename and resolveUniqueFolderName prevent any silent overwrite', () => {
+  const used = new Set<string>();
+  assert.equal(
+    ensureUniqueFilename('Gruber_Johann_Daumen_Klassisch.jpg', used),
+    'Gruber_Johann_Daumen_Klassisch.jpg',
+  );
+  assert.equal(
+    ensureUniqueFilename('Gruber_Johann_Daumen_Klassisch.jpg', used),
+    'Gruber_Johann_Daumen_Klassisch_2.jpg',
+  );
+  assert.equal(
+    ensureUniqueFilename('gruber_johann_daumen_klassisch.jpg', used),
+    'gruber_johann_daumen_klassisch_3.jpg',
+  );
+
+  const occupied = new Set(['Gruber_Johann', 'Gruber_Johann_2']);
+  assert.equal(
+    resolveUniqueFolderName('Gruber_Johann', (c) => occupied.has(c)),
+    'Gruber_Johann_3',
+  );
 });

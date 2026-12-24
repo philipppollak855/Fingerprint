@@ -60,6 +60,7 @@ export function mergeCloudCasePhotosPreservingLocal({
         localP.selectedTemplates && localP.selectedTemplates.length > 0
           ? localP.selectedTemplates
           : cloudP.selectedTemplates,
+      cardText: localP.cardText ?? cloudP.cardText,
       fineTune: keepLocalEdits ? localP.fineTune : cloudP.fineTune,
       fingertipMask: keepLocalEdits
         ? (localP.fingertipMask ?? cloudP.fingertipMask)

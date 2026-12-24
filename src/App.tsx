@@ -4,6 +4,7 @@ import { DesktopOfficeApp } from './apps/desktop/DesktopOfficeApp';
 import { MobileFieldApp } from './apps/mobile/MobileFieldApp';
 import { DeviceLoginGate } from './components/DeviceLoginGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { FirebaseAuthProvider, useFirebaseAuth } from './context/FirebaseAuthContext';
 
 type AppRoute = 'home' | 'buero' | 'mobil';
@@ -110,25 +111,28 @@ function AppRouter() {
             </div>
           </div>
 
-          {user?.email && (
-            <div className="flex items-center gap-2 shrink-0">
-              <span
-                title={`Angemeldet als ${user.email}`}
-                className="hidden items-center gap-1.5 rounded-xl border border-[#C0E0CB] bg-[#E9F4ED] px-3 py-1.5 text-xs font-medium text-[#215C38] sm:inline-flex"
-              >
-                <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="max-w-[200px] truncate">{user.email}</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => void signOutUser()}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#DDD7CA] bg-[#FAF8F4] px-3 text-xs font-medium text-[#4D4A44] transition-colors hover:bg-[#EFEBE2]"
-              >
-                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Abmelden</span>
-              </button>
-            </div>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            {user?.email && (
+              <>
+                <span
+                  title={`Angemeldet als ${user.email}`}
+                  className="hidden items-center gap-1.5 rounded-xl border border-[#C0E0CB] bg-[#E9F4ED] px-3 py-1.5 text-xs font-medium text-[#215C38] sm:inline-flex"
+                >
+                  <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span className="max-w-[200px] truncate">{user.email}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void signOutUser()}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-[#DDD7CA] bg-[#FAF8F4] px-3 text-xs font-medium text-[#4D4A44] transition-colors hover:bg-[#EFEBE2]"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Abmelden</span>
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </header>
 
@@ -248,6 +252,7 @@ export default function App() {
     <ErrorBoundary>
       <FirebaseAuthProvider>
         <AppRouter />
+        <OfflineIndicator />
       </FirebaseAuthProvider>
     </ErrorBoundary>
   );

@@ -69,6 +69,7 @@ import { StepHandover } from '../../components/StepHandover';
 import { NewCaseModal } from '../../components/NewCaseModal';
 import { AdminSettingsModal } from '../../components/AdminSettingsModal';
 import { MobileOfficeWizard } from '../../components/mobile/MobileOfficeWizard';
+import { PWAInstallButton } from '../../components/PWAInstallButton';
 
 interface DesktopOfficeAppProps {
   onOpenMobileApp?: () => void;
@@ -1046,6 +1047,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                 />
                 <span>Prüfen</span>
               </button>
+
+              <PWAInstallButton />
 
               {onOpenMobileApp && (
                 <button

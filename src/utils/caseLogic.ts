@@ -86,24 +86,32 @@ export function sanitizePathSegment(value: string): string {
 }
 
 export function buildUsbFolderName(
-  caseItem: Pick<CaseItem, 'firstName' | 'lastName'>,
+  caseItem: Pick<CaseItem, 'firstName' | 'lastName'> & { caseNumber?: string },
   prefix = 'Fingerabdruck',
 ): string {
   const safePrefix = sanitizePathSegment(prefix);
   const safeLast = sanitizePathSegment(caseItem.lastName);
   const safeFirst = sanitizePathSegment(caseItem.firstName);
-  const parts = [safePrefix, safeLast, safeFirst].filter(Boolean);
+  const safeCaseNum = caseItem.caseNumber?.trim()
+    ? sanitizePathSegment(caseItem.caseNumber)
+    : '';
+  const parts = [safePrefix, safeLast, safeFirst, safeCaseNum].filter(Boolean);
   return parts.join('_');
 }
 
 /**
  * Evaluates an archive folder syntax string with placeholders:
- * {JAHR}, {NACHNAME}, {VORNAME}, {DATUM}
+ * {JAHR}, {NACHNAME}, {VORNAME}, {DATUM}, {FALLNR}
  * Returns clean folder segments without leading/trailing slashes.
+ *
+ * Duplicate-name protection: whenever `caseNumber` is present and the configured syntax
+ * does not already include `{FALLNR}`, the sanitized `caseNumber` is automatically appended
+ * to the final folder segment so two different cases with identical names (even on the same
+ * day) can NEVER merge into or overwrite the same archive folder.
  */
 export function buildArchivePathSegments(
   syntax: string,
-  caseItem: Pick<CaseItem, 'firstName' | 'lastName' | 'capturedAt'>,
+  caseItem: Pick<CaseItem, 'firstName' | 'lastName' | 'capturedAt'> & { caseNumber?: string },
   referenceDateIso?: string,
 ): string[] {
   const isoDate = (referenceDateIso || caseItem.capturedAt || new Date().toISOString().slice(0, 10)).slice(
@@ -113,14 +121,19 @@ export function buildArchivePathSegments(
   const year = isoDate.slice(0, 4) || String(new Date().getFullYear());
   const safeLast = sanitizePathSegment(caseItem.lastName);
   const safeFirst = sanitizePathSegment(caseItem.firstName);
+  const safeCaseNum = caseItem.caseNumber?.trim()
+    ? sanitizePathSegment(caseItem.caseNumber)
+    : '';
 
-  const effectiveSyntax = (syntax || '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}').trim();
+  const effectiveSyntax = (syntax || '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}_{FALLNR}').trim();
+  const hasExplicitCaseNumPlaceholder = /\{FALLNR\}/.test(effectiveSyntax);
 
   const replaced = effectiveSyntax
     .replace(/\{JAHR\}/g, year)
     .replace(/\{NACHNAME\}/g, safeLast)
     .replace(/\{VORNAME\}/g, safeFirst)
-    .replace(/\{DATUM\}/g, isoDate);
+    .replace(/\{DATUM\}/g, isoDate)
+    .replace(/\{FALLNR\}/g, safeCaseNum || 'Fall');
 
   const segments = replaced
     .split(/[/\\]+/)
@@ -128,18 +141,81 @@ export function buildArchivePathSegments(
     .filter((seg) => seg && seg !== 'Unbenannt');
 
   if (segments.length === 0) {
-    return [year, `${safeLast}_${safeFirst}_${isoDate}`];
+    const fallbackLeaf = safeCaseNum
+      ? `${safeLast}_${safeFirst}_${isoDate}_${safeCaseNum}`
+      : `${safeLast}_${safeFirst}_${isoDate}`;
+    return [year, fallbackLeaf];
   }
+
+  // Guarantee unique per-case leaf folder even if admin syntax omitted {FALLNR}
+  if (safeCaseNum && !hasExplicitCaseNumPlaceholder) {
+    const lastIdx = segments.length - 1;
+    const lowerLeaf = segments[lastIdx].toLowerCase();
+    const lowerCaseNum = safeCaseNum.toLowerCase();
+    if (!lowerLeaf.includes(lowerCaseNum)) {
+      segments[lastIdx] = `${segments[lastIdx]}_${safeCaseNum}`;
+    }
+  }
+
   return segments;
 }
 
 export function formatArchivePreviewPath(
   syntax: string,
-  caseItem: Pick<CaseItem, 'firstName' | 'lastName' | 'capturedAt'>,
+  caseItem: Pick<CaseItem, 'firstName' | 'lastName' | 'capturedAt'> & { caseNumber?: string },
   referenceDateIso?: string,
 ): string {
   const segments = buildArchivePathSegments(syntax, caseItem, referenceDateIso);
   return `[Archiv-Laufwerk] / ${segments.join(' / ')} /`;
+}
+
+/**
+ * Ensures unique filenames within a single folder (case-insensitive for Windows/macOS compatibility)
+ * by appending `_2`, `_3`, ... before the file extension if two photos share the same label.
+ */
+export function ensureUniqueFilename(filename: string, usedLowerNames: Set<string>): string {
+  const lower = filename.toLowerCase();
+  if (!usedLowerNames.has(lower)) {
+    usedLowerNames.add(lower);
+    return filename;
+  }
+  const dotIdx = filename.lastIndexOf('.');
+  const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+  const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+
+  let counter = 2;
+  while (counter < 10_000) {
+    const candidate = `${stem}_${counter}${ext}`;
+    const candidateLower = candidate.toLowerCase();
+    if (!usedLowerNames.has(candidateLower)) {
+      usedLowerNames.add(candidateLower);
+      return candidate;
+    }
+    counter++;
+  }
+  const fallback = `${stem}_${Date.now()}${ext}`;
+  usedLowerNames.add(fallback.toLowerCase());
+  return fallback;
+}
+
+/**
+ * Given a desired folder name and a synchronous check of whether a candidate is occupied
+ * by a different case/foreign folder, returns the first free folder name (`base`, `base_2`, `base_3`, ...).
+ */
+export function resolveUniqueFolderName(
+  baseName: string,
+  isOccupiedByOtherCase: (candidate: string) => boolean,
+): string {
+  if (!isOccupiedByOtherCase(baseName)) {
+    return baseName;
+  }
+  for (let suffix = 2; suffix < 10_000; suffix++) {
+    const candidate = `${baseName}_${suffix}`;
+    if (!isOccupiedByOtherCase(candidate)) {
+      return candidate;
+    }
+  }
+  return `${baseName}_${Date.now()}`;
 }
 
 export function formatDisplayName(caseItem: Pick<CaseItem, 'firstName' | 'lastName'>): string {

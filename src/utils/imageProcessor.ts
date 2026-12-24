@@ -1,4 +1,14 @@
-import type { FineTuneSettings, FingertipMaskRect, StyleTemplateId } from '../types';
+import type {
+  FineTuneSettings,
+  FingertipMaskRect,
+  MemorialCardText,
+  StyleTemplateId,
+} from '../types';
+import {
+  computeMemorialCardLayout,
+  resolveEffectiveCardText,
+  wrapCardLines,
+} from './cardText';
 import {
   computeForensicRidgeField,
   renderAlphaFromRidgeField,
@@ -162,16 +172,38 @@ function cropToOpaqueBounds(
   return cropped;
 }
 
+function drawFittedCenteredText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  fontBuilder: (sizePx: number) => string,
+  startSize: number,
+  minSize: number,
+) {
+  let size = startSize;
+  while (size > minSize) {
+    ctx.font = fontBuilder(size);
+    if (ctx.measureText(text).width <= maxWidth) break;
+    size -= 2;
+  }
+  ctx.font = fontBuilder(size);
+  ctx.fillText(text, x, y);
+}
+
 /**
  * Renders the "Edle Erinnerungskarte" print-ready luxury stationery layout (1080×1440, 3:4):
  * warm handmade cotton-paper backdrop, architectural champagne-gold double hairline frame
- * with subtle corner filigree brackets, soft luminous ivory medallion halo, centered deep
- * warm-anthracite fingerprint, delicate diamond ornament divider, and refined serif typography.
+ * with subtle corner filigree brackets, optional header line, soft luminous ivory medallion halo,
+ * centered deep warm-anthracite fingerprint, delicate diamond ornament divider, and freely
+ * customizable serif & small-caps typography (title, subtitle / dates, and optional quote/footer).
  */
 function renderMemorialCardCanvas(
   transparentRidgeCanvas: HTMLCanvasElement,
   alpha: Uint8ClampedArray,
   fullName: string,
+  cardText?: MemorialCardText,
 ): HTMLCanvasElement {
   const cardW = 1080;
   const cardH = 1440;
@@ -179,6 +211,22 @@ function renderMemorialCardCanvas(
   canvas.width = cardW;
   canvas.height = cardH;
   const ctx = canvas.getContext('2d')!;
+
+  const resolved = resolveEffectiveCardText(cardText, fullName);
+  const maxTextW = cardW - 216;
+
+  // Pre-wrap optional 2nd subtitle / quote so vertical layout centers every active zone cleanly
+  ctx.font = 'italic 400 27px "Cormorant Garamond", Georgia, serif';
+  const footerLines = resolved.footerLine
+    ? wrapCardLines(resolved.footerLine, maxTextW, (s) => ctx.measureText(s).width, 2)
+    : [];
+
+  const layout = computeMemorialCardLayout({
+    hasTopLine: Boolean(resolved.topLine),
+    hasTitle: Boolean(resolved.title),
+    hasSubtitle: Boolean(resolved.subtitle),
+    footerLineCount: footerLines.length,
+  });
 
   // 1. Warm handmade cotton-paper gradient
   const bgGrad = ctx.createLinearGradient(0, 0, 0, cardH);
@@ -231,36 +279,54 @@ function renderMemorialCardCanvas(
     ctx.fill();
   }
 
-  // 3. Soft luminous ivory medallion halo framing the fingerprint centerpiece
   const centerX = cardW / 2;
-  const printCenterY = 595;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  // Optional header line above the fingerprint medallion
+  if (resolved.topLine && layout.topLineY !== null) {
+    ctx.fillStyle = '#857966';
+    drawFittedCenteredText(
+      ctx,
+      resolved.topLine.toUpperCase().split('').join(' '),
+      centerX,
+      layout.topLineY,
+      maxTextW,
+      (s) => `500 ${s}px "DM Sans", sans-serif`,
+      18,
+      12,
+    );
+  }
+
+  // 3. Soft luminous ivory medallion halo framing the fingerprint centerpiece
+  const { printCenterY, haloRx, haloRy, maxPrintRatio } = layout;
   const haloGrad = ctx.createRadialGradient(
     centerX,
     printCenterY,
     40,
     centerX,
     printCenterY,
-    375,
+    Math.max(haloRx, haloRy) * 0.92,
   );
   haloGrad.addColorStop(0, 'rgba(255, 255, 255, 0.88)');
   haloGrad.addColorStop(0.68, 'rgba(255, 253, 248, 0.48)');
   haloGrad.addColorStop(1, 'rgba(255, 253, 248, 0)');
   ctx.fillStyle = haloGrad;
   ctx.beginPath();
-  ctx.ellipse(centerX, printCenterY, 330, 415, 0, 0, Math.PI * 2);
+  ctx.ellipse(centerX, printCenterY, haloRx, haloRy, 0, 0, Math.PI * 2);
   ctx.fill();
 
   // Delicate ultra-fine oval medallion hairline around the print area
   ctx.strokeStyle = 'rgba(184, 154, 100, 0.24)';
   ctx.lineWidth = 1.2;
   ctx.beginPath();
-  ctx.ellipse(centerX, printCenterY, 305, 392, 0, 0, Math.PI * 2);
+  ctx.ellipse(centerX, printCenterY, Math.round(haloRx * 0.92), Math.round(haloRy * 0.94), 0, 0, Math.PI * 2);
   ctx.stroke();
 
   // 4. Centered crisp warm-anthracite fingerprint with generous museum margins
   const trimmedPrint = cropToOpaqueBounds(transparentRidgeCanvas, alpha);
-  const maxPrintW = cardW * 0.46;
-  const maxPrintH = cardH * 0.46;
+  const maxPrintW = cardW * maxPrintRatio;
+  const maxPrintH = cardH * maxPrintRatio;
   const scale = Math.min(
     maxPrintW / trimmedPrint.width,
     maxPrintH / trimmedPrint.height,
@@ -274,43 +340,87 @@ function renderMemorialCardCanvas(
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(trimmedPrint, drawX, drawY, drawW, drawH);
 
-  // 5. Refined gold ornament divider (tapered hairlines + tiny central diamond)
-  const divY = 1072;
-  ctx.strokeStyle = 'rgba(176, 144, 88, 0.58)';
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  ctx.moveTo(centerX - 132, divY);
-  ctx.lineTo(centerX - 16, divY);
-  ctx.moveTo(centerX + 16, divY);
-  ctx.lineTo(centerX + 132, divY);
-  ctx.stroke();
+  // 5. Refined gold ornament divider (shown whenever any bottom text is active)
+  if (layout.dividerY !== null) {
+    const divY = layout.dividerY;
+    ctx.strokeStyle = 'rgba(176, 144, 88, 0.58)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(centerX - 132, divY);
+    ctx.lineTo(centerX - 16, divY);
+    ctx.moveTo(centerX + 16, divY);
+    ctx.lineTo(centerX + 132, divY);
+    ctx.stroke();
 
-  ctx.fillStyle = '#B09058';
-  ctx.save();
-  ctx.translate(centerX, divY);
-  ctx.rotate(Math.PI / 4);
-  ctx.fillRect(-4, -4, 8, 8);
-  ctx.restore();
-
-  // 6. Dignified serif name (auto-fits gracefully if name is long)
-  const displayName = fullName.trim() || 'Persönliche Erinnerung';
-  ctx.fillStyle = '#252320';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  let fontSize = 58;
-  const maxTextW = cardW - 220;
-  while (fontSize > 34) {
-    ctx.font = `500 ${fontSize}px "Cormorant Garamond", Georgia, serif`;
-    if (ctx.measureText(displayName).width <= maxTextW) break;
-    fontSize -= 2;
+    ctx.fillStyle = '#B09058';
+    ctx.save();
+    ctx.translate(centerX, divY);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillRect(-4, -4, 8, 8);
+    ctx.restore();
   }
-  ctx.fillText(displayName, centerX, 1166);
 
-  // 7. Quiet tracked small-caps memorial subtitle
-  ctx.fillStyle = '#857966';
-  ctx.font = '500 18px "DM Sans", sans-serif';
-  const subtitle = 'I N   L I E B E V O L L E R   E R I N N E R U N G';
-  ctx.fillText(subtitle, centerX, 1236);
+  // 6. Dignified main title / name
+  if (resolved.title && layout.titleY !== null) {
+    ctx.fillStyle = '#252320';
+    drawFittedCenteredText(
+      ctx,
+      resolved.title,
+      centerX,
+      layout.titleY,
+      maxTextW,
+      (s) => `500 ${s}px "Cormorant Garamond", Georgia, serif`,
+      58,
+      32,
+    );
+  }
+
+  // 7. Custom subtitle (supports dates like "* 14.03.1942 † 18.12.2026" or memorial phrases)
+  if (resolved.subtitle && layout.subtitleY !== null) {
+    const isShortTrackedPhrase =
+      resolved.subtitle.length <= 30 && !/[0-9*†+]/.test(resolved.subtitle);
+    ctx.fillStyle = '#7C705D';
+    if (isShortTrackedPhrase) {
+      drawFittedCenteredText(
+        ctx,
+        resolved.subtitle.toUpperCase().split('').join(' '),
+        centerX,
+        layout.subtitleY,
+        maxTextW,
+        (s) => `500 ${s}px "DM Sans", sans-serif`,
+        18,
+        12,
+      );
+    } else {
+      drawFittedCenteredText(
+        ctx,
+        resolved.subtitle,
+        centerX,
+        layout.subtitleY,
+        maxTextW,
+        (s) => `500 ${s}px "Cormorant Garamond", Georgia, serif`,
+        32,
+        20,
+      );
+    }
+  }
+
+  // 8. Optional 2nd subtitle / memorial quote (1–2 gracefully wrapped italic serif lines)
+  if (footerLines.length > 0 && layout.footerStartY !== null) {
+    ctx.fillStyle = '#6E6454';
+    footerLines.forEach((line, idx) => {
+      drawFittedCenteredText(
+        ctx,
+        line,
+        centerX,
+        layout.footerStartY! + idx * layout.footerLineStep,
+        maxTextW,
+        (s) => `italic 400 ${s}px "Cormorant Garamond", Georgia, serif`,
+        27,
+        18,
+      );
+    });
+  }
 
   return canvas;
 }
@@ -327,13 +437,21 @@ export async function processFingerprintOutputs(params: {
   templateId: StyleTemplateId;
   selectedTemplates?: StyleTemplateId[];
   fullName: string;
+  cardText?: MemorialCardText;
   fineTune: FineTuneSettings;
   fingertipMask?: FingertipMaskRect | null;
   /** @deprecated kept for backwards signature compatibility */
   isAlreadyCleanedByAi?: boolean;
 }): Promise<ProcessedOutputBundle> {
-  const { sourceDataUrl, templateId, selectedTemplates, fullName, fineTune, fingertipMask } =
-    params;
+  const {
+    sourceDataUrl,
+    templateId,
+    selectedTemplates,
+    fullName,
+    cardText,
+    fineTune,
+    fingertipMask,
+  } = params;
 
   const needsMemorialCard =
     templateId === 'memorial-card' ||
@@ -367,7 +485,12 @@ export async function processFingerprintOutputs(params: {
   let exportCardPngDataUrl: string | undefined;
   if (needsMemorialCard) {
     const softCharcoalTransparent = renderSolidCanvas(width, height, alpha, [34, 32, 29], null);
-    const cardCanvas = renderMemorialCardCanvas(softCharcoalTransparent, alpha, fullName);
+    const cardCanvas = renderMemorialCardCanvas(
+      softCharcoalTransparent,
+      alpha,
+      fullName,
+      cardText,
+    );
     exportCardPngDataUrl = cardCanvas.toDataURL('image/png');
   }
 

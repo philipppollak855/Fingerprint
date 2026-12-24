@@ -9,6 +9,7 @@ import type {
 import {
   buildArchivePathSegments,
   buildUsbFolderName,
+  ensureUniqueFilename,
   sanitizePathSegment,
 } from '../utils/caseLogic';
 import { getPhotoSelectedTemplates } from '../utils/templateSelection';
@@ -59,6 +60,7 @@ interface DirectoryHandleLike {
     name: string,
     options?: { create?: boolean },
   ): Promise<{
+    getFile?: () => Promise<File>;
     createWritable(): Promise<{
       write(data: Blob | Uint8Array | string): Promise<void>;
       close(): Promise<void>;
@@ -223,6 +225,8 @@ export function collectCaseExportFiles(
   const safeBase = `${sanitizePathSegment(caseItem.lastName)}_${sanitizePathSegment(caseItem.firstName)}`;
   const allFinished: GeneratedExportFile[] = [];
   const originalFiles: GeneratedExportFile[] = [];
+  const usedFinishedNames = new Set<string>();
+  const usedOriginalNames = new Set<string>();
 
   const targetPhotos: FingerprintPhoto[] = caseItem.photos.filter(
     (p) => p.selectedForProcessing || p.finalPreviewDataUrl,
@@ -239,7 +243,7 @@ export function collectCaseExportFiles(
       id: `${photo.id}::original`,
       photoId: photo.id,
       photoLabel: photo.label,
-      filename: `${safeBase}_${fingerSeg}_Original.jpg`,
+      filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Original.jpg`, usedOriginalNames),
       dataUrl: photo.originalDataUrl,
       description: `Originalaufnahme (${photo.label})`,
     });
@@ -257,7 +261,7 @@ export function collectCaseExportFiles(
         photoLabel: photo.label,
         templateId: 'classic-white',
         templateTitle: 'Klassisch Reinweiß',
-        filename: `${safeBase}_${fingerSeg}_Klassisch.jpg`,
+        filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Klassisch.jpg`, usedFinishedNames),
         dataUrl: photo.exportJpgDataUrl,
         description: `Klassisch Reinweiß – Bilddatei (${photo.label})`,
       });
@@ -270,7 +274,10 @@ export function collectCaseExportFiles(
         photoLabel: photo.label,
         templateId: 'engraving-transparent',
         templateTitle: 'Gravur & Schmuck (Transparent)',
-        filename: `${safeBase}_${fingerSeg}_Gravur_Transparent.png`,
+        filename: ensureUniqueFilename(
+          `${safeBase}_${fingerSeg}_Gravur_Transparent.png`,
+          usedFinishedNames,
+        ),
         dataUrl: photo.exportTransparentPngDataUrl,
         description: `Freigestellt ohne Hintergrund für Schmuck & Gravur (${photo.label})`,
       });
@@ -283,7 +290,10 @@ export function collectCaseExportFiles(
         photoLabel: photo.label,
         templateId: 'memorial-card',
         templateTitle: 'Edle Erinnerungskarte',
-        filename: `${safeBase}_${fingerSeg}_Erinnerungskarte.png`,
+        filename: ensureUniqueFilename(
+          `${safeBase}_${fingerSeg}_Erinnerungskarte.png`,
+          usedFinishedNames,
+        ),
         dataUrl: photo.exportCardPngDataUrl,
         description: `Edle Erinnerungskarte druckfertig (${photo.label})`,
       });
@@ -298,7 +308,7 @@ export function collectCaseExportFiles(
         id: `${photo.id}::original`,
         photoId: photo.id,
         photoLabel: photo.label,
-        filename: `${safeBase}_${fingerSeg}_Original.jpg`,
+        filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Original.jpg`, usedOriginalNames),
         dataUrl: photo.originalDataUrl,
         description: `Weitere Originalaufnahme (${photo.label})`,
       });
@@ -332,15 +342,78 @@ export function selectExportFilesForHandover(
   return [...finishedFiles, ...matchingOriginals];
 }
 
+const BROWSER_CASE_MARKER = '.abdruck-fall.json';
+
 async function writeFileToDir(
   dirHandle: DirectoryHandleLike,
   filename: string,
-  blob: Blob,
+  blob: Blob | string,
 ): Promise<void> {
   const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
   const writable = await fileHandle.createWritable();
   await writable.write(blob);
   await writable.close();
+}
+
+/**
+ * Resolves a non-colliding child directory via the Browser File System Access API.
+ * Never merges or overwrites an existing folder belonging to a different case or an unmarked legacy folder.
+ */
+async function resolveNonCollidingBrowserDir(
+  parentDir: DirectoryHandleLike,
+  desiredName: string,
+  caseId: string,
+  caseNumber?: string,
+): Promise<{ dir: DirectoryHandleLike; folderName: string }> {
+  const normalizedCaseId = caseId.trim();
+  const markerContent = JSON.stringify(
+    {
+      caseId: normalizedCaseId,
+      caseNumber: caseNumber?.trim() || undefined,
+      updatedAt: new Date().toISOString(),
+    },
+    null,
+    2,
+  );
+
+  for (let attempt = 1; attempt < 10_000; attempt++) {
+    const candidate = attempt === 1 ? desiredName : `${desiredName}_${attempt}`;
+    let existingDir: DirectoryHandleLike | null = null;
+    try {
+      existingDir = await parentDir.getDirectoryHandle(candidate, { create: false });
+    } catch {
+      existingDir = null;
+    }
+
+    if (!existingDir) {
+      const created = await parentDir.getDirectoryHandle(candidate, { create: true });
+      if (normalizedCaseId) {
+        await writeFileToDir(created, BROWSER_CASE_MARKER, markerContent).catch(() => {});
+      }
+      return { dir: created, folderName: candidate };
+    }
+
+    // Existing folder found: only reuse if its marker explicitly matches the exact same caseId
+    if (normalizedCaseId) {
+      try {
+        const markerHandle = await existingDir.getFileHandle(BROWSER_CASE_MARKER, { create: false });
+        if (typeof markerHandle.getFile === 'function') {
+          const markerFile = await markerHandle.getFile();
+          const parsed = JSON.parse(await markerFile.text()) as { caseId?: string };
+          if (parsed?.caseId === normalizedCaseId) {
+            await writeFileToDir(existingDir, BROWSER_CASE_MARKER, markerContent).catch(() => {});
+            return { dir: existingDir, folderName: candidate };
+          }
+        }
+      } catch {
+        // No marker or unreadable -> treat as foreign folder and advance to _2, _3, ...
+      }
+    }
+  }
+
+  const fallbackName = `${desiredName}_${Date.now()}`;
+  const created = await parentDir.getDirectoryHandle(fallbackName, { create: true });
+  return { dir: created, folderName: fallbackName };
 }
 
 export interface FilesystemActionResult {
@@ -352,7 +425,8 @@ export interface FilesystemActionResult {
 }
 
 /**
- * Opens OS directory picker for the USB stick, creates "Fingerabdruck_Nachname_Vorname",
+ * Opens OS directory picker for the USB stick, creates a unique case folder
+ * (e.g. "Fingerabdruck_Nachname_Vorname_FA-2026-001", auto-suffixed _2/_3 on any disk collision),
  * and writes all finished fingerprint files plus selected standard PDF attachments.
  */
 export async function writeHandoverToUsb(params: {
@@ -376,8 +450,13 @@ export async function writeHandoverToUsb(params: {
       mode: 'readwrite',
     });
 
-    const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
-    const targetDir = await rootHandle.getDirectoryHandle(folderName, { create: true });
+    const desiredFolderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
+    const { dir: targetDir, folderName } = await resolveNonCollidingBrowserDir(
+      rootHandle,
+      desiredFolderName,
+      params.caseItem.id,
+      params.caseItem.caseNumber,
+    );
 
     const handoverFiles = selectExportFilesForHandover(
       params.caseItem,
@@ -415,8 +494,8 @@ export async function writeHandoverToUsb(params: {
 
 /**
  * Opens OS directory picker for the company archive drive, creates the configured
- * folder hierarchy (e.g. 2026/Mustermann_Max_2026-12-23/) with 01_Original and 02_Fertig,
- * and saves all original & processed files neatly.
+ * unique folder hierarchy (e.g. 2026/Mustermann_Max_2026-12-23_FA-2026-001/) with 01_Original
+ * and 02_Fertig, and never overwrites or merges a different case's existing folder.
  */
 export async function writeArchiveToDrive(params: {
   caseItem: CaseItem;
@@ -438,13 +517,23 @@ export async function writeArchiveToDrive(params: {
     });
 
     const segments = buildArchivePathSegments(params.settings.archivePathSyntax, params.caseItem);
-    let currentDir = rootHandle;
-    for (const segment of segments) {
-      currentDir = await currentDir.getDirectoryHandle(segment, { create: true });
+    const parentSegments = segments.slice(0, -1);
+    const leafSegment = segments[segments.length - 1];
+
+    let parentDir = rootHandle;
+    for (const segment of parentSegments) {
+      parentDir = await parentDir.getDirectoryHandle(segment, { create: true });
     }
 
-    const origDir = await currentDir.getDirectoryHandle('01_Original', { create: true });
-    const doneDir = await currentDir.getDirectoryHandle('02_Fertig', { create: true });
+    const { dir: caseDir, folderName: resolvedLeaf } = await resolveNonCollidingBrowserDir(
+      parentDir,
+      leafSegment,
+      params.caseItem.id,
+      params.caseItem.caseNumber,
+    );
+
+    const origDir = await caseDir.getDirectoryHandle('01_Original', { create: true });
+    const doneDir = await caseDir.getDirectoryHandle('02_Fertig', { create: true });
 
     const { originalFiles, finishedFiles } = collectCaseExportFiles(
       params.caseItem,
@@ -462,9 +551,10 @@ export async function writeArchiveToDrive(params: {
       written++;
     }
 
+    const finalSegments = [...parentSegments, resolvedLeaf];
     return {
       ok: true,
-      folderName: `${rootHandle.name}/${segments.join('/')}`,
+      folderName: `${rootHandle.name}/${finalSegments.join('/')}`,
       fileCount: written,
     };
   } catch (err) {
@@ -697,6 +787,8 @@ export async function writeHandoverToLocalBackendUsb(params: {
       body: JSON.stringify({
         drivePath: params.drivePath,
         folderName,
+        caseId: params.caseItem.id,
+        caseNumber: params.caseItem.caseNumber,
         files,
       }),
     });
@@ -746,6 +838,8 @@ export async function writeArchiveToLocalBackend(params: {
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         segments,
+        caseId: params.caseItem.id,
+        caseNumber: params.caseItem.caseNumber,
         originalFiles: originalFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
         finishedFiles: finishedFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),
       }),

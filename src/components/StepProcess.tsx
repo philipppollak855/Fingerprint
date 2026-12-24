@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Sliders,
   Sparkles,
+  Type,
 } from 'lucide-react';
 import type {
   AdminSettings,
@@ -18,6 +19,7 @@ import type {
   FineTuneSettings,
   FingerprintPhoto,
   FingertipMaskRect,
+  MemorialCardText,
   StyleTemplateId,
   ViewerMode,
 } from '../types';
@@ -32,6 +34,10 @@ import {
   toggleTemplateSelection,
 } from '../utils/templateSelection';
 import { resolveActiveWorkingPhotoId } from '../utils/photoSelection';
+import {
+  DEFAULT_MEMORIAL_SUBTITLE,
+  MEMORIAL_CARD_SUBTITLE_PRESETS,
+} from '../utils/cardText';
 import { requestAutomaticExtraction } from '../services/geminiService';
 import { CompareSlider } from './CompareSlider';
 
@@ -106,6 +112,7 @@ export function StepProcess({
   );
   const [viewerMode, setViewerMode] = useState<ViewerMode>('split');
   const [fineTuneOpen, setFineTuneOpen] = useState(true);
+  const [cardTextOpen, setCardTextOpen] = useState(true);
   const [isAiRunning, setIsAiRunning] = useState(false);
   const [isLocalRunning, setIsLocalRunning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -137,14 +144,17 @@ export function StepProcess({
     mode: 'ai' | 'local',
     fingertipMask?: FingertipMaskRect | null,
     aiQualityNote?: string,
+    cardTextOverride?: MemorialCardText,
   ) => {
     const jobId = ++renderJobRef.current;
+    const effectiveCardText = cardTextOverride !== undefined ? cardTextOverride : photo.cardText;
     // ALWAYS extract 1:1 directly from the unmodified original photo!
     const bundle = await processFingerprintOutputs({
       sourceDataUrl: photo.originalDataUrl,
       templateId,
       selectedTemplates: templatesList,
       fullName,
+      cardText: effectiveCardText,
       fineTune,
       fingertipMask,
     });
@@ -164,6 +174,7 @@ export function StepProcess({
       aiQualityNote: aiQualityNote !== undefined ? aiQualityNote : current.aiQualityNote,
       templateId,
       selectedTemplates: templatesList,
+      cardText: effectiveCardText,
       fineTune,
       finalPreviewDataUrl: bundle.finalPreviewDataUrl,
       exportJpgDataUrl: bundle.exportJpgDataUrl,
@@ -380,6 +391,40 @@ export function StepProcess({
     );
   }
 
+  async function handleCardTextChange(nextCardText: MemorialCardText) {
+    const nextTemplates = selectedTemplates.includes('memorial-card')
+      ? selectedTemplates
+      : [...selectedTemplates, 'memorial-card' as StyleTemplateId];
+    setSelectedTemplates(nextTemplates);
+    setSelectedTemplate('memorial-card');
+    setViewerMode('result');
+    onUpdatePhoto(activePhoto.id, (p) => ({
+      ...p,
+      cardText: nextCardText,
+      templateId: 'memorial-card',
+      selectedTemplates: nextTemplates,
+    }));
+    await applyCanvasRendering(
+      activePhoto,
+      'memorial-card',
+      nextTemplates,
+      activePhoto.fineTune,
+      activePhoto.processedMode || 'local',
+      activePhoto.fingertipMask,
+      undefined,
+      nextCardText,
+    );
+  }
+
+  const showCardTextEditor =
+    selectedTemplate === 'memorial-card' || selectedTemplates.includes('memorial-card');
+  const currentCardText: MemorialCardText = activePhoto.cardText ?? {};
+  const cardTopLineVal = currentCardText.topLine ?? '';
+  const cardTitleVal = currentCardText.title !== undefined ? currentCardText.title : fullName;
+  const cardSubtitleVal =
+    currentCardText.subtitle !== undefined ? currentCardText.subtitle : DEFAULT_MEMORIAL_SUBTITLE;
+  const cardFooterVal = currentCardText.footerLine ?? '';
+
   const hasProcessedAny = workingPhotos.some((p) => Boolean(p.finalPreviewDataUrl));
   const hasCurrentProcessed = Boolean(activePhoto.finalPreviewDataUrl);
   const currentRedOverlay = redOverlayMap[activePhoto.id] || activePhoto.exportTransparentPngDataUrl || '';
@@ -515,6 +560,153 @@ export function StepProcess({
               })}
             </div>
           </div>
+
+          {/* Decorative Memorial Card Text Customization Panel */}
+          {showCardTextEditor && (
+            <div
+              data-testid="desktop-card-text-panel"
+              className="rounded-2xl border border-[#DFD2B8] bg-[#FCFBF7]"
+            >
+              <button
+                type="button"
+                aria-expanded={cardTextOpen}
+                onClick={() => setCardTextOpen((open) => !open)}
+                className="flex w-full items-center justify-between rounded-2xl px-5 py-3.5 text-left text-sm font-semibold text-[#23221F] transition-colors hover:bg-[#F7F3EA]"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Type className="h-4 w-4 text-[#8A6D3B]" aria-hidden="true" />
+                  <span>Kartentext frei gestalten</span>
+                </span>
+                {cardTextOpen ? (
+                  <ChevronUp className="h-4 w-4 text-[#78746B]" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-[#78746B]" aria-hidden="true" />
+                )}
+              </button>
+
+              {cardTextOpen && (
+                <div className="space-y-3 border-t border-[#ECE4D4] px-4 pt-3.5 pb-4">
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-[#5F5C55]">
+                      Kopfzeile oben (optional)
+                    </span>
+                    <input
+                      type="text"
+                      data-testid="card-text-topline"
+                      value={cardTopLineVal}
+                      maxLength={80}
+                      placeholder="z. B. In stiller Trauer"
+                      onChange={(e) =>
+                        void handleCardTextChange({
+                          ...currentCardText,
+                          topLine: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-xl border border-[#DFD9CC] bg-white px-3 py-1.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-[#5F5C55]">
+                      Hauptzeile / Name (leer = ohne Name)
+                    </span>
+                    <input
+                      type="text"
+                      data-testid="card-text-title"
+                      value={cardTitleVal}
+                      maxLength={90}
+                      placeholder="z. B. Johann Gruber"
+                      onChange={(e) =>
+                        void handleCardTextChange({
+                          ...currentCardText,
+                          title: e.target.value,
+                        })
+                      }
+                      className="w-full rounded-xl border border-[#DFD9CC] bg-white px-3 py-1.5 text-xs font-medium text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                    />
+                  </label>
+
+                  <div className="space-y-1.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] font-medium text-[#5F5C55]">
+                        Unterzeile (z. B. Lebensdaten oder Widmung)
+                      </span>
+                      <input
+                        type="text"
+                        data-testid="card-text-subtitle"
+                        value={cardSubtitleVal}
+                        maxLength={100}
+                        placeholder="z. B. * 14.03.1942  † 18.12.2026"
+                        onChange={(e) =>
+                          void handleCardTextChange({
+                            ...currentCardText,
+                            subtitle: e.target.value,
+                          })
+                        }
+                        className="w-full rounded-xl border border-[#DFD9CC] bg-white px-3 py-1.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                      />
+                    </label>
+                    <div className="flex flex-wrap gap-1">
+                      {MEMORIAL_CARD_SUBTITLE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            void handleCardTextChange({
+                              ...currentCardText,
+                              subtitle: preset.subtitle,
+                              ...(preset.footerLine !== undefined
+                                ? { footerLine: preset.footerLine }
+                                : {}),
+                            })
+                          }
+                          className="rounded-lg border border-[#E2DACB] bg-white px-2 py-0.5 text-[11px] font-medium text-[#4D4A43] transition-colors hover:border-[#4A6B5D] hover:text-[#233E33]"
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="text-[11px] font-medium text-[#5F5C55]">
+                      2. Unterzeile / Spruch (optional, mehrzeilig)
+                    </span>
+                    <textarea
+                      rows={2}
+                      data-testid="card-text-footer"
+                      value={cardFooterVal}
+                      maxLength={140}
+                      placeholder="z. B. Für immer in unseren Herzen"
+                      onChange={(e) =>
+                        void handleCardTextChange({
+                          ...currentCardText,
+                          footerLine: e.target.value,
+                        })
+                      }
+                      className="w-full resize-none rounded-xl border border-[#DFD9CC] bg-white px-3 py-1.5 text-xs text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCardTextChange({
+                        topLine: '',
+                        title: fullName,
+                        subtitle: DEFAULT_MEMORIAL_SUBTITLE,
+                        footerLine: '',
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#6B655B] hover:text-[#23221F]"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Standardtext wiederherstellen</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Simplified Processing Action Card */}
           <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 space-y-2.5">

@@ -147,12 +147,99 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
   return drives;
 }
 
+const CASE_MARKER_FILENAME = '.abdruck-fall.json';
+
+interface FolderCaseMarker {
+  caseId?: string;
+  caseNumber?: string;
+  updatedAt?: string;
+}
+
+function readCaseMarkerFromDisk(dirPath: string): FolderCaseMarker | null {
+  try {
+    const markerPath = path.join(dirPath, CASE_MARKER_FILENAME);
+    if (!fs.existsSync(markerPath)) return null;
+    const raw = fs.readFileSync(markerPath, 'utf8');
+    const parsed = JSON.parse(raw) as FolderCaseMarker;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Guarantees that writing a case folder onto a USB drive or company archive NEVER merges into
+ * or overwrites an existing folder belonging to another case (or an unmarked pre-existing folder).
+ * - If `desiredName` does not exist -> creates it.
+ * - If `desiredName` exists and has a `.abdruck-fall.json` with the exact same non-empty `caseId`
+ *   -> safely updates that same case's own folder.
+ * - Otherwise (different `caseId`, empty `caseId`, or pre-existing folder without marker)
+ *   -> automatically selects `desiredName_2`, `desiredName_3`, ...
+ */
+function resolveNonCollidingFsDir(
+  parentDir: string,
+  desiredName: string,
+  caseId?: string,
+  caseNumber?: string,
+): string {
+  const normalizedCaseId = (caseId || '').trim();
+
+  for (let attempt = 1; attempt < 10_000; attempt++) {
+    const candidateName = attempt === 1 ? desiredName : `${desiredName}_${attempt}`;
+    const candidatePath = resolveConfinedPath(parentDir, candidateName);
+
+    if (!fs.existsSync(candidatePath)) {
+      fs.mkdirSync(candidatePath, { recursive: true });
+      if (normalizedCaseId) {
+        const marker: FolderCaseMarker = {
+          caseId: normalizedCaseId,
+          caseNumber: caseNumber?.trim() || undefined,
+          updatedAt: new Date().toISOString(),
+        };
+        fs.writeFileSync(
+          resolveConfinedPath(candidatePath, CASE_MARKER_FILENAME),
+          JSON.stringify(marker, null, 2),
+          'utf8',
+        );
+      }
+      return candidatePath;
+    }
+
+    if (normalizedCaseId) {
+      const existingMarker = readCaseMarkerFromDisk(candidatePath);
+      if (existingMarker?.caseId === normalizedCaseId) {
+        fs.writeFileSync(
+          resolveConfinedPath(candidatePath, CASE_MARKER_FILENAME),
+          JSON.stringify(
+            {
+              caseId: normalizedCaseId,
+              caseNumber: caseNumber?.trim() || existingMarker.caseNumber,
+              updatedAt: new Date().toISOString(),
+            },
+            null,
+            2,
+          ),
+          'utf8',
+        );
+        return candidatePath;
+      }
+    }
+  }
+
+  const fallbackPath = resolveConfinedPath(parentDir, `${desiredName}_${Date.now()}`);
+  fs.mkdirSync(fallbackPath, { recursive: true });
+  return fallbackPath;
+}
+
 /**
  * Writes finished handover files + attachments directly onto a verified removable USB drive.
+ * Never overwrites or merges into a folder belonging to a different case.
  */
 export async function writeHandoverToLocalUsb(params: {
   drivePath: string;
   folderName: string;
+  caseId?: string;
+  caseNumber?: string;
   files: WritableFilePayload[];
 }): Promise<{ folderPath: string; fileCount: number }> {
   if (isBlockedSystemDrive(params.drivePath)) {
@@ -169,8 +256,12 @@ export async function writeHandoverToLocalUsb(params: {
   }
 
   const safeFolder = sanitizeFsSegment(params.folderName, 'Fingerabdruck');
-  const targetDir = resolveConfinedPath(matched.mountPath, safeFolder);
-  fs.mkdirSync(targetDir, { recursive: true });
+  const targetDir = resolveNonCollidingFsDir(
+    matched.mountPath,
+    safeFolder,
+    params.caseId,
+    params.caseNumber,
+  );
 
   let written = 0;
   for (const file of params.files) {
@@ -191,10 +282,13 @@ export async function writeHandoverToLocalUsb(params: {
 /**
  * Writes original and finished files directly into the configured company archive base path
  * without needing a manual browser folder picker dialog.
+ * Never overwrites or merges into an existing folder belonging to a different case.
  */
 export function writeCaseToLocalArchive(params: {
   archiveBaseDir: string;
   segments: string[];
+  caseId?: string;
+  caseNumber?: string;
   originalFiles: WritableFilePayload[];
   finishedFiles: WritableFilePayload[];
 }): { archivePath: string; fileCount: number } {
@@ -213,7 +307,18 @@ export function writeCaseToLocalArchive(params: {
     throw new Error('Ungültige Archiv-Ordnerstruktur.');
   }
 
-  const caseDir = resolveConfinedPath(baseDir, ...safeSegments);
+  const parentSegments = safeSegments.slice(0, -1);
+  const leafSegment = safeSegments[safeSegments.length - 1];
+  const parentDir =
+    parentSegments.length > 0 ? resolveConfinedPath(baseDir, ...parentSegments) : path.resolve(baseDir);
+  fs.mkdirSync(parentDir, { recursive: true });
+
+  const caseDir = resolveNonCollidingFsDir(
+    parentDir,
+    leafSegment,
+    params.caseId,
+    params.caseNumber,
+  );
   const origDir = resolveConfinedPath(caseDir, '01_Original');
   const doneDir = resolveConfinedPath(caseDir, '02_Fertig');
   fs.mkdirSync(origDir, { recursive: true });

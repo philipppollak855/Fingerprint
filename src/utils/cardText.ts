@@ -1,0 +1,234 @@
+import type { MemorialCardText } from '../types';
+
+export const DEFAULT_MEMORIAL_SUBTITLE = 'In liebevoller Erinnerung';
+
+export interface ResolvedMemorialCardText {
+  topLine: string;
+  title: string;
+  subtitle: string;
+  footerLine: string;
+}
+
+export interface CardSubtitlePreset {
+  id: string;
+  label: string;
+  subtitle: string;
+  footerLine?: string;
+}
+
+export const MEMORIAL_CARD_SUBTITLE_PRESETS: CardSubtitlePreset[] = [
+  {
+    id: 'liebevoll',
+    label: 'In liebevoller Erinnerung',
+    subtitle: 'In liebevoller Erinnerung',
+  },
+  {
+    id: 'lebensdaten',
+    label: '* … † …',
+    subtitle: '* 01.01.1940  † 20.12.2026',
+  },
+  {
+    id: 'unvergessen',
+    label: 'Unvergessen',
+    subtitle: 'Unvergessen',
+  },
+  {
+    id: 'herzen',
+    label: 'Für immer im Herzen',
+    subtitle: 'Für immer in unseren Herzen',
+  },
+  {
+    id: 'leer',
+    label: 'Ohne Unterzeile',
+    subtitle: '',
+    footerLine: '',
+  },
+];
+
+/**
+ * Resolves the effective text lines to render on the decorative memorial card.
+ * - `title === undefined`: defaults to the case's `fallbackFullName`
+ * - `title === ""`: explicitly hidden by the user
+ * - `subtitle === undefined`: defaults to "In liebevoller Erinnerung"
+ * - `subtitle === ""`: explicitly hidden by the user
+ */
+export function resolveEffectiveCardText(
+  cardText: MemorialCardText | undefined,
+  fallbackFullName: string,
+): ResolvedMemorialCardText {
+  const topLine = (cardText?.topLine ?? '').trim().slice(0, 80);
+  const title =
+    cardText?.title !== undefined
+      ? cardText.title.trim().slice(0, 90)
+      : fallbackFullName.trim().slice(0, 90);
+  const subtitle =
+    cardText?.subtitle !== undefined
+      ? cardText.subtitle.trim().slice(0, 100)
+      : DEFAULT_MEMORIAL_SUBTITLE;
+  const footerLine = (cardText?.footerLine ?? '').trim().slice(0, 140);
+
+  return {
+    topLine,
+    title,
+    subtitle,
+    footerLine,
+  };
+}
+
+/**
+ * Splits a text line into up to `maxLines` balanced lines based on a custom measure function
+ * (canvas `measureText` width or character length in unit tests).
+ */
+export function wrapCardLines(
+  text: string,
+  maxWidth: number,
+  measureWidth: (s: string) => number,
+  maxLines = 2,
+): string[] {
+  const clean = text.trim().replace(/\s+/g, ' ');
+  if (!clean) return [];
+  if (measureWidth(clean) <= maxWidth || maxLines <= 1) {
+    return [clean];
+  }
+
+  const words = clean.split(' ');
+  if (words.length <= 1) return [clean];
+
+  // For 2 lines, choose the split point that balances line widths best while fitting maxWidth
+  if (maxLines === 2) {
+    let bestSplit = -1;
+    let bestDiff = Infinity;
+    for (let i = 1; i < words.length; i++) {
+      const l1 = words.slice(0, i).join(' ');
+      const l2 = words.slice(i).join(' ');
+      const w1 = measureWidth(l1);
+      const w2 = measureWidth(l2);
+      if (w1 <= maxWidth && w2 <= maxWidth) {
+        const diff = Math.abs(w1 - w2);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestSplit = i;
+        }
+      }
+    }
+    if (bestSplit > 0) {
+      return [words.slice(0, bestSplit).join(' '), words.slice(bestSplit).join(' ')];
+    }
+  }
+
+  // Greedy fallback
+  const lines: string[] = [];
+  let current = '';
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (current && measureWidth(candidate) > maxWidth && lines.length < maxLines - 1) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+export interface MemorialCardVerticalLayout {
+  topLineY: number | null;
+  printCenterY: number;
+  haloRx: number;
+  haloRy: number;
+  maxPrintRatio: number;
+  dividerY: number | null;
+  titleY: number | null;
+  subtitleY: number | null;
+  footerStartY: number | null;
+  footerLineStep: number;
+}
+
+/**
+ * Computes harmonious vertical placement for the 1080×1440 decorative memorial card
+ * depending on which optional lines (topLine, title, subtitle, footerLine) are filled.
+ */
+export function computeMemorialCardLayout(params: {
+  hasTopLine: boolean;
+  hasTitle: boolean;
+  hasSubtitle: boolean;
+  footerLineCount: number;
+}): MemorialCardVerticalLayout {
+  const { hasTopLine, hasTitle, hasSubtitle, footerLineCount } = params;
+  const hasFooter = footerLineCount > 0;
+  const hasAnyBottom = hasTitle || hasSubtitle || hasFooter;
+
+  // Fingerprint-only card (user cleared all bottom text)
+  if (!hasAnyBottom) {
+    return {
+      topLineY: hasTopLine ? 148 : null,
+      printCenterY: hasTopLine ? 755 : 720,
+      haloRx: 350,
+      haloRy: 445,
+      maxPrintRatio: 0.52,
+      dividerY: null,
+      titleY: null,
+      subtitleY: null,
+      footerStartY: null,
+      footerLineStep: 36,
+    };
+  }
+
+  const extraBottomWeight =
+    (hasTitle ? 1 : 0) + (hasSubtitle ? 1 : 0) + Math.min(2, footerLineCount);
+
+  // Give generous breathing room when both top line and rich bottom lines are active
+  const dividerY = extraBottomWeight >= 4 ? 1005 : extraBottomWeight === 3 ? 1030 : 1068;
+  const topLineY = hasTopLine ? 132 : null;
+  const topBound = hasTopLine ? 180 : 112;
+  const bottomBound = dividerY - 40;
+  const printCenterY = Math.round((topBound + bottomBound) / 2);
+  const availH = bottomBound - topBound;
+  const haloRy = Math.min(410, Math.round(availH * 0.48));
+  const haloRx = Math.min(330, Math.round(haloRy * 0.8));
+  const maxPrintRatio = availH < 810 ? 0.41 : 0.46;
+
+  // Stack active bottom blocks cleanly and center them between dividerY + 34 and y = 1340
+  const blocks: { kind: 'title' | 'subtitle' | 'footer'; height: number; centerOffset: number }[] =
+    [];
+  if (hasTitle) blocks.push({ kind: 'title', height: 64, centerOffset: 32 });
+  if (hasSubtitle) blocks.push({ kind: 'subtitle', height: 40, centerOffset: 20 });
+  const footerLineStep = 34;
+  if (hasFooter) {
+    const fh = Math.max(1, Math.min(2, footerLineCount)) * footerLineStep;
+    blocks.push({ kind: 'footer', height: fh, centerOffset: footerLineStep / 2 });
+  }
+
+  const gap = blocks.length >= 3 ? 16 : 22;
+  const totalBlockH =
+    blocks.reduce((sum, b) => sum + b.height, 0) + Math.max(0, blocks.length - 1) * gap;
+
+  const zoneTop = dividerY + 34;
+  const zoneBottom = 1344;
+  let cursorY = Math.round(zoneTop + Math.max(0, (zoneBottom - zoneTop - totalBlockH) / 2));
+
+  let titleY: number | null = null;
+  let subtitleY: number | null = null;
+  let footerStartY: number | null = null;
+
+  for (const block of blocks) {
+    if (block.kind === 'title') titleY = cursorY + block.centerOffset;
+    if (block.kind === 'subtitle') subtitleY = cursorY + block.centerOffset;
+    if (block.kind === 'footer') footerStartY = cursorY + block.centerOffset;
+    cursorY += block.height + gap;
+  }
+
+  return {
+    topLineY,
+    printCenterY,
+    haloRx,
+    haloRy,
+    maxPrintRatio,
+    dividerY,
+    titleY,
+    subtitleY,
+    footerStartY,
+    footerLineStep,
+  };
+}
