@@ -186,7 +186,7 @@ test('writeCaseToLocalArchive never merges or overwrites a different case or unm
   }
 });
 
-test('writeHandoverToLocalUsb writes ZERO .abdruck-fall.json on customer USB sticks and separates collisions cleanly', async () => {
+test('writeHandoverToLocalUsb copies files directly into USB root without creating a case subfolder or metadata', async () => {
   const tmpUsb = fs.mkdtempSync(path.join(os.tmpdir(), 'abdruck-usb-'));
   const prevEnv = process.env.LOCAL_USB_MOUNT_DIR;
   process.env.LOCAL_USB_MOUNT_DIR = tmpUsb;
@@ -199,7 +199,6 @@ test('writeHandoverToLocalUsb writes ZERO .abdruck-fall.json on customer USB sti
     const svgDataUrl = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString('base64')}`;
     const first = await writeHandoverToLocalUsb({
       drivePath: tmpUsb,
-      folderName: 'Fingerabdruck_Gruber_Johann_FA-2026-001',
       caseId: 'case-usb-1',
       caseNumber: 'FA-2026-001',
       files: [
@@ -209,24 +208,17 @@ test('writeHandoverToLocalUsb writes ZERO .abdruck-fall.json on customer USB sti
     });
 
     assert.equal(first.fileCount, 2);
-    const firstEntries = fs.readdirSync(first.folderPath);
-    assert.equal(firstEntries.includes('.abdruck-fall.json'), false, 'Customer USB must NOT contain .abdruck-fall.json');
-    assert.equal(firstEntries.includes('Gruber_Klassisch.jpg'), true);
-    assert.equal(firstEntries.includes('Gruber_Vektor_Gravur.svg'), true);
-
-    // Second write with same folder name must NOT merge or overwrite, and still must NOT write .abdruck-fall.json
-    const second = await writeHandoverToLocalUsb({
-      drivePath: tmpUsb,
-      folderName: 'Fingerabdruck_Gruber_Johann_FA-2026-001',
-      caseId: 'case-usb-2',
-      caseNumber: 'FA-2026-002',
-      files: [{ filename: 'Gruber_2_Klassisch.jpg', dataUrl: TINY_PNG_DATA_URL }],
-    });
-
-    assert.equal(path.basename(second.folderPath), 'Fingerabdruck_Gruber_Johann_FA-2026-001_2');
-    const secondEntries = fs.readdirSync(second.folderPath);
-    assert.equal(secondEntries.includes('.abdruck-fall.json'), false);
-    assert.equal(secondEntries.includes('Gruber_2_Klassisch.jpg'), true);
+    assert.equal(path.resolve(first.folderPath), path.resolve(tmpUsb), 'Files must be placed directly in USB root');
+    const rootEntries = fs.readdirSync(tmpUsb, { withFileTypes: true });
+    assert.equal(
+      rootEntries.some((e) => e.isDirectory()),
+      false,
+      'Customer USB must NOT contain a created case subfolder',
+    );
+    const rootNames = rootEntries.map((e) => e.name);
+    assert.equal(rootNames.includes('.abdruck-fall.json'), false, 'Customer USB must NOT contain .abdruck-fall.json');
+    assert.equal(rootNames.includes('Gruber_Klassisch.jpg'), true);
+    assert.equal(rootNames.includes('Gruber_Vektor_Gravur.svg'), true);
   } finally {
     if (prevEnv === undefined) delete process.env.LOCAL_USB_MOUNT_DIR;
     else process.env.LOCAL_USB_MOUNT_DIR = prevEnv;

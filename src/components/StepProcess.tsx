@@ -96,10 +96,11 @@ export function StepProcess({
   onApproveAndContinue,
 }: StepProcessProps) {
   const selectedPhotos = caseItem.photos.filter((p) => p.selectedForProcessing);
-  const workingPhotos = selectedPhotos.length > 0 ? selectedPhotos : caseItem.photos.slice(0, 1);
+  const workingPhotos = caseItem.photos.length > 0 ? caseItem.photos : selectedPhotos;
+  const preferredDefaultPhotoId = initialPhotoId ?? selectedPhotos[0]?.id ?? workingPhotos[0]?.id ?? null;
 
   const [activePhotoId, setActivePhotoId] = useState<string>(() =>
-    resolveActiveWorkingPhotoId(workingPhotos, null, initialPhotoId),
+    resolveActiveWorkingPhotoId(workingPhotos, null, preferredDefaultPhotoId),
   );
   const activePhoto =
     workingPhotos.find((p) => p.id === activePhotoId) ?? workingPhotos[0];
@@ -458,11 +459,14 @@ export function StepProcess({
           </p>
         </div>
 
-        {/* Multi-photo switcher if more than 1 selected */}
+        {/* Multi-finger switcher across all photos in the case */}
         {workingPhotos.length > 1 && (
           <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#EFEBE2] p-1">
             {workingPhotos.map((photo) => {
               const isCurrent = photo.id === activePhoto.id;
+              const generatedCount = photo.finalPreviewDataUrl
+                ? getPhotoSelectedTemplates(photo).length
+                : 0;
               return (
                 <button
                   key={photo.id}
@@ -480,10 +484,15 @@ export function StepProcess({
                       : 'text-[#5F5C55] hover:text-[#23221F]'
                   }`}
                 >
-                  {photo.finalPreviewDataUrl && (
+                  {generatedCount > 0 && (
                     <Check className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
                   )}
                   <span>{photo.label}</span>
+                  {generatedCount > 0 && (
+                    <span className="rounded bg-[#EDF3F0] px-1.5 py-0.5 text-[10px] font-semibold text-[#2E5040] tabular-nums">
+                      {generatedCount}
+                    </span>
+                  )}
                 </button>
               );
             })}

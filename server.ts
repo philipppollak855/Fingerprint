@@ -255,13 +255,23 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 3. Local Desktop OS USB Stick & Fixed Company Archive Endpoints
   // ---------------------------------------------------------------------------
+  const getEffectiveArchiveBaseDir = (): string => {
+    const workspace = store.loadOfficeWorkspace<unknown, { archiveBasePath?: string }>();
+    const configured =
+      typeof workspace.settings?.archiveBasePath === 'string'
+        ? workspace.settings.archiveBasePath.trim()
+        : '';
+    return configured || ARCHIVE_BASE_DIR;
+  };
+
   app.get('/api/local/capabilities', requireSyncAuth, async (_req, res) => {
     const removableDrives = await detectRemovableDrives();
+    const effectiveArchiveDir = getEffectiveArchiveBaseDir();
     res.json({
       ok: true,
       removableDrives,
-      archiveConfigured: Boolean(ARCHIVE_BASE_DIR),
-      archiveBasePath: ARCHIVE_BASE_DIR,
+      archiveConfigured: Boolean(effectiveArchiveDir),
+      archiveBasePath: effectiveArchiveDir,
     });
   });
 
@@ -279,7 +289,7 @@ async function startServer() {
       files?: WritableFilePayload[];
     };
 
-    if (!body?.drivePath || !body?.folderName || !Array.isArray(body?.files)) {
+    if (!body?.drivePath || !Array.isArray(body?.files)) {
       res.status(400).json({
         ok: false,
         message: 'Bitte wählen Sie einen erkannten USB-Stick aus.',
@@ -290,7 +300,7 @@ async function startServer() {
     try {
       const result = await writeHandoverToLocalUsb({
         drivePath: body.drivePath,
-        folderName: body.folderName,
+        folderName: typeof body.folderName === 'string' ? body.folderName : '',
         caseId: typeof body.caseId === 'string' ? body.caseId : undefined,
         caseNumber: typeof body.caseNumber === 'string' ? body.caseNumber : undefined,
         files: body.files,
@@ -316,15 +326,20 @@ async function startServer() {
       segments?: string[];
       caseId?: string;
       caseNumber?: string;
+      archiveBasePath?: string;
       originalFiles?: WritableFilePayload[];
       finishedFiles?: WritableFilePayload[];
     };
 
-    if (!ARCHIVE_BASE_DIR) {
+    const effectiveArchiveDir =
+      (typeof body?.archiveBasePath === 'string' && body.archiveBasePath.trim()) ||
+      getEffectiveArchiveBaseDir();
+
+    if (!effectiveArchiveDir) {
       res.status(400).json({
         ok: false,
         message:
-          'Im Büro-Server ist noch kein fester Archiv-Pfad (ARCHIVE_BASE_DIR) hinterlegt.',
+          'Bitte hinterlegen Sie zuerst den globalen Firmenarchiv-Pfad in den Einstellungen.',
       });
       return;
     }
@@ -336,7 +351,7 @@ async function startServer() {
 
     try {
       const result = writeCaseToLocalArchive({
-        archiveBaseDir: ARCHIVE_BASE_DIR,
+        archiveBaseDir: effectiveArchiveDir,
         segments: body.segments,
         caseId: typeof body.caseId === 'string' ? body.caseId : undefined,
         caseNumber: typeof body.caseNumber === 'string' ? body.caseNumber : undefined,

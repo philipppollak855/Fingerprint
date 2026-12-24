@@ -7,18 +7,18 @@ import {
   CheckCircle2,
   Download,
   FileText,
-  FolderArchive,
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
   Loader2,
   RefreshCw,
+  Settings,
   Share2,
   Usb,
 } from 'lucide-react';
 import type { AdminSettings, CaseItem } from '../types';
+import type { SettingsTab } from './AdminSettingsModal';
 import {
-  buildUsbFolderName,
   formatArchivePreviewPath,
   formatCardFullName,
   formatGermanDate,
@@ -49,6 +49,7 @@ interface StepHandoverProps {
   }) => void;
   onArchiveCase?: () => void;
   onBackToProcess: () => void;
+  onOpenSettings?: (tab: SettingsTab) => void;
 }
 
 export function StepHandover({
@@ -57,13 +58,12 @@ export function StepHandover({
   onMarkHandoverState,
   onArchiveCase,
   onBackToProcess,
+  onOpenSettings,
 }: StepHandoverProps) {
-  const [selectedAttachmentIds, setSelectedAttachmentIds] = useState<string[]>(() =>
-    settings.standardAttachments.filter((a) => a.enabledByDefault).map((a) => a.id),
-  );
   const [includeOriginals, setIncludeOriginals] = useState<boolean>(() =>
     loadIncludeOriginalsPreference(),
   );
+  const [activeFingerFilter, setActiveFingerFilter] = useState<string>('all');
 
   function handleToggleIncludeOriginals(next: boolean) {
     setIncludeOriginals(next);
@@ -74,15 +74,14 @@ export function StepHandover({
   const [selectedDrivePath, setSelectedDrivePath] = useState<string>('');
   const [scanningDrives, setScanningDrives] = useState(false);
   const [usbModalOpen, setUsbModalOpen] = useState(false);
+  const [usbModalExportAll, setUsbModalExportAll] = useState(false);
 
   const [usbBusy, setUsbBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
   const [shareBusy, setShareBusy] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [usbMessage, setUsbMessage] = useState<string | null>(null);
-  const [archiveMessage, setArchiveMessage] = useState<string | null>(null);
-  const [zipMessage, setZipMessage] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   const refreshLocalCapabilities = useCallback(async () => {
     setScanningDrives(true);
@@ -102,14 +101,32 @@ export function StepHandover({
 
   useEffect(() => {
     void refreshLocalCapabilities();
-  }, [refreshLocalCapabilities]);
+  }, [refreshLocalCapabilities, settings.archiveBasePath]);
 
   const { finishedFiles: allFinishedFiles, originalFiles } = useMemo(
     () => collectCaseExportFiles(caseItem),
     [caseItem],
   );
 
-  // Track which generated variants the user wants to export (defaults to ALL selected)
+  // Group fingers represented in finishedFiles for multi-finger cases
+  const fingerGroups = useMemo(() => {
+    const map = new Map<string, { photoId: string; label: string; fileIds: string[] }>();
+    for (const file of allFinishedFiles) {
+      const existing = map.get(file.photoId);
+      if (existing) {
+        existing.fileIds.push(file.id);
+      } else {
+        map.set(file.photoId, {
+          photoId: file.photoId,
+          label: file.photoLabel,
+          fileIds: [file.id],
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [allFinishedFiles]);
+
+  // Track which generated variants the user selected (defaults to ALL selected)
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>(() =>
     allFinishedFiles.map((f) => f.id),
   );
@@ -118,7 +135,6 @@ export function StepHandover({
     const validIds = new Set(allFinishedFiles.map((f) => f.id));
     setSelectedFileIds((prev) => {
       const kept = prev.filter((id) => validIds.has(id));
-      // Automatically include newly generated files so freshly added templates are immediately checked
       const added = allFinishedFiles
         .map((f) => f.id)
         .filter((id) => !prev.includes(id));
@@ -127,6 +143,23 @@ export function StepHandover({
     });
   }, [allFinishedFiles]);
 
+  useEffect(() => {
+    if (
+      activeFingerFilter !== 'all' &&
+      !fingerGroups.some((g) => g.photoId === activeFingerFilter)
+    ) {
+      setActiveFingerFilter('all');
+    }
+  }, [activeFingerFilter, fingerGroups]);
+
+  const visibleFiles = useMemo(
+    () =>
+      activeFingerFilter === 'all'
+        ? allFinishedFiles
+        : allFinishedFiles.filter((f) => f.photoId === activeFingerFilter),
+    [allFinishedFiles, activeFingerFilter],
+  );
+
   const finishedFiles = useMemo(
     () => allFinishedFiles.filter((f) => selectedFileIds.includes(f.id)),
     [allFinishedFiles, selectedFileIds],
@@ -134,6 +167,8 @@ export function StepHandover({
 
   const allFilesSelected =
     allFinishedFiles.length > 0 && selectedFileIds.length === allFinishedFiles.length;
+  const hasPartialSelection =
+    finishedFiles.length > 0 && finishedFiles.length < allFinishedFiles.length;
 
   function toggleExportFile(fileId: string) {
     setSelectedFileIds((prev) =>
@@ -145,40 +180,60 @@ export function StepHandover({
     setSelectedFileIds(allFilesSelected ? [] : allFinishedFiles.map((f) => f.id));
   }
 
-  const selectedAttachments = useMemo(
-    () => settings.standardAttachments.filter((a) => selectedAttachmentIds.includes(a.id)),
-    [settings.standardAttachments, selectedAttachmentIds],
+  function handleToggleFingerGroup(photoId: string) {
+    const group = fingerGroups.find((g) => g.photoId === photoId);
+    if (!group) return;
+    const allInGroupSelected = group.fileIds.every((id) => selectedFileIds.includes(id));
+    setSelectedFileIds((prev) => {
+      if (allInGroupSelected) {
+        return prev.filter((id) => !group.fileIds.includes(id));
+      }
+      const next = new Set(prev);
+      for (const id of group.fileIds) next.add(id);
+      return Array.from(next);
+    });
+  }
+
+  // Globally enabled Begleitdokumente (configured once in Einstellungen)
+  const globalActiveAttachments = useMemo(
+    () => settings.standardAttachments.filter((a) => a.enabledByDefault),
+    [settings.standardAttachments],
   );
 
-  const usbFolderName = buildUsbFolderName(caseItem, settings.usbFolderPrefix);
   const archivePreviewPath = formatArchivePreviewPath(settings.archivePathSyntax, caseItem);
+  const configuredBasePath =
+    (settings.archiveBasePath || '').trim() || (localCaps?.archiveBasePath || '').trim();
+  const hasFixedArchive = Boolean(configuredBasePath && localCaps?.available);
+  const fullArchiveDisplayPath = configuredBasePath
+    ? `${configuredBasePath.replace(/[\\/]+$/, '')}/${archivePreviewPath}`
+    : archivePreviewPath;
+
   const fsSupported = isDirectoryPickerSupported();
   const detectedDrives = localCaps?.removableDrives ?? [];
   const hasDetectedDrive = detectedDrives.length > 0 && Boolean(selectedDrivePath);
-  const hasFixedArchive = Boolean(localCaps?.archiveConfigured);
 
-  function toggleAttachment(id: string) {
-    setSelectedAttachmentIds((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
-    );
-  }
+  const resolveIdsForAction = (exportAll: boolean) =>
+    exportAll ? allFinishedFiles.map((f) => f.id) : selectedFileIds;
 
-  function handleOpenUsbPickerModal() {
+  function handleOpenUsbPickerModal(exportAll = false) {
     setFeedbackError(null);
+    setUsbModalExportAll(exportAll);
     setUsbModalOpen(true);
     void refreshLocalCapabilities();
   }
 
   async function handleConfirmWriteUsbDrive(drivePath: string) {
     setFeedbackError(null);
+    setStatusNotice(null);
     setUsbBusy(true);
     try {
+      const targetIds = resolveIdsForAction(usbModalExportAll);
       const res = await writeHandoverToLocalBackendUsb({
         drivePath,
         caseItem,
         settings,
-        selectedAttachments,
-        selectedFileIds,
+        selectedAttachments: globalActiveAttachments,
+        selectedFileIds: targetIds,
         includeOriginals,
       });
       if (res.cancelled) return;
@@ -187,8 +242,8 @@ export function StepHandover({
         return;
       }
       setUsbModalOpen(false);
-      setUsbMessage(
-        `${res.fileCount ?? 0} Dateien wurden in „${res.folderName}“ gespeichert.`,
+      setStatusNotice(
+        `${res.fileCount ?? 0} Dateien direkt auf den USB-Stick (${res.folderName}) kopiert.`,
       );
       onMarkHandoverState({ usbSaved: true, completed: true });
     } finally {
@@ -198,13 +253,15 @@ export function StepHandover({
 
   async function handleManualBrowserUsbFolder() {
     setFeedbackError(null);
+    setStatusNotice(null);
     setUsbBusy(true);
     try {
+      const targetIds = resolveIdsForAction(usbModalExportAll);
       const res = await writeHandoverToUsb({
         caseItem,
         settings,
-        selectedAttachments,
-        selectedFileIds,
+        selectedAttachments: globalActiveAttachments,
+        selectedFileIds: targetIds,
         includeOriginals,
       });
       if (res.cancelled) return;
@@ -213,38 +270,38 @@ export function StepHandover({
         return;
       }
       setUsbModalOpen(false);
-      setUsbMessage(
-        `${res.fileCount ?? 0} Dateien wurden in „${res.folderName}“ gespeichert.`,
-      );
+      setStatusNotice(`${res.fileCount ?? 0} Dateien direkt in „${res.folderName}“ kopiert.`);
       onMarkHandoverState({ usbSaved: true, completed: true });
     } finally {
       setUsbBusy(false);
     }
   }
 
-  async function handleWriteArchive(forceBrowserPicker = false) {
+  async function handleWriteArchive(exportAll = false, forceBrowserPicker = false) {
     setFeedbackError(null);
+    setStatusNotice(null);
     setArchiveBusy(true);
     try {
+      const targetIds = resolveIdsForAction(exportAll);
       const res =
         !forceBrowserPicker && hasFixedArchive
           ? await writeArchiveToLocalBackend({
               caseItem,
               settings,
-              selectedFileIds,
+              selectedFileIds: targetIds,
             })
           : await writeArchiveToDrive({
               caseItem,
               settings,
-              selectedFileIds,
+              selectedFileIds: targetIds,
             });
       if (res.cancelled) return;
       if (!res.ok) {
         setFeedbackError(res.errorMessage || 'Archivierung fehlgeschlagen.');
         return;
       }
-      setArchiveMessage(
-        `${res.fileCount ?? 0} Dateien geordnet unter „${res.folderName}“ abgelegt.`,
+      setStatusNotice(
+        `${res.fileCount ?? 0} Dateien geordnet im Firmenarchiv (${res.folderName}) abgelegt.`,
       );
       onMarkHandoverState({ archiveSaved: true, completed: true });
     } finally {
@@ -252,18 +309,20 @@ export function StepHandover({
     }
   }
 
-  async function handleDownloadZip() {
+  async function handleDownloadZip(exportAll = false) {
     setFeedbackError(null);
+    setStatusNotice(null);
     setZipBusy(true);
     try {
+      const targetIds = resolveIdsForAction(exportAll);
       const res = await downloadHandoverZip({
         caseItem,
         settings,
-        selectedAttachments,
-        selectedFileIds,
+        selectedAttachments: globalActiveAttachments,
+        selectedFileIds: targetIds,
         includeOriginals,
       });
-      setZipMessage(`Paket „${res.zipFilename}“ (${res.fileCount} Dateien) wurde heruntergeladen.`);
+      setStatusNotice(`ZIP-Paket „${res.zipFilename}“ (${res.fileCount} Dateien) heruntergeladen.`);
       onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
     } catch {
       setFeedbackError('Das Übergabe-Paket konnte nicht erstellt werden. Bitte erneut versuchen.');
@@ -274,6 +333,7 @@ export function StepHandover({
 
   async function handleShareOrDownloadSelection() {
     setFeedbackError(null);
+    setStatusNotice(null);
     setShareBusy(true);
     try {
       const res = await shareOrDownloadSelectedFiles({
@@ -283,7 +343,7 @@ export function StepHandover({
       });
       if (res.cancelled) return;
       if (res.ok) {
-        setZipMessage(
+        setStatusNotice(
           res.method === 'share'
             ? `${res.fileCount} ausgewählte Dateien wurden übertragen.`
             : `${res.fileCount} ausgewählte Dateien wurden heruntergeladen.`,
@@ -295,531 +355,498 @@ export function StepHandover({
   }
 
   const isCompleted = caseItem.status === 'erledigt' || Boolean(caseItem.usbSaved);
+  const modalFileCount =
+    (usbModalExportAll ? allFinishedFiles.length : finishedFiles.length) +
+    (includeOriginals ? originalFiles.length : 0);
 
   return (
-    <section aria-labelledby="step-handover-heading" className="space-y-6">
-      <div>
-        <h2 id="step-handover-heading" className="text-2xl font-semibold text-[#23221F]">
-          3. Übergabe & sichere Ablage
-        </h2>
-        <p className="mt-1 text-[15px] text-[#5F5C55]">
-          Übertragen Sie die fertigen Dateien für{' '}
-          <strong className="font-medium text-[#23221F]">{formatCardFullName(caseItem)}</strong>{' '}
-          auf den Kunden-USB-Stick und legen Sie den Fall geordnet im Firmenarchiv ab.
-        </p>
-      </div>
-
-      {/* Reassuring green completion banner */}
-      {isCompleted && (
-        <div
-          role="status"
-          data-testid="handover-success-banner"
-          className="flex flex-col gap-3 rounded-2xl border border-[#B9DBC4] bg-[#ECF6EF] p-5 text-[#1F4B30] sm:flex-row sm:items-center sm:justify-between"
-        >
-          <div className="flex items-start gap-3.5">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#2E6B47] text-white">
-              <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold text-[#1B422A]">
-                Übergabe erfolgreich vorbereitet – USB-Stick kann jetzt sicher entfernt werden
-              </h3>
-              <p className="mt-0.5 text-sm text-[#2F5B40]">
-                Der Fall wurde automatisch als <strong>Erledigt</strong> markiert
+    <section
+      aria-labelledby="step-handover-heading"
+      data-testid="desktop-handover-cockpit"
+      className="flex flex-col gap-3.5"
+    >
+      {/* Compact 1-Row Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-[#E5E0D5] bg-white px-4 py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <h2 id="step-handover-heading" className="text-lg font-semibold text-[#23221F]">
+            3. Übergabe
+          </h2>
+          <span className="text-[#D4CEC0]" aria-hidden="true">
+            ·
+          </span>
+          <span className="truncate text-sm font-medium text-[#3A3833]">
+            {formatCardFullName(caseItem)}
+          </span>
+          {isCompleted && (
+            <span
+              role="status"
+              data-testid="handover-success-banner"
+              className="inline-flex items-center gap-1 rounded-md border border-[#B9DBC4] bg-[#ECF6EF] px-2 py-0.5 text-xs font-medium text-[#1F4B30]"
+            >
+              <CheckCircle2 className="h-3.5 w-3.5 text-[#2E6B47]" aria-hidden="true" />
+              <span>
+                Übergabe erledigt
                 {caseItem.handoverCompletedAt
                   ? ` (${formatGermanDate(caseItem.handoverCompletedAt)})`
                   : ''}
-                .
-              </p>
-            </div>
-          </div>
+              </span>
+            </span>
+          )}
         </div>
-      )}
 
-      {/* Error banner (e.g. if browser blocks directory picker in iframe) */}
-      {feedbackError && (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onBackToProcess}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-3 py-1.5 text-xs font-medium text-[#46443F] transition-colors hover:bg-[#EFEBE2] whitespace-nowrap"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Zurück zur Aufbereitung</span>
+          </button>
+
+          {onOpenSettings && (
+            <button
+              type="button"
+              data-testid="handover-open-settings-btn"
+              onClick={() => onOpenSettings('files')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFD9CC] bg-white px-3 py-1.5 text-xs font-medium text-[#46443F] transition-colors hover:bg-[#FAF8F4] whitespace-nowrap"
+            >
+              <Settings className="h-3.5 w-3.5 text-[#5F5C55]" aria-hidden="true" />
+              <span>Globale Einstellungen</span>
+            </button>
+          )}
+
+          {onArchiveCase && !caseItem.archived && (
+            <button
+              type="button"
+              onClick={onArchiveCase}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3 py-1.5 text-xs font-semibold text-[#27463A] transition-colors hover:bg-[#DFECE5] whitespace-nowrap"
+            >
+              <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Fall abschließen</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Compact Inline Feedback Strip (only rendered on error or recent success) */}
+      {(feedbackError || statusNotice) && (
         <div
-          role="alert"
-          className="flex items-start gap-3 rounded-2xl border border-[#E6C7BA] bg-[#FDF6F2] p-4 text-sm text-[#7C3A24]"
+          role={feedbackError ? 'alert' : 'status'}
+          className={`flex items-center gap-2.5 rounded-xl border px-3.5 py-2 text-xs font-medium ${
+            feedbackError
+              ? 'border-[#E6C7BA] bg-[#FDF6F2] text-[#7C3A24]'
+              : 'border-[#B9DBC4] bg-[#ECF6EF] text-[#1F4B30]'
+          }`}
         >
-          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#B45309]" aria-hidden="true" />
-          <div className="space-y-1">
-            <p className="font-medium">Direkter Ordnerzugriff nicht möglich</p>
-            <p className="text-xs leading-relaxed">{feedbackError}</p>
-          </div>
+          {feedbackError ? (
+            <AlertCircle className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+          ) : (
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2E6B47]" aria-hidden="true" />
+          )}
+          <span className="min-w-0 flex-1 truncate">{feedbackError || statusNotice}</span>
         </div>
       )}
 
-      {/* Visual gallery of ALL generated templates on this case with selective checkboxes */}
-      {allFinishedFiles.length > 0 && (
+      {/* Main Zero-Scroll 2-Column Desktop Cockpit */}
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+        {/* LEFT COLUMN (7 cols): Multi-Finger & Multi-Template Selection */}
         <div
           data-testid="handover-variant-gallery"
-          className="rounded-2xl border border-[#E5E0D5] bg-white p-5 space-y-4"
+          className="flex flex-col rounded-2xl border border-[#E5E0D5] bg-white p-4 lg:col-span-7"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="text-base font-semibold text-[#23221F]">
-                Aufbereitete Vorlagen am Fall ({finishedFiles.length} von {allFinishedFiles.length}{' '}
-                ausgewählt)
-              </h3>
-              <p className="text-xs text-[#6E6A61]">
-                Wählen Sie alle oder gezielt einzelne Vorlagen für USB-Stick, Firmenarchiv oder
-                Direkt-Übertragung aus.
-              </p>
-            </div>
+          {/* Gallery Header & Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[#EFEBE2]">
             <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-[#23221F]">
+                Vorlagen &amp; Finger
+              </h3>
+              <span className="rounded-md bg-[#EDF3F0] px-2 py-0.5 text-xs font-semibold text-[#27463A] tabular-nums">
+                {finishedFiles.length} / {allFinishedFiles.length} gewählt
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <label
+                data-testid="handover-include-originals-label"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E5E0D5] bg-[#FAF8F4] px-2.5 py-1 text-xs font-medium text-[#3A3833] hover:bg-[#F1EDE4]"
+                title="Legt das unveränderte Originalfoto zusätzlich auf dem USB-Stick ab"
+              >
+                <input
+                  type="checkbox"
+                  data-testid="handover-include-originals-checkbox"
+                  checked={includeOriginals}
+                  onChange={(e) => handleToggleIncludeOriginals(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-[#4A6B5D]"
+                />
+                <span>+ Originalfotos</span>
+              </label>
+
               <button
                 type="button"
                 data-testid="handover-toggle-all-btn"
                 onClick={handleSelectAllExportFiles}
-                className="rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3 py-1.5 text-xs font-medium text-[#2E5040] transition-colors hover:bg-[#EDF3F0] whitespace-nowrap"
+                className="rounded-lg border border-[#D8D1C3] bg-white px-2.5 py-1 text-xs font-medium text-[#2E5040] transition-colors hover:bg-[#EDF3F0] whitespace-nowrap"
               >
-                {allFilesSelected ? 'Auswahl aufheben' : 'Alle auswählen'}
+                {allFilesSelected ? 'Keine' : 'Alle wählen'}
               </button>
+            </div>
+          </div>
+
+          {/* Multi-Finger Filter & Quick-Toggle Chips (shown when multiple fingers exist) */}
+          {fingerGroups.length > 1 && (
+            <div
+              data-testid="handover-finger-chips"
+              className="flex flex-wrap items-center gap-1.5 pt-2.5"
+            >
               <button
                 type="button"
-                disabled={shareBusy || finishedFiles.length === 0}
-                onClick={() => void handleShareOrDownloadSelection()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3 py-1.5 text-xs font-semibold text-[#27463A] transition-colors hover:bg-[#DFECE5] disabled:opacity-50 whitespace-nowrap"
+                onClick={() => setActiveFingerFilter('all')}
+                className={`rounded-lg px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  activeFingerFilter === 'all'
+                    ? 'bg-[#23221F] text-white'
+                    : 'bg-[#F3EFE7] text-[#5F5C55] hover:bg-[#E7E1D5]'
+                }`}
               >
-                {shareBusy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                <span>Auswahl übertragen</span>
+                Alle Finger ({allFinishedFiles.length})
               </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-            {allFinishedFiles.map((file) => {
-              const checked = selectedFileIds.includes(file.id);
-              return (
-                <button
-                  key={file.id}
-                  type="button"
-                  role="checkbox"
-                  aria-checked={checked}
-                  data-testid={`export-variant-${file.id}`}
-                  onClick={() => toggleExportFile(file.id)}
-                  className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-all ${
-                    checked
-                      ? 'border-[#4A6B5D] bg-[#F6FAF7] ring-1 ring-[#4A6B5D]/25'
-                      : 'border-[#E6E1D7] bg-[#FCFBF9] opacity-65 hover:opacity-100'
-                  }`}
-                >
-                  <div className="relative aspect-[4/4.2] w-full shrink-0 overflow-hidden bg-white p-3">
-                    <img
-                      src={file.dataUrl}
-                      alt={file.description}
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-contain"
-                    />
-                    <span
-                      className={`absolute top-2 right-2 flex h-6 w-6 items-center justify-center rounded-md border-2 transition-colors ${
-                        checked
-                          ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
-                          : 'border-[#C9C2B5] bg-white/90 text-transparent'
-                      }`}
+              {fingerGroups.map((group) => {
+                const selectedInGroup = group.fileIds.filter((id) =>
+                  selectedFileIds.includes(id),
+                ).length;
+                const isActiveFilter = activeFingerFilter === group.photoId;
+                return (
+                  <div
+                    key={group.photoId}
+                    className={`inline-flex items-center overflow-hidden rounded-lg border text-xs ${
+                      isActiveFilter
+                        ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#233E33]'
+                        : 'border-[#E5E0D5] bg-[#FAF8F4] text-[#4F4C46]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFingerGroup(group.photoId)}
+                      title={`Alle Vorlagen für ${group.label} an-/abwählen`}
+                      className="flex items-center justify-center px-1.5 py-1 hover:bg-[#E2EBE6]"
+                      aria-label={`Auswahl für ${group.label} umschalten`}
                     >
-                      <Check className="h-3.5 w-3.5 stroke-[2.75]" aria-hidden="true" />
-                    </span>
-                  </div>
-                  <div className="border-t border-[#EFECE4] px-3 py-2">
-                    <p className="truncate text-xs font-semibold text-[#23221F]">
-                      {file.templateTitle || file.filename}
-                    </p>
-                    <p className="truncate text-[11px] text-[#6E6A61]">{file.photoLabel}</p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Two main cards side by side */}
-      <div className="grid grid-cols-1 items-stretch gap-6 lg:grid-cols-2">
-        {/* CARD 1: Customer USB Stick */}
-        <div className="flex flex-col justify-between rounded-2xl border border-[#E5E0D5] bg-white p-6">
-          <div className="space-y-5">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#EDF3F0] text-[#355A4B]">
-                  <Usb className="h-5 w-5" aria-hidden="true" />
-                </div>
-                <div>
-                  <h3 className="text-lg font-semibold text-[#23221F]">
-                    Inhalt für den Kunden (USB-Stick)
-                  </h3>
-                  <p className="text-xs text-[#78746B]">
-                    Fertige Fingerabdrücke inkl. gewählter Begleitdokumente
-                  </p>
-                </div>
-              </div>
-              {caseItem.usbSaved && (
-                <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#E9F3EC] px-2 py-0.5 text-xs font-medium text-[#285A3A]">
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  Gespeichert
-                </span>
-              )}
-            </div>
-
-            {/* Live target USB path */}
-            <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-3">
-              <p className="text-[11px] font-medium text-[#78746B]">
-                Zielordner auf dem USB-Stick
-              </p>
-              <p
-                data-testid="usb-target-path"
-                className="mt-1 break-all font-mono text-xs font-medium text-[#23221F]"
-              >
-                USB-Stick / {usbFolderName} /
-              </p>
-            </div>
-
-            {/* Ready fingerprint files */}
-            <div className="space-y-2">
-              <h4 className="text-xs font-semibold text-[#5F5C55]">
-                Aufbereitete Fingerabdruck-Dateien ({finishedFiles.length})
-              </h4>
-              {finishedFiles.length === 0 ? (
-                <p className="rounded-xl border border-dashed border-[#DFD9CC] px-3 py-4 text-xs text-[#78746B]">
-                  Noch keine fertig aufbereiteten Dateien vorhanden. Bitte gehen Sie kurz zu Schritt 2
-                  zurück und stellen Sie einen Abdruck frei.
-                </p>
-              ) : (
-                <ul className="divide-y divide-[#F0ECE3] rounded-xl border border-[#ECE7DC] bg-[#FCFBF9]">
-                  {finishedFiles.map((file) => (
-                    <li key={file.filename} className="flex items-center gap-3 px-3.5 py-2.5">
-                      <ImageIcon className="h-4 w-4 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate font-mono text-xs font-medium text-[#23221F]">
-                          {file.filename}
-                        </p>
-                        <p className="truncate text-[11px] text-[#78746B]">{file.description}</p>
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            {/* Standard attachments checkboxes */}
-            {/* Optional original photo inclusion */}
-            <label
-              data-testid="handover-include-originals-label"
-              className={`flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                includeOriginals
-                  ? 'border-[#4A6B5D]/40 bg-[#F5F9F7]'
-                  : 'border-[#EAE5DA] bg-[#FCFBF9] hover:bg-[#FAF8F4]'
-              }`}
-            >
-              <input
-                type="checkbox"
-                data-testid="handover-include-originals-checkbox"
-                checked={includeOriginals}
-                onChange={(e) => handleToggleIncludeOriginals(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-[#C6C0B4] accent-[#4A6B5D]"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
-                  <span className="text-xs font-medium text-[#23221F]">
-                    Originalbild ebenfalls im Ordner ablegen
-                  </span>
-                </div>
-                <p className="mt-0.5 text-[11px] text-[#78746B]">
-                  Legt das unveränderte Originalfoto zusätzlich zu den Vorlagen im Kunden-Ordner &amp;
-                  Export ab.
-                </p>
-              </div>
-            </label>
-
-            <div className="space-y-2">
-              <h4 className="text-xs font-semibold text-[#5F5C55]">
-                Zusätzliche Standard-Dateien beilegen
-              </h4>
-              {settings.standardAttachments.length === 0 ? (
-                <p className="text-xs text-[#78746B]">
-                  Keine Standard-Dateien in den Einstellungen hinterlegt.
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {settings.standardAttachments.map((att) => {
-                    const checked = selectedAttachmentIds.includes(att.id);
-                    return (
-                      <label
-                        key={att.id}
-                        className={`flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-2.5 transition-colors ${
-                          checked
-                            ? 'border-[#4A6B5D]/40 bg-[#F5F9F7]'
-                            : 'border-[#EAE5DA] bg-white hover:bg-[#FAF8F4]'
+                      <span
+                        className={`flex h-3.5 w-3.5 items-center justify-center rounded border ${
+                          selectedInGroup === group.fileIds.length
+                            ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
+                            : selectedInGroup > 0
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#4A6B5D]'
+                              : 'border-[#C9C2B5] bg-white text-transparent'
                         }`}
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleAttachment(att.id)}
-                          className="mt-0.5 h-4 w-4 rounded border-[#C6C0B4] accent-[#4A6B5D]"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <FileText className="h-3.5 w-3.5 shrink-0 text-[#8A7552]" aria-hidden="true" />
-                            <span className="truncate text-xs font-medium text-[#23221F]">
-                              {att.name}
-                            </span>
-                          </div>
-                          {att.description && (
-                            <p className="mt-0.5 text-[11px] text-[#78746B]">{att.description}</p>
-                          )}
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
+                        <Check className="h-2.5 w-2.5 stroke-[3]" aria-hidden="true" />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveFingerFilter(group.photoId)}
+                      className="px-2 py-1 font-medium whitespace-nowrap hover:underline"
+                    >
+                      {group.label} ({selectedInGroup}/{group.fileIds.length})
+                    </button>
+                  </div>
+                );
+              })}
             </div>
-          </div>
+          )}
 
-          <div className="mt-6 space-y-2.5 border-t border-[#EFEBE2] pt-5">
-            {localCaps?.available && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-3.5 py-2.5">
-                <span className="text-xs font-medium text-[#5F5C55]">
-                  {hasDetectedDrive
-                    ? `${detectedDrives.length} ${detectedDrives.length === 1 ? 'USB-Stick' : 'USB-Sticks'} bereit`
-                    : 'Noch kein USB-Stick erkannt'}
-                </span>
-                <button
-                  type="button"
-                  disabled={scanningDrives}
-                  onClick={() => void refreshLocalCapabilities()}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-[#4A6B5D] hover:underline disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${scanningDrives ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                  <span>Neu suchen</span>
-                </button>
+          {/* Compact Thumbnail Grid (scrolls internally ONLY when >6 cards exist) */}
+          <div className="mt-3 max-h-[330px] overflow-y-auto pr-0.5">
+            {allFinishedFiles.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[#DFD9CC] bg-[#FAF8F4] px-4 py-10 text-center">
+                <ImageIcon className="h-6 w-6 text-[#9B968C]" aria-hidden="true" />
+                <p className="mt-2 text-xs font-medium text-[#5F5C55]">
+                  Noch keine aufbereiteten Vorlagen vorhanden.
+                </p>
+                <p className="mt-0.5 text-[11px] text-[#78746B]">
+                  Wechseln Sie kurz zu Schritt 2, um eine oder mehrere Vorlagen freizustellen.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {visibleFiles.map((file) => {
+                  const checked = selectedFileIds.includes(file.id);
+                  return (
+                    <button
+                      key={file.id}
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      data-testid={`export-variant-${file.id}`}
+                      onClick={() => toggleExportFile(file.id)}
+                      className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-all ${
+                        checked
+                          ? 'border-[#4A6B5D] bg-[#F6FAF7] ring-1 ring-[#4A6B5D]/20'
+                          : 'border-[#E6E1D7] bg-[#FCFBF9] opacity-60 hover:opacity-100'
+                      }`}
+                    >
+                      <div className="relative h-24 w-full shrink-0 overflow-hidden bg-white p-2">
+                        <img
+                          src={file.dataUrl}
+                          alt={file.description}
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-contain"
+                        />
+                        <span
+                          className={`absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-md border-2 transition-colors ${
+                            checked
+                              ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
+                              : 'border-[#C9C2B5] bg-white/95 text-transparent'
+                          }`}
+                        >
+                          <Check className="h-3 w-3 stroke-[2.75]" aria-hidden="true" />
+                        </span>
+                      </div>
+                      <div className="border-t border-[#EFECE4] px-2.5 py-1.5">
+                        <p className="truncate text-[11px] font-semibold text-[#23221F]">
+                          {file.templateTitle || file.filename}
+                        </p>
+                        <p className="truncate text-[10px] text-[#6E6A61]">{file.photoLabel}</p>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
+          </div>
 
-            <button
-              type="button"
-              data-testid="open-usb-drive-picker-btn"
-              disabled={usbBusy || finishedFiles.length === 0}
-              onClick={handleOpenUsbPickerModal}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-5 py-3 text-[15px] font-medium text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
-            >
-              {usbBusy ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>USB-Stick wird beschrieben…</span>
-                </>
-              ) : (
-                <>
-                  <Usb className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Datenträger auswählen &amp; beschreiben</span>
-                </>
-              )}
-            </button>
-            {usbMessage && (
-              <p className="text-xs font-medium text-[#285A3A]">{usbMessage}</p>
+          {/* Global Begleitdokumente 1-Line Summary Footer (configured globally in Einstellungen) */}
+          <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#ECE7DC] bg-[#FAF8F4] px-3 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2 text-[#4F4C46]">
+              <FileText className="h-3.5 w-3.5 shrink-0 text-[#8A7552]" aria-hidden="true" />
+              <span className="truncate">
+                <strong className="font-medium text-[#23221F]">Begleitdokumente (global):</strong>{' '}
+                {globalActiveAttachments.length > 0
+                  ? `${globalActiveAttachments.length} aktiv (${globalActiveAttachments
+                      .map((a) => a.name)
+                      .join(', ')})`
+                  : 'Keine aktiv'}
+              </span>
+            </div>
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={() => onOpenSettings('files')}
+                className="shrink-0 font-medium text-[#2E5040] hover:underline whitespace-nowrap"
+              >
+                Ändern
+              </button>
             )}
           </div>
         </div>
 
-        {/* CARD 2: Company Archive Drive */}
-        <div className="flex flex-col justify-between rounded-2xl border border-[#E5E0D5] bg-white p-6">
-          <div className="space-y-5">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-center gap-3">
-                <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#F6F1E6] text-[#846636]">
-                  <HardDrive className="h-5 w-5" aria-hidden="true" />
+        {/* RIGHT COLUMN (5 cols): Direct Handover & Archive Actions */}
+        <div className="flex flex-col gap-3 lg:col-span-5">
+          {/* TILE 1: CUSTOMER USB STICK (Direct root copy, NO case subfolder) */}
+          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#EDF3F0] text-[#355A4B]">
+                  <Usb className="h-4.5 w-4.5" aria-hidden="true" />
                 </div>
-                <div>
-                  <h3 className="text-lg font-semibold text-[#23221F]">
-                    Automatische Archivierung (Firmenlaufwerk)
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-[#23221F]">
+                    Kunden-USB-Stick
                   </h3>
-                  <p className="text-xs text-[#78746B]">
-                    Vollständige Ablage von Originalen und fertigen Dateien
+                  <p data-testid="usb-target-path" className="truncate text-[11px] text-[#6E6A61]">
+                    Dateien direkt kopieren (ohne Fallordner)
                   </p>
                 </div>
               </div>
-              {caseItem.archiveSaved && (
-                <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#E9F3EC] px-2 py-0.5 text-xs font-medium text-[#285A3A]">
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  Archiviert
-                </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {caseItem.usbSaved && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#E9F3EC] px-2 py-0.5 text-[11px] font-medium text-[#285A3A]">
+                    <Check className="h-3 w-3" aria-hidden="true" />
+                    Kopiert
+                  </span>
+                )}
+                {localCaps?.available && (
+                  <button
+                    type="button"
+                    disabled={scanningDrives}
+                    onClick={() => void refreshLocalCapabilities()}
+                    title="USB-Sticks neu suchen"
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] bg-[#FAF8F4] px-2 py-1 text-[11px] font-medium text-[#4A6B5D] hover:bg-[#EDF3F0] disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${scanningDrives ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span className="tabular-nums">
+                      {hasDetectedDrive ? `${detectedDrives.length} USB` : 'Kein USB'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                data-testid="open-usb-drive-picker-btn"
+                disabled={usbBusy || finishedFiles.length === 0}
+                onClick={() => handleOpenUsbPickerModal(false)}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8]"
+              >
+                {usbBusy ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Kopiere…</span>
+                  </>
+                ) : (
+                  <>
+                    <Usb className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {hasPartialSelection
+                        ? `Auswahl (${finishedFiles.length}) auf USB`
+                        : `Alle (${finishedFiles.length}) auf USB`}
+                    </span>
+                  </>
+                )}
+              </button>
+
+              {hasPartialSelection && (
+                <button
+                  type="button"
+                  disabled={usbBusy || allFinishedFiles.length === 0}
+                  onClick={() => handleOpenUsbPickerModal(true)}
+                  className="shrink-0 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3 py-2.5 text-xs font-semibold text-[#254538] transition-colors hover:bg-[#DFECE5] whitespace-nowrap"
+                >
+                  Alle ({allFinishedFiles.length})
+                </button>
               )}
             </div>
+          </div>
 
-            {/* Live Archive Path */}
-            <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-4 py-3">
-              <p className="text-[11px] font-medium text-[#78746B]">
-                {hasFixedArchive
-                  ? 'Fest eingerichtetes Firmenarchiv (1-Klick-Ablage)'
-                  : 'Automatisch erzeugter Archiv-Pfad'}
-              </p>
-              <p
-                data-testid="archive-target-path"
-                className="mt-1 break-all font-mono text-xs font-medium text-[#23221F]"
-              >
-                {hasFixedArchive
-                  ? `${localCaps?.archiveBasePath}/${archivePreviewPath}`
-                  : archivePreviewPath}
-              </p>
-            </div>
-
-            {/* Structured subfolder preview */}
-            <div className="space-y-3">
-              <h4 className="text-xs font-semibold text-[#5F5C55]">
-                Angelegte Unterordner im Archiv
-              </h4>
-
-              <div className="rounded-xl border border-[#ECE7DC] bg-[#FCFBF9] p-4 space-y-3">
-                <div className="flex items-start gap-3">
-                  <FolderOpen className="mt-0.5 h-4 w-4 shrink-0 text-[#846636]" aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
-                    <p className="font-mono text-xs font-semibold text-[#23221F]">01_Original</p>
-                    <p className="mt-0.5 text-xs text-[#6E6A61] tabular-nums">
-                      {originalFiles.length}{' '}
-                      {originalFiles.length === 1
-                        ? 'unveränderte Originalaufnahme aus dem Außendienst'
-                        : 'unveränderte Originalaufnahmen aus dem Außendienst'}
-                    </p>
-                  </div>
+          {/* TILE 2: COMPANY ARCHIVE (Global Archivpfad) */}
+          <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#F6F1E6] text-[#846636]">
+                  <HardDrive className="h-4.5 w-4.5" aria-hidden="true" />
                 </div>
-
-                <div className="border-t border-[#EFEBE2] pt-3 flex items-start gap-3">
-                  <FolderArchive className="mt-0.5 h-4 w-4 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
-                    <p className="font-mono text-xs font-semibold text-[#23221F]">02_Fertig</p>
-                    <p className="mt-0.5 text-xs text-[#6E6A61] tabular-nums">
-                      {finishedFiles.length}{' '}
-                      {finishedFiles.length === 1
-                        ? 'fertig freigestellte Übergabedatei'
-                        : 'fertig freigestellte Übergabedateien (JPG, Transparent-PNG, Vektor-SVG)'}
-                    </p>
-                  </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-[#23221F]">Firmenarchiv</h3>
+                  <p className="text-[11px] text-[#6E6A61]">
+                    01_Original ({originalFiles.length}) · 02_Fertig ({finishedFiles.length})
+                  </p>
                 </div>
               </div>
 
-              <p className="text-xs leading-relaxed text-[#78746B]">
-                Die Ordner-Syntax können Administratoren jederzeit über das Zahnrad-Symbol in den
-                Einstellungen anpassen.
-              </p>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {caseItem.archiveSaved && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#E9F3EC] px-2 py-0.5 text-[11px] font-medium text-[#285A3A]">
+                    <Check className="h-3 w-3" aria-hidden="true" />
+                    Archiviert
+                  </span>
+                )}
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSettings('folders')}
+                    className="inline-flex items-center gap-1 rounded-lg border border-[#E5E0D5] bg-[#FAF8F4] px-2 py-1 text-[11px] font-medium text-[#5F5C55] hover:bg-[#EFEBE2]"
+                  >
+                    <FolderOpen className="h-3 w-3" aria-hidden="true" />
+                    <span>Pfad</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <p
+              data-testid="archive-target-path"
+              title={fullArchiveDisplayPath}
+              className="truncate rounded-lg border border-[#EAE5DA] bg-[#FAF8F4] px-2.5 py-1.5 font-mono text-[11px] text-[#3A3833]"
+            >
+              {fullArchiveDisplayPath}
+            </p>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                data-testid="handover-archive-btn"
+                disabled={archiveBusy || finishedFiles.length === 0}
+                onClick={() => void handleWriteArchive(false, false)}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-[#4A6B5D] bg-white px-4 py-2.5 text-sm font-semibold text-[#2F4E40] transition-colors hover:bg-[#EDF3F0] disabled:cursor-not-allowed disabled:border-[#D5D0C5] disabled:text-[#A39E94]"
+              >
+                {archiveBusy ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                    <span>Archiviere…</span>
+                  </>
+                ) : (
+                  <>
+                    <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>
+                      {hasPartialSelection
+                        ? `Auswahl (${finishedFiles.length}) archivieren`
+                        : hasFixedArchive
+                          ? 'Im Firmenarchiv ablegen'
+                          : 'Archiv-Ordner wählen'}
+                    </span>
+                  </>
+                )}
+              </button>
+
+              {hasPartialSelection && (
+                <button
+                  type="button"
+                  disabled={archiveBusy || allFinishedFiles.length === 0}
+                  onClick={() => void handleWriteArchive(true, false)}
+                  className="shrink-0 rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-3 py-2.5 text-xs font-semibold text-[#2E5040] transition-colors hover:bg-[#EDF3F0] whitespace-nowrap"
+                >
+                  Alle ({allFinishedFiles.length})
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="mt-6 space-y-2 border-t border-[#EFEBE2] pt-5">
+          {/* TILE 3: COMPACT DIRECT EXPORT BAR (ZIP & Share) */}
+          <div className="grid grid-cols-2 gap-2.5">
             <button
               type="button"
-              disabled={archiveBusy || finishedFiles.length === 0}
-              onClick={() => void handleWriteArchive(false)}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#4A6B5D] bg-white px-5 py-3 text-[15px] font-medium text-[#2F4E40] transition-colors hover:bg-[#EDF3F0] disabled:cursor-not-allowed disabled:border-[#D5D0C5] disabled:text-[#A39E94]"
+              disabled={zipBusy || finishedFiles.length === 0}
+              onClick={() => void handleDownloadZip(false)}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#23221F] bg-[#23221F] px-3.5 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#3A3833] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] whitespace-nowrap"
             >
-              {archiveBusy ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>Wird im Archiv abgelegt…</span>
-                </>
+              {zipBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
-                <>
-                  <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    {hasFixedArchive
-                      ? 'Direkt im Firmenarchiv ablegen'
-                      : 'Archiv-Laufwerk auswählen & ablegen'}
-                  </span>
-                </>
+                <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               )}
+              <span>{hasPartialSelection ? 'Auswahl als ZIP' : 'Als ZIP laden'}</span>
             </button>
-            {hasFixedArchive && fsSupported && (
-              <button
-                type="button"
-                disabled={archiveBusy || finishedFiles.length === 0}
-                onClick={() => void handleWriteArchive(true)}
-                className="w-full text-center text-xs text-[#6E6A61] hover:text-[#23221F] hover:underline"
-              >
-                Anderen Archiv-Ordner manuell wählen
-              </button>
-            )}
-            {archiveMessage && (
-              <p className="text-xs font-medium text-[#285A3A]">{archiveMessage}</p>
-            )}
+
+            <button
+              type="button"
+              disabled={shareBusy || finishedFiles.length === 0}
+              onClick={() => void handleShareOrDownloadSelection()}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#D8D1C3] bg-white px-3.5 py-2.5 text-xs font-semibold text-[#27463A] transition-colors hover:bg-[#EDF3F0] disabled:opacity-50 whitespace-nowrap"
+            >
+              {shareBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Share2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <span>Auswahl übertragen</span>
+            </button>
           </div>
         </div>
       </div>
 
-      {/* Universal ZIP Fallback Bar */}
-      <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#E5E0D5] bg-[#FAF8F4] px-6 py-5 md:flex-row md:items-center">
-        <div className="space-y-1">
-          <h3 className="text-sm font-semibold text-[#23221F]">
-            Alternative: Komplettes Übergabe-Paket als ZIP herunterladen
-          </h3>
-          <p className="text-xs leading-relaxed text-[#6E6A61]">
-            {fsSupported
-              ? 'Erzeugt exakt dieselbe Ordnerstruktur für USB-Stick und Firmenarchiv in einer praktischen ZIP-Datei – hilfreich bei eingeschränkten Browser-Rechten.'
-              : 'Ihr aktueller Browser unterstützt keinen direkten Ordnerzugriff. Mit diesem Klick laden Sie beide fertigen Ordnerstrukturen gesammelt herunter.'}
-          </p>
-          {zipMessage && (
-            <p className="pt-1 text-xs font-medium text-[#285A3A]">{zipMessage}</p>
-          )}
-        </div>
-
-        <button
-          type="button"
-          disabled={zipBusy || finishedFiles.length === 0}
-          onClick={handleDownloadZip}
-          className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-[#23221F] bg-[#23221F] px-5 py-3 text-sm font-medium text-white transition-colors hover:bg-[#3A3833] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] whitespace-nowrap"
-        >
-          {zipBusy ? (
-            <>
-              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              <span>Paket wird erstellt…</span>
-            </>
-          ) : (
-            <>
-              <Download className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>Übergabe-Paket als ZIP herunterladen</span>
-            </>
-          )}
-        </button>
-      </div>
-
-      {/* Back navigation + one-click archive */}
-      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <button
-          type="button"
-          onClick={onBackToProcess}
-          className="inline-flex items-center gap-2 rounded-xl border border-[#DFD9CC] bg-white px-4 py-2.5 text-sm font-medium text-[#46443F] transition-colors hover:bg-[#F5F2EB]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          <span>Zurück zur Aufbereitung</span>
-        </button>
-
-        {onArchiveCase && !caseItem.archived && (
-          <button
-            type="button"
-            onClick={onArchiveCase}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-4 py-2.5 text-sm font-medium text-[#27463A] transition-colors hover:bg-[#DFECE5]"
-          >
-            <Archive className="h-4 w-4" aria-hidden="true" />
-            <span>Fall abschließen &amp; archivieren</span>
-          </button>
-        )}
-      </div>
-
-      {/* Large Internal USB Drive Selection Modal (replaces OS File Explorer) */}
+      {/* Large Internal USB Drive Selection Modal (Direct copy without subfolder) */}
       <UsbDrivePickerModal
         open={usbModalOpen}
         caseName={formatCardFullName(caseItem)}
-        targetFolderName={usbFolderName}
-        fileCount={finishedFiles.length + (includeOriginals ? originalFiles.length : 0)}
-        attachmentCount={selectedAttachments.length}
+        targetFolderName=""
+        fileCount={modalFileCount}
+        attachmentCount={globalActiveAttachments.length}
         drives={detectedDrives}
         selectedDrivePath={selectedDrivePath}
         scanning={scanningDrives}
@@ -831,7 +858,7 @@ export function StepHandover({
         onConfirmWrite={(drivePath) => void handleConfirmWriteUsbDrive(drivePath)}
         onFallbackZip={() => {
           setUsbModalOpen(false);
-          void handleDownloadZip();
+          void handleDownloadZip(usbModalExportAll);
         }}
         onManualBrowserFolder={() => void handleManualBrowserUsbFolder()}
         onClose={() => setUsbModalOpen(false)}

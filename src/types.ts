@@ -112,8 +112,9 @@ export interface TemplateConfig {
 }
 
 export interface AdminSettings {
+  archiveBasePath?: string; // Global company archive root folder e.g. "Z:\\Firmenarchiv\\Fingerabdruecke"
   archivePathSyntax: string; // e.g. "{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}"
-  usbFolderPrefix: string; // e.g. "Fingerabdruck"
+  usbFolderPrefix: string; // Legacy prefix retained for compatibility
   standardAttachments: StandardAttachment[];
   templateInstructions: Record<StyleTemplateId, string>;
 }

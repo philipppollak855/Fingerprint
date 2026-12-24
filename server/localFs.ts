@@ -263,13 +263,12 @@ function resolveNonCollidingFsDir(
 }
 
 /**
- * Writes finished handover files + attachments directly onto a verified removable USB drive.
- * Never overwrites or merges into an existing folder, and NEVER writes `.abdruck-fall.json`
- * or any hidden metadata onto customer USB sticks.
+ * Writes finished handover files + global attachments directly into the root of a verified
+ * removable customer USB drive — NO case subfolder and NEVER any hidden metadata files.
  */
 export async function writeHandoverToLocalUsb(params: {
   drivePath: string;
-  folderName: string;
+  folderName?: string;
   caseId?: string;
   caseNumber?: string;
   files: WritableFilePayload[];
@@ -287,14 +286,8 @@ export async function writeHandoverToLocalUsb(params: {
     );
   }
 
-  const safeFolder = sanitizeFsSegment(params.folderName, 'Fingerabdruck');
-  const targetDir = resolveNonCollidingFsDir(
-    matched.mountPath,
-    safeFolder,
-    params.caseId,
-    params.caseNumber,
-    { writeMarker: false },
-  );
+  const targetDir = path.resolve(matched.mountPath);
+  fs.mkdirSync(targetDir, { recursive: true });
 
   let written = 0;
   for (const file of params.files) {

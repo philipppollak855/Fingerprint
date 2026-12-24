@@ -172,17 +172,26 @@ export function CameraAssistantView({
     if (!track || typeof track.getCapabilities !== 'function') return;
     const caps = track.getCapabilities() as Record<string, unknown>;
     const modes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+    const preserveTorch = Boolean(torchRef.current || caps.torch);
     if (modes.includes('single-shot')) {
+      const singleShotConstraint: Record<string, unknown> = { focusMode: 'single-shot' };
+      if (preserveTorch) {
+        singleShotConstraint.torch = torchRef.current;
+      }
       track
         .applyConstraints({
-          advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
+          advanced: [singleShotConstraint as MediaTrackConstraintSet],
         })
         .then(() => {
           if (modes.includes('continuous')) {
             setTimeout(() => {
+              const continuousConstraint: Record<string, unknown> = { focusMode: 'continuous' };
+              if (Boolean(torchRef.current || caps.torch)) {
+                continuousConstraint.torch = torchRef.current;
+              }
               track
                 .applyConstraints({
-                  advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+                  advanced: [continuousConstraint as MediaTrackConstraintSet],
                 })
                 .catch(() => {});
             }, 380);
@@ -405,7 +414,7 @@ export function CameraAssistantView({
   );
 
   const applyTrackHardwareSettings = useCallback(
-    async (track: MediaStreamTrack, desiredZoom: number) => {
+    async (track: MediaStreamTrack, desiredZoom: number, desiredTorch?: boolean) => {
       if (typeof track.getCapabilities !== 'function') {
         hardwareZoomActiveRef.current = false;
         setHardwareZoomActive(false);
@@ -413,15 +422,57 @@ export function CameraAssistantView({
       }
 
       const caps = track.getCapabilities() as Record<string, unknown>;
-      setTorchSupported('torch' in caps);
+      const hasTorchCap = Boolean(caps.torch) || 'torch' in caps;
+      setTorchSupported(hasTorchCap);
+
+      const combinedAdvanced: Record<string, unknown> = {};
 
       // 1. Hardware optical / sensor zoom (much sharper than digital canvas cropping)
       const zoomCap = caps.zoom as { min?: number; max?: number } | undefined;
       if (zoomCap && typeof zoomCap.min === 'number' && typeof zoomCap.max === 'number') {
         const clamped = Math.max(zoomCap.min, Math.min(zoomCap.max, desiredZoom));
+        combinedAdvanced.zoom = clamped;
+      } else {
+        hardwareZoomActiveRef.current = false;
+        setHardwareZoomActive(false);
+      }
+
+      // 2. Always keep reliable hardware continuous autofocus active
+      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
+      setAutofocusSupported(
+        focusModes.includes('single-shot') || focusModes.includes('continuous'),
+      );
+      if (focusModes.includes('continuous')) {
+        combinedAdvanced.focusMode = 'continuous';
+      } else if (focusModes.includes('single-shot')) {
+        combinedAdvanced.focusMode = 'single-shot';
+      }
+
+      // 3. Preserve active torch state so zoom/focus updates NEVER turn off the LED flashlight
+      const wantTorch = desiredTorch ?? torchRef.current;
+      if (hasTorchCap || wantTorch) {
+        combinedAdvanced.torch = wantTorch;
+      }
+
+      if (Object.keys(combinedAdvanced).length > 0) {
         try {
           await track.applyConstraints({
-            advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+            advanced: [combinedAdvanced as MediaTrackConstraintSet],
+          });
+          if ('zoom' in combinedAdvanced) {
+            hardwareZoomActiveRef.current = true;
+            setHardwareZoomActive(true);
+          }
+          return;
+        } catch {
+          // Combined constraint rejected by device -> fall back to applying individually
+        }
+      }
+
+      if ('zoom' in combinedAdvanced) {
+        try {
+          await track.applyConstraints({
+            advanced: [{ zoom: combinedAdvanced.zoom } as MediaTrackConstraintSet],
           });
           hardwareZoomActiveRef.current = true;
           setHardwareZoomActive(true);
@@ -429,30 +480,26 @@ export function CameraAssistantView({
           hardwareZoomActiveRef.current = false;
           setHardwareZoomActive(false);
         }
-      } else {
-        hardwareZoomActiveRef.current = false;
-        setHardwareZoomActive(false);
       }
 
-      // 2. Always keep reliable hardware continuous autofocus active (never lock an arbitrary manual focusDistance,
-      //    which varies between meters & diopters across Android devices and causes severe out-of-focus blur)
-      const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-      setAutofocusSupported(
-        focusModes.includes('single-shot') || focusModes.includes('continuous'),
-      );
-
-      try {
-        if (focusModes.includes('continuous')) {
+      if ('focusMode' in combinedAdvanced) {
+        try {
           await track.applyConstraints({
-            advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
+            advanced: [{ focusMode: combinedAdvanced.focusMode } as MediaTrackConstraintSet],
           });
-        } else if (focusModes.includes('single-shot')) {
-          await track.applyConstraints({
-            advanced: [{ focusMode: 'single-shot' } as MediaTrackConstraintSet],
-          });
+        } catch {
+          // ignore optional focus constraint error
         }
-      } catch {
-        // ignore optional focus constraint error
+      }
+
+      if (wantTorch) {
+        try {
+          await track.applyConstraints({
+            advanced: [{ torch: true } as MediaTrackConstraintSet],
+          });
+        } catch {
+          // handled by dedicated torch effect + native Android fallback
+        }
       }
     },
     [],
@@ -587,6 +634,16 @@ export function CameraAssistantView({
 
     return () => {
       active = false;
+      const nativeTorch = (
+        window as Window & {
+          AbdruckAndroidTorch?: { setTorch?: (enabled: boolean) => boolean };
+        }
+      ).AbdruckAndroidTorch;
+      try {
+        nativeTorch?.setTorch?.(false);
+      } catch {
+        // ignore
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
@@ -636,19 +693,116 @@ export function CameraAssistantView({
     void applyTrackHardwareSettings(track, currentZoom);
   }, [cameraMode, currentZoom, applyTrackHardwareSettings]);
 
-  // Apply physical torch constraint when supported on Android
+  // Apply physical torch via WebRTC constraints AND native Android CameraManager fallback
   useEffect(() => {
-    if (cameraMode !== 'live' || !torchSupported || !streamRef.current) return;
-    const track = streamRef.current.getVideoTracks()[0];
-    if (!track) return;
-    track
-      .applyConstraints({
-        advanced: [{ torch: torchOn } as MediaTrackConstraintSet],
-      })
-      .catch(() => {
-        // fallback silently
-      });
-  }, [cameraMode, torchOn, torchSupported]);
+    if (cameraMode !== 'live') return;
+    let cancelled = false;
+
+    async function syncPhysicalTorch() {
+      const nativeTorch = (
+        window as Window & {
+          AbdruckAndroidTorch?: { setTorch?: (enabled: boolean) => boolean };
+        }
+      ).AbdruckAndroidTorch;
+
+      const track = streamRef.current?.getVideoTracks()?.[0];
+      let appliedViaWebRtc = false;
+
+      if (track) {
+        // 1. Try standard Chromium/Android WebView advanced torch constraint (without gating on caps)
+        try {
+          await track.applyConstraints({
+            advanced: [{ torch: torchOn } as MediaTrackConstraintSet],
+          });
+          const trackSettings =
+            typeof track.getSettings === 'function'
+              ? (track.getSettings() as Record<string, unknown>)
+              : {};
+          if (trackSettings.torch === torchOn || torchSupported) {
+            appliedViaWebRtc = true;
+          }
+        } catch {
+          // try flat constraint format next
+        }
+
+        if (!appliedViaWebRtc && !cancelled) {
+          try {
+            await track.applyConstraints({ torch: torchOn } as MediaTrackConstraints);
+            const trackSettings =
+              typeof track.getSettings === 'function'
+                ? (track.getSettings() as Record<string, unknown>)
+                : {};
+            if (trackSettings.torch === torchOn) {
+              appliedViaWebRtc = true;
+            }
+          } catch {
+            // fall through to native Android CameraManager torch
+          }
+        }
+      }
+
+      if (cancelled) return;
+
+      // 2. Native Android CameraManager.setTorchMode fallback (essential on secondary Macro/Ultra-Wide lenses)
+      if (!appliedViaWebRtc && nativeTorch?.setTorch) {
+        try {
+          const ok = nativeTorch.setTorch(torchOn);
+          if (ok) return;
+        } catch {
+          // continue to main-lens switch fallback
+        }
+      } else if (!torchOn && nativeTorch?.setTorch) {
+        // Ensure native torch is always turned off too when toggling light off
+        try {
+          nativeTorch.setTorch(false);
+        } catch {
+          // ignore
+        }
+      }
+
+      // 3. If turning torch ON failed on a secondary lens without flash (e.g. Macro lens),
+      //    switch to the primary rear lens (which holds the physical LED flash) and enable torch.
+      if (
+        torchOn &&
+        !appliedViaWebRtc &&
+        rearLenses.length > 1 &&
+        rearLenses[0]?.deviceId &&
+        rearLenses[0].deviceId !== activeLensId
+      ) {
+        try {
+          if (streamRef.current) {
+            streamRef.current.getTracks().forEach((t) => t.stop());
+            streamRef.current = null;
+          }
+          const mainStream = await openRearStreamByDeviceId(rearLenses[0].deviceId);
+          if (mainStream && !cancelled) {
+            await attachLiveStream(mainStream);
+            const mainTrack = mainStream.getVideoTracks()[0];
+            if (mainTrack) {
+              await mainTrack
+                .applyConstraints({ advanced: [{ torch: true } as MediaTrackConstraintSet] })
+                .catch(() => {});
+            }
+          }
+        } catch {
+          // ignore fallback error
+        }
+      }
+    }
+
+    void syncPhysicalTorch();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cameraMode,
+    torchOn,
+    torchSupported,
+    rearLenses,
+    activeLensId,
+    openRearStreamByDeviceId,
+    attachLiveStream,
+  ]);
 
   // Real-time visual render + invisible oval quality analysis loop
   useEffect(() => {

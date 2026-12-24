@@ -64,7 +64,7 @@ import { StepSelect } from '../../components/StepSelect';
 import { StepProcess } from '../../components/StepProcess';
 import { StepHandover } from '../../components/StepHandover';
 import { NewCaseModal } from '../../components/NewCaseModal';
-import { AdminSettingsModal } from '../../components/AdminSettingsModal';
+import { AdminSettingsModal, type SettingsTab } from '../../components/AdminSettingsModal';
 import { MobileOfficeWizard } from '../../components/mobile/MobileOfficeWizard';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
 import { AppUpdateBanner } from '../../components/AppUpdateBanner';
@@ -120,6 +120,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
   const [newCaseOpen, setNewCaseOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('files');
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameFirst, setRenameFirst] = useState('');
   const [renameLast, setRenameLast] = useState('');
@@ -864,7 +865,10 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           onUpdatePhoto={handleUpdatePhoto}
           onMarkHandoverState={handleMarkHandoverState}
           onOpenNewCase={() => setNewCaseOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab('files');
+            setSettingsOpen(true);
+          }}
           onOpenRename={handleOpenRenameModal}
           onToggleArchive={handleToggleArchiveCase}
           onRequestDelete={() => {
@@ -904,7 +908,10 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         onFilterChange={setFilterTab}
         onSortChange={setSortOrder}
         onOpenNewCase={() => setNewCaseOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab('files');
+          setSettingsOpen(true);
+        }}
       />
 
       {/* Right Main Workspace */}
@@ -1207,6 +1214,10 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
               onMarkHandoverState={handleMarkHandoverState}
               onArchiveCase={handleToggleArchiveCase}
               onBackToProcess={() => setActiveStep(2)}
+              onOpenSettings={(tab) => {
+                setSettingsInitialTab(tab);
+                setSettingsOpen(true);
+              }}
             />
           )}
         </main>
@@ -1224,6 +1235,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
       <AdminSettingsModal
         isOpen={settingsOpen}
+        initialTab={settingsInitialTab}
         settings={settings}
         updater={updater}
         onSave={handleSaveAdminSettings}

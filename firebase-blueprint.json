@@ -224,6 +224,116 @@
         "updatedAt"
       ]
     },
+    "GlobalOfficeSettings": {
+      "title": "GlobalOfficeSettings",
+      "description": "Shared global office settings (company archive base path, archive folder syntax, and template instructions) synchronized across all workstations.",
+      "type": "object",
+      "properties": {
+        "archiveBasePath": {
+          "type": "string",
+          "description": "Global company archive root folder path (e.g. Z:\\Firmenarchiv\\Fingerabdruecke).",
+          "minLength": 0,
+          "maxLength": 260
+        },
+        "archivePathSyntax": {
+          "type": "string",
+          "description": "Folder pattern for archiving finished cases.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "usbFolderPrefix": {
+          "type": "string",
+          "description": "Legacy prefix retained for compatibility.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "templateInstructions": {
+          "type": "object",
+          "description": "Map of custom German instructions per style template."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the last staff member who updated global settings.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every global settings save."
+        }
+      },
+      "required": [
+        "archiveBasePath",
+        "archivePathSyntax",
+        "usbFolderPrefix",
+        "templateInstructions",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "GlobalOfficeAttachment": {
+      "title": "GlobalOfficeAttachment",
+      "description": "Globally configured Begleitdokument automatically included on customer USB handovers.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Filename placed onto the customer USB stick.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "description": "Short internal description for office staff.",
+          "minLength": 0,
+          "maxLength": 240
+        },
+        "enabledByDefault": {
+          "type": "boolean",
+          "description": "Whether this Begleitdokument is globally active for customer USB handovers."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type of the file.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "dataUrl": {
+          "type": "string",
+          "description": "Base64 data URL of the attachment (<= 750 KB).",
+          "minLength": 10,
+          "maxLength": 750000
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "Raw file size in bytes."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the staff member who uploaded or edited the attachment.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every write."
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "enabledByDefault",
+        "mimeType",
+        "dataUrl",
+        "sizeBytes",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
     "AdminMarker": {
       "title": "AdminMarker",
       "description": "Server-managed admin allowlist marker document.",
@@ -248,7 +358,15 @@
     },
     "/userSettings/{userId}": {
       "schema": { "$ref": "#/entities/UserOfficeSettings" },
-      "description": "Private office settings synchronized across all office devices of the authenticated user."
+      "description": "Legacy per-user office settings retained for backward compatibility."
+    },
+    "/globalSettings/{settingsId}": {
+      "schema": { "$ref": "#/entities/GlobalOfficeSettings" },
+      "description": "Global office settings (archive path & template instructions) shared across all authenticated workstations."
+    },
+    "/globalSettings/{settingsId}/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/GlobalOfficeAttachment" },
+      "description": "Global Begleitdokumente shared across all authenticated workstations for customer USB handovers."
     },
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminMarker" },

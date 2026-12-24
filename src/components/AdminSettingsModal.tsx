@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Cloud,
   Download,
   FileText,
   FolderCog,
+  FolderOpen,
   Plus,
   RotateCcw,
   ShieldCheck,
@@ -12,19 +14,29 @@ import {
 } from 'lucide-react';
 import type { AdminSettings, StandardAttachment, StyleTemplateId } from '../types';
 import { DEFAULT_ARCHIVE_SYNTAX, STYLE_TEMPLATES } from '../types';
-import { buildUsbFolderName, formatArchivePreviewPath } from '../utils/caseLogic';
+import { formatArchivePreviewPath } from '../utils/caseLogic';
 import type { UseAppUpdaterResult } from '../hooks/useAppUpdater';
 import { AppUpdateSettingsCard } from './AppUpdateBanner';
 
+export type SettingsTab = 'files' | 'folders' | 'templates' | 'updates';
+
 interface AdminSettingsModalProps {
   isOpen: boolean;
+  initialTab?: SettingsTab;
   settings: AdminSettings;
   updater?: UseAppUpdaterResult;
   onSave: (nextSettings: AdminSettings) => void;
   onClose: () => void;
 }
 
-type SettingsTab = 'files' | 'folders' | 'templates' | 'updates';
+interface ElectronDesktopBridge {
+  selectArchiveDirectory?: (defaultPath?: string) => Promise<{
+    ok: boolean;
+    cancelled?: boolean;
+    path?: string;
+    error?: string;
+  }>;
+}
 
 const PLACEHOLDERS = [
   { token: '{JAHR}', label: 'Jahr (z. B. 2026)' },
@@ -45,20 +57,29 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 export function AdminSettingsModal({
   isOpen,
+  initialTab = 'files',
   settings,
   updater,
   onSave,
   onClose,
 }: AdminSettingsModalProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>('files');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [draft, setDraft] = useState<AdminSettings>(settings);
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const desktopBridge =
+    typeof window !== 'undefined'
+      ? ((window as unknown as { abdruckDesktop?: ElectronDesktopBridge }).abdruckDesktop ?? null)
+      : null;
 
   useEffect(() => {
     if (isOpen) {
       setDraft(settings);
+      setActiveTab(initialTab);
+      setUploadNotice(null);
     }
-  }, [isOpen, settings]);
+  }, [isOpen, settings, initialTab]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -78,21 +99,39 @@ export function AdminSettingsModal({
     caseNumber: 'FA-2026-001',
   };
 
+  async function handlePickArchiveFolder() {
+    if (!desktopBridge?.selectArchiveDirectory) return;
+    const res = await desktopBridge.selectArchiveDirectory(draft.archiveBasePath || '');
+    if (res?.ok && res.path) {
+      setDraft((prev) => ({ ...prev, archiveBasePath: res.path }));
+    }
+  }
+
   async function handleUploadAttachment(files: FileList | null) {
     if (!files || files.length === 0) return;
+    setUploadNotice(null);
     const added: StandardAttachment[] = [];
+    let largeCount = 0;
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       const dataUrl = await readFileAsDataUrl(file);
+      if (dataUrl.length > 740000) {
+        largeCount++;
+      }
       added.push({
         id: `att-${Date.now()}-${i}`,
         name: file.name,
-        description: 'Eigenes Begleitdokument für USB-Übergabe',
+        description: 'Globales Begleitdokument für Kunden-USB-Sticks',
         enabledByDefault: true,
         mimeType: file.type || 'application/octet-stream',
         dataUrl,
         sizeBytes: file.size,
       });
+    }
+    if (largeCount > 0) {
+      setUploadNotice(
+        'Hinweis: Dateien über 500 KB werden lokal gespeichert, können aber nicht automatisch über die Cloud auf andere PCs übertragen werden.',
+      );
     }
     setDraft((prev) => ({
       ...prev,
@@ -151,9 +190,18 @@ export function AdminSettingsModal({
   }
 
   function handleSaveAndClose() {
-    onSave(draft);
+    onSave({
+      ...draft,
+      archiveBasePath: (draft.archiveBasePath || '').trim(),
+    });
     onClose();
   }
+
+  const trimmedBasePath = (draft.archiveBasePath || '').trim();
+  const sampleArchiveRel = formatArchivePreviewPath(draft.archivePathSyntax, sampleCase, '2026-12-23');
+  const fullArchivePreview = trimmedBasePath
+    ? `${trimmedBasePath.replace(/[\\/]+$/, '')}/${sampleArchiveRel}`
+    : sampleArchiveRel;
 
   return (
     <div
@@ -169,18 +217,22 @@ export function AdminSettingsModal({
         {/* Header */}
         <div className="flex items-start justify-between border-b border-[#EFEBE2] px-6 py-4">
           <div className="space-y-1">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 id="admin-settings-title" className="text-lg font-semibold text-[#23221F]">
-                Einstellungen (Admin)
+                Globale Einstellungen
               </h2>
+              <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#EDF6F0] px-2 py-0.5 text-[11px] font-medium text-[#285A3A]">
+                <Cloud className="h-3 w-3" aria-hidden="true" />
+                Global synchronisiert
+              </span>
               <span className="inline-flex items-center gap-1 rounded-md border border-[#E4D9C4] bg-[#F7F2E7] px-2 py-0.5 text-[11px] font-medium text-[#7A5D2E]">
                 <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-                Nur für Administratoren
+                Büro-Standard
               </span>
             </div>
             <p className="text-xs text-[#78746B]">
-              Verwalten Sie Standard-Dateien für die USB-Übergabe, die Archiv-Ordnerstruktur und
-              die hinterlegten Stil-Vorlagen.
+              Begleitdokumente und Firmenarchiv-Pfad werden hier einmalig global für alle Fälle und
+              Arbeitsplätze festgelegt.
             </p>
           </div>
           <button
@@ -195,7 +247,7 @@ export function AdminSettingsModal({
 
         {/* Navigation tabs */}
         <div className="border-b border-[#EFEBE2] bg-[#FAF8F4] px-6 pt-3">
-          <div role="tablist" aria-label="Einstellungsbereiche" className="flex gap-2">
+          <div role="tablist" aria-label="Einstellungsbereiche" className="flex gap-2 overflow-x-auto">
             <button
               type="button"
               role="tab"
@@ -208,7 +260,7 @@ export function AdminSettingsModal({
               }`}
             >
               <FileText className="h-4 w-4" aria-hidden="true" />
-              <span>Standard-Dateien (USB)</span>
+              <span>Begleitdokumente</span>
             </button>
 
             <button
@@ -223,7 +275,7 @@ export function AdminSettingsModal({
               }`}
             >
               <FolderCog className="h-4 w-4" aria-hidden="true" />
-              <span>Ordner-Syntax</span>
+              <span>Archivpfad</span>
             </button>
 
             <button
@@ -238,7 +290,7 @@ export function AdminSettingsModal({
               }`}
             >
               <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-              <span>Stil-Vorlagen anpassen</span>
+              <span>Stil-Vorlagen</span>
             </button>
 
             {updater && (
@@ -262,16 +314,17 @@ export function AdminSettingsModal({
 
         {/* Tab content */}
         <div className="flex-1 overflow-y-auto p-6">
-          {/* TAB 1: STANDARD ATTACHMENTS */}
+          {/* TAB 1: GLOBAL STANDARD ATTACHMENTS */}
           {activeTab === 'files' && (
             <div className="space-y-4">
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h3 className="text-sm font-semibold text-[#23221F]">
-                    Begleitdokumente für jeden Kunden-USB-Stick
+                    Globale Begleitdokumente für Kunden-USB-Sticks
                   </h3>
                   <p className="text-xs text-[#78746B]">
-                    Hochgeladene Dateien werden dauerhaft auf diesem Rechner gespeichert.
+                    Aktive Dateien werden automatisch bei jeder USB-Übergabe direkt mitkopiert und
+                    global für alle Arbeitsplätze gespeichert.
                   </p>
                 </div>
 
@@ -293,9 +346,15 @@ export function AdminSettingsModal({
                 </button>
               </div>
 
+              {uploadNotice && (
+                <div className="rounded-xl border border-[#E6C7BA] bg-[#FDF6F2] px-3.5 py-2.5 text-xs text-[#7C3A24]">
+                  {uploadNotice}
+                </div>
+              )}
+
               {draft.standardAttachments.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-[#DFD9CC] bg-[#FAF8F4] py-8 text-center text-sm text-[#78746B]">
-                  Noch keine Standard-Dateien hinterlegt.
+                  Noch keine globalen Begleitdokumente hinterlegt.
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -346,7 +405,7 @@ export function AdminSettingsModal({
                               }
                               className="h-4 w-4 rounded accent-[#4A6B5D]"
                             />
-                            <span>Standardmäßig aktiv</span>
+                            <span>Global aktiv</span>
                           </label>
 
                           <button
@@ -367,15 +426,51 @@ export function AdminSettingsModal({
             </div>
           )}
 
-          {/* TAB 2: FOLDER SYNTAX */}
+          {/* TAB 2: GLOBAL ARCHIVE PATH & FOLDER SYNTAX */}
           {activeTab === 'folders' && (
             <div className="space-y-5">
+              <div className="space-y-2">
+                <label
+                  htmlFor="archive-base-path-input"
+                  className="block text-sm font-semibold text-[#23221F]"
+                >
+                  Globaler Firmenarchiv-Pfad (Basisordner)
+                </label>
+                <p className="text-xs text-[#78746B]">
+                  Einmalig festgelegt – jeder Fall wird mit einem Klick geordnet unter diesem
+                  Netzwerk- oder Laufwerkspfad abgelegt.
+                </p>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    id="archive-base-path-input"
+                    data-testid="global-archive-base-path-input"
+                    type="text"
+                    placeholder="z. B. Z:\\Firmenarchiv\\Fingerabdruecke"
+                    value={draft.archiveBasePath ?? ''}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, archiveBasePath: e.target.value }))
+                    }
+                    className="flex-1 rounded-xl border border-[#DFD9CC] bg-white px-3.5 py-2.5 font-mono text-sm text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
+                  />
+                  {desktopBridge?.selectArchiveDirectory && (
+                    <button
+                      type="button"
+                      onClick={() => void handlePickArchiveFolder()}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-4 py-2.5 text-xs font-semibold text-[#254538] transition-colors hover:bg-[#DFECE5] whitespace-nowrap"
+                    >
+                      <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                      <span>Ordner wählen…</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="space-y-2">
                 <label
                   htmlFor="archive-syntax-input"
                   className="block text-sm font-semibold text-[#23221F]"
                 >
-                  Ordner-Syntax für das Firmenarchiv
+                  Ordner-Syntax im Firmenarchiv
                 </label>
                 <input
                   id="archive-syntax-input"
@@ -416,49 +511,30 @@ export function AdminSettingsModal({
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <label
-                  htmlFor="usb-prefix-input"
-                  className="block text-sm font-semibold text-[#23221F]"
-                >
-                  Ordner-Präfix auf dem Kunden-USB-Stick
-                </label>
-                <input
-                  id="usb-prefix-input"
-                  type="text"
-                  value={draft.usbFolderPrefix}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, usbFolderPrefix: e.target.value }))
-                  }
-                  className="w-full max-w-sm rounded-xl border border-[#DFD9CC] bg-white px-3.5 py-2 font-mono text-sm text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
-                />
-              </div>
-
               {/* Live preview */}
               <div className="rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] p-4 space-y-3">
                 <h4 className="text-xs font-semibold text-[#5F5C55]">
                   Live-Vorschau (Beispiel: Max Mustermann, 23.12.2026)
                 </h4>
                 <div>
-                  <p className="text-[11px] text-[#78746B]">Firmenarchiv:</p>
+                  <p className="text-[11px] text-[#78746B]">Firmenarchiv (mit Unterordnern):</p>
                   <p className="mt-0.5 break-all font-mono text-xs font-medium text-[#23221F]">
-                    {formatArchivePreviewPath(draft.archivePathSyntax, sampleCase, '2026-12-23')}
-                    <span className="text-[#6E6A61]"> (mit 01_Original & 02_Fertig)</span>
+                    {fullArchivePreview}
+                    <span className="text-[#6E6A61]"> (mit 01_Original &amp; 02_Fertig)</span>
                   </p>
                 </div>
                 <div>
                   <p className="text-[11px] text-[#78746B]">Kunden-USB-Stick:</p>
-                  <p className="mt-0.5 break-all font-mono text-xs font-medium text-[#23221F]">
-                    USB-Stick / {buildUsbFolderName(sampleCase, draft.usbFolderPrefix)} /
+                  <p className="mt-0.5 text-xs font-medium text-[#23221F]">
+                    Dateien werden direkt auf dem USB-Stick abgelegt – ohne eigenen Fallordner.
                   </p>
                 </div>
                 <p className="border-t border-[#EAE4D8] pt-2.5 text-[11px] leading-relaxed text-[#5F5C55]">
-                  <strong className="font-semibold text-[#233E33]">Schutz bei Namensgleichheit:</strong>{' '}
-                  Jeder Fall erhält automatisch seine eindeutige Fallnummer im Ordnernamen. Existiert
-                  auf dem Laufwerk bereits ein gleichnamiger Ordner eines anderen Falls, wird
-                  automatisch ein eigener Ordner (<span className="font-mono">_2</span>,{' '}
-                  <span className="font-mono">_3</span>, …) angelegt – es wird niemals zusammengefasst
-                  oder überschrieben.
+                  <strong className="font-semibold text-[#233E33]">Schutz im Firmenarchiv:</strong>{' '}
+                  Jeder Fall erhält automatisch seine eindeutige Fallnummer im Archiv-Ordnernamen.
+                  Existiert auf dem Laufwerk bereits ein gleichnamiger Ordner eines anderen Falls,
+                  wird automatisch ein eigener Ordner (<span className="font-mono">_2</span>,{' '}
+                  <span className="font-mono">_3</span>, …) angelegt.
                 </p>
               </div>
             </div>

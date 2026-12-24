@@ -445,9 +445,8 @@ export interface FilesystemActionResult {
 }
 
 /**
- * Opens OS directory picker for the USB stick, creates a unique case folder
- * (e.g. "Fingerabdruck_Nachname_Vorname_FA-2026-001", auto-suffixed _2/_3 on any disk collision),
- * and writes all finished fingerprint files plus selected standard PDF attachments.
+ * Opens OS directory picker for the USB stick and copies all selected fingerprint files
+ * plus globally active standard attachments directly into the chosen USB root (no subfolder).
  */
 export async function writeHandoverToUsb(params: {
   caseItem: CaseItem;
@@ -460,7 +459,7 @@ export async function writeHandoverToUsb(params: {
     return {
       ok: false,
       errorMessage:
-        'Ihr Browser erlaubt keinen direkten Ordnerzugriff. Nutzen Sie einfach den Button „Übergabe-Paket als ZIP herunterladen“.',
+        'Ihr Browser erlaubt keinen direkten Ordnerzugriff. Nutzen Sie einfach den Button „Als ZIP laden“.',
     };
   }
 
@@ -470,16 +469,6 @@ export async function writeHandoverToUsb(params: {
       mode: 'readwrite',
     });
 
-    const desiredFolderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
-    // Customer USB sticks must remain 100% clean: NEVER write .abdruck-fall.json onto USB sticks
-    const { dir: targetDir, folderName } = await resolveNonCollidingBrowserDir(
-      rootHandle,
-      desiredFolderName,
-      params.caseItem.id,
-      params.caseItem.caseNumber,
-      { writeMarker: false },
-    );
-
     const handoverFiles = selectExportFilesForHandover(
       params.caseItem,
       params.selectedFileIds,
@@ -488,18 +477,18 @@ export async function writeHandoverToUsb(params: {
     let written = 0;
 
     for (const file of handoverFiles) {
-      await writeFileToDir(targetDir, file.filename, dataUrlToBlob(file.dataUrl));
+      await writeFileToDir(rootHandle, file.filename, dataUrlToBlob(file.dataUrl));
       written++;
     }
 
     for (const attachment of params.selectedAttachments) {
-      await writeFileToDir(targetDir, attachment.name, dataUrlToBlob(attachment.dataUrl));
+      await writeFileToDir(rootHandle, attachment.name, dataUrlToBlob(attachment.dataUrl));
       written++;
     }
 
     return {
       ok: true,
-      folderName: `${rootHandle.name}/${folderName}`,
+      folderName: rootHandle.name,
       fileCount: written,
     };
   } catch (err) {
@@ -614,7 +603,7 @@ export async function downloadHandoverZip(params: {
   );
 
   const usbFolderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
-  const usbFolder = zip.folder(`USB-Stick/${usbFolderName}`);
+  const usbFolder = zip.folder('USB-Stick');
 
   let fileCount = 0;
   if (usbFolder) {
@@ -794,7 +783,6 @@ export async function writeHandoverToLocalBackendUsb(params: {
   includeOriginals?: boolean;
 }): Promise<FilesystemActionResult> {
   try {
-    const folderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
     const handoverFiles = selectExportFilesForHandover(
       params.caseItem,
       params.selectedFileIds,
@@ -810,7 +798,6 @@ export async function writeHandoverToLocalBackendUsb(params: {
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         drivePath: params.drivePath,
-        folderName,
         caseId: params.caseItem.id,
         caseNumber: params.caseItem.caseNumber,
         files,
@@ -834,7 +821,7 @@ export async function writeHandoverToLocalBackendUsb(params: {
 
     return {
       ok: true,
-      folderName: data.folderName || `${params.drivePath}/${folderName}`,
+      folderName: data.folderName || params.drivePath,
       fileCount: data.fileCount ?? files.length,
     };
   } catch {
@@ -862,6 +849,7 @@ export async function writeArchiveToLocalBackend(params: {
       headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         segments,
+        archiveBasePath: params.settings.archiveBasePath?.trim() || undefined,
         caseId: params.caseItem.id,
         caseNumber: params.caseItem.caseNumber,
         originalFiles: originalFiles.map((f) => ({ filename: f.filename, dataUrl: f.dataUrl })),

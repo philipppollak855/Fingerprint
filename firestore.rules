@@ -179,6 +179,64 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidGlobalSettings(data) {
+      return data.keys().hasAll([
+          'archiveBasePath',
+          'archivePathSyntax',
+          'usbFolderPrefix',
+          'templateInstructions',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'archiveBasePath',
+          'archivePathSyntax',
+          'usbFolderPrefix',
+          'templateInstructions',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.archiveBasePath is string && data.archiveBasePath.size() <= 260 &&
+        data.archivePathSyntax is string && data.archivePathSyntax.size() >= 1 && data.archivePathSyntax.size() <= 160 &&
+        data.usbFolderPrefix is string && data.usbFolderPrefix.size() >= 1 && data.usbFolderPrefix.size() <= 80 &&
+        isValidTemplateInstructions(data.templateInstructions) &&
+        isValidId(data.updatedBy) &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGlobalAttachment(data) {
+      return data.keys().hasAll([
+          'name',
+          'description',
+          'enabledByDefault',
+          'mimeType',
+          'dataUrl',
+          'sizeBytes',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name',
+          'description',
+          'enabledByDefault',
+          'mimeType',
+          'dataUrl',
+          'sizeBytes',
+          'updatedBy',
+          'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.description is string && data.description.size() <= 240 &&
+        data.enabledByDefault is bool &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
+        data.dataUrl is string && data.dataUrl.size() >= 10 && data.dataUrl.size() <= 750000 &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 600000 &&
+        isValidId(data.updatedBy) &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /test/connection (startup connectivity probe only)
     // -------------------------------------------------------------------------
@@ -219,6 +277,63 @@ service cloud.firestore {
         ]) &&
         (request.auth.uid == userId || isAdmin());
       allow delete: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /globalSettings/{settingsId} (Global Begleitdokumente & Archivpfad)
+    // -------------------------------------------------------------------------
+    match /globalSettings/{settingsId} {
+      allow get: if isVerified() && settingsId == 'office';
+      allow list: if false;
+      allow create: if isVerified() &&
+        settingsId == 'office' &&
+        isValidGlobalSettings(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerified() &&
+        settingsId == 'office' &&
+        isValidGlobalSettings(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'archiveBasePath',
+          'archivePathSyntax',
+          'usbFolderPrefix',
+          'templateInstructions',
+          'updatedBy',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /attachments/{attachmentId} {
+        function parentGlobalExists() {
+          return exists(/databases/$(database)/documents/globalSettings/$(settingsId));
+        }
+
+        allow get: if isVerified() && settingsId == 'office' && isValidId(attachmentId) && parentGlobalExists();
+        allow list: if isVerified() && settingsId == 'office' && parentGlobalExists();
+        allow create: if isVerified() &&
+          settingsId == 'office' &&
+          isValidId(attachmentId) &&
+          parentGlobalExists() &&
+          isValidGlobalAttachment(incoming()) &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerified() &&
+          settingsId == 'office' &&
+          isValidId(attachmentId) &&
+          parentGlobalExists() &&
+          isValidGlobalAttachment(incoming()) &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'description',
+            'enabledByDefault',
+            'mimeType',
+            'dataUrl',
+            'sizeBytes',
+            'updatedBy',
+            'updatedAt'
+          ]);
+        allow delete: if isVerified() && settingsId == 'office' && isValidId(attachmentId) && parentGlobalExists();
+      }
     }
 
     // -------------------------------------------------------------------------

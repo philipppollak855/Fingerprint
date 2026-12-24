@@ -36,13 +36,20 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Konsistenten Debug-Keystore für nahtlose App-Updates cachen
+      - name: Konsistenten Signatur-Keystore für nahtlose App-Updates cachen
         uses: actions/cache@v4
         with:
           path: ~/.android/debug.keystore
           key: abdruckmobil-debug-keystore-v1
+          restore-keys: |
+            abdruckmobil-debug-keystore-
 
-      - name: Android SDK Lizenzen akzeptieren & Keystore sicherstellen
+      - name: Android SDK Lizenzen akzeptieren & Signatur-Keystore sicherstellen
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
@@ -52,16 +59,32 @@ jobs:
             yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
           fi
           mkdir -p ~/.android
-          if [ ! -f ~/.android/debug.keystore ]; then
-            keytool -genkeypair -v \
-              -keystore ~/.android/debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=AbdruckMobil,O=AbdruckAtelier,C=DE"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Verwende dauerhaften Signatur-Keystore aus GitHub Secret."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > ~/.android/abdruckmobil-release.keystore
+            echo "SIGNING_STORE_FILE=${HOME}/.android/abdruckmobil-release.keystore" >> "$GITHUB_ENV"
+            echo "SIGNING_STORE_PASS=${ANDROID_KEYSTORE_PASSWORD:-android}" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_ALIAS=${ANDROID_KEY_ALIAS:-abdruckmobil}" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_PASS=${ANDROID_KEY_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-android}}" >> "$GITHUB_ENV"
+          else
+            if [ ! -f ~/.android/debug.keystore ]; then
+              echo "Erzeuge neuen konsistenten Keystore unter ~/.android/debug.keystore ..."
+              keytool -genkeypair -v \
+                -keystore ~/.android/debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=AbdruckMobil,O=AbdruckAtelier,C=DE"
+            else
+              echo "Gecachter Keystore unter ~/.android/debug.keystore wiederhergestellt."
+            fi
+            echo "SIGNING_STORE_FILE=${HOME}/.android/debug.keystore" >> "$GITHUB_ENV"
+            echo "SIGNING_STORE_PASS=android" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+            echo "SIGNING_KEY_PASS=android" >> "$GITHUB_ENV"
           fi
 
       - name: Abhängigkeiten installieren
@@ -81,7 +104,7 @@ jobs:
           VITE_UPDATE_REPO: ${{ github.repository }}
         run: npm run build:mobil
 
-      - name: Capacitor Android-Projekt erzeugen, Version setzen & Templates anwenden
+      - name: Capacitor Android-Projekt erzeugen, Version & Signatur setzen & Templates anwenden
         env:
           CI: 'true'
           CAPACITOR_TELEMETRY: 'false'
@@ -100,6 +123,21 @@ jobs:
             const runNum = Number(process.env.GITHUB_RUN_NUMBER || '1') || 1;
             g = g.replace(/versionCode\s+\d+/, 'versionCode ' + runNum);
             g = g.replace(/versionName\s+\"[^\"]+\"/, 'versionName \"1.0.' + runNum + '\"');
+
+            const signingBlock = [
+              '    signingConfigs {',
+              '        debug {',
+              '            storeFile file(System.getenv(\"SIGNING_STORE_FILE\") ?: (System.getProperty(\"user.home\") + \"/.android/debug.keystore\"))',
+              '            storePassword System.getenv(\"SIGNING_STORE_PASS\") ?: \"android\"',
+              '            keyAlias System.getenv(\"SIGNING_KEY_ALIAS\") ?: \"androiddebugkey\"',
+              '            keyPassword System.getenv(\"SIGNING_KEY_PASS\") ?: \"android\"',
+              '        }',
+              '    }',
+            ].join('\n');
+
+            if (!g.includes('SIGNING_STORE_FILE')) {
+              g = g.replace(/buildTypes\s*\{/, signingBlock + '\n    buildTypes {');
+            }
             fs.writeFileSync(gradlePath, g, 'utf8');
           "
           npx cap sync android
@@ -110,7 +148,7 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: APK-Datei benennen & Update-Manifest erstellen
+      - name: APK-Datei benennen, Signatur prüfen & Update-Manifest erstellen
         run: |
           mkdir -p release-apk
           APK_SOURCE=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
@@ -119,6 +157,7 @@ jobs:
             exit 1
           fi
           cp "$APK_SOURCE" release-apk/AbdruckMobil-Android.apk
+          keytool -printcert -jarfile release-apk/AbdruckMobil-Android.apk | grep -E "SHA256:|Owner:" || true
           node scripts/generate-update-manifest.mjs mobil release-apk/AbdruckMobil-Android.apk release-apk
           ls -lh release-apk/AbdruckMobil-Android.apk release-apk/update-manifest.json
 

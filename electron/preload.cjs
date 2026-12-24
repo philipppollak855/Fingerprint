@@ -20,3 +20,8 @@ contextBridge.exposeInMainWorld('abdruckDesktopUpdater', {
     };
   },
 });
+
+contextBridge.exposeInMainWorld('abdruckDesktop', {
+  selectArchiveDirectory: (defaultPath) =>
+    ipcRenderer.invoke('abdruck-desktop:select-directory', defaultPath || ''),
+});

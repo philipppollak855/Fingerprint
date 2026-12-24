@@ -271,26 +271,27 @@ export function UsbDrivePickerModal({
             </div>
           )}
 
-          {/* Clean Target Folder & Privacy Info */}
+          {/* Clean Target Drive & Privacy Info */}
           <div className="rounded-2xl border border-[#EAE5DA] bg-[#FAF8F4] p-4 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-[#5F5C55]">Zielordner auf dem Datenträger</span>
+              <span className="font-semibold text-[#5F5C55]">Ziel auf dem USB-Stick</span>
               <span className="font-medium text-[#2E5040] tabular-nums">
                 {fileCount} Fingerabdruck-{fileCount === 1 ? 'Datei' : 'Dateien'}
                 {attachmentCount > 0
-                  ? ` + ${attachmentCount} ${attachmentCount === 1 ? 'Anhang' : 'Anhänge'}`
+                  ? ` + ${attachmentCount} ${attachmentCount === 1 ? 'Begleitdokument' : 'Begleitdokumente'}`
                   : ''}
               </span>
             </div>
             <p className="break-all rounded-xl border border-[#E5E0D5] bg-white px-3 py-2 font-mono text-xs font-medium text-[#23221F]">
-              {activeDrive ? `${activeDrive.mountPath}` : 'USB-Stick / '}
-              {targetFolderName} /
+              {activeDrive
+                ? `${activeDrive.mountPath} (direkt kopieren – ohne Fallordner)`
+                : 'USB-Stick (Dateien direkt kopieren – ohne Fallordner)'}
             </p>
             <div className="flex items-start gap-2 pt-0.5 text-[11px] leading-relaxed text-[#5F5C55]">
               <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
               <span>
-                Es werden ausschließlich die gewählten Kundendateien (JPG, PNG, SVG &amp; Anhänge)
-                übertragen – ohne interne Systemdateien. Bestehende Ordner werden niemals überschrieben.
+                Es werden ausschließlich die gewählten Dateien und global aktiven Begleitdokumente
+                direkt auf den USB-Stick kopiert – ohne Fallordner und ohne interne Systemdateien.
               </span>
             </div>
           </div>

@@ -33,8 +33,13 @@ import { CaseDetailView } from '../../components/field/CaseDetailView';
 import { FieldSettingsSheet } from '../../components/field/FieldSettingsSheet';
 import { AppUpdateBanner } from '../../components/AppUpdateBanner';
 import { useAppUpdater } from '../../hooks/useAppUpdater';
+import {
+  DEFAULT_EXIT_DOUBLE_TAP_MS,
+  resolveMobileBackAction,
+  type MobileAppScreen,
+} from '../../field/androidBackLogic';
 
-type AppScreen = 'vault' | 'name_entry' | 'camera' | 'review' | 'detail' | 'sent_confirmation';
+type AppScreen = MobileAppScreen;
 
 interface MobileFieldAppProps {
   onOpenDesktopApp?: () => void;
@@ -86,6 +91,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
 
   const [syncProgressMap, setSyncProgressMap] = useState<Record<string, number>>({});
   const [syncNoticeMap, setSyncNoticeMap] = useState<Record<string, string>>({});
+  const [exitBackHintVisible, setExitBackHintVisible] = useState(false);
+
+  const lastRootBackTapRef = useRef<number>(0);
+  const exitHintTimerRef = useRef<number | null>(null);
 
   const casesRef = useRef<FieldCase[]>(cases);
   const settingsRef = useRef<FieldSettings>(settings);
@@ -158,23 +167,54 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
     setScreen(next);
   }, []);
 
-  useEffect(() => {
-    const onPopState = () => {
-      if (settingsOpenRef.current) {
-        setSettingsOpen(false);
-        return;
+  const handleBackNavigation = useCallback((): 'handled' | 'exit_confirmed' => {
+    const decision = resolveMobileBackAction({
+      screen: screenRef.current,
+      settingsOpen: settingsOpenRef.current,
+      hasActiveCase: Boolean(activeCaseIdRef.current),
+      lastRootBackTapAtMs: lastRootBackTapRef.current,
+      nowMs: Date.now(),
+    });
+
+    if (decision.action === 'close_settings') {
+      setSettingsOpen(false);
+      return 'handled';
+    }
+
+    if (decision.action === 'navigate') {
+      if (decision.clearPendingShot) setPendingShot(null);
+      if (decision.clearActiveCase) setActiveCaseId(null);
+      setScreen(decision.nextScreen);
+      return 'handled';
+    }
+
+    if (decision.action === 'prompt_exit') {
+      lastRootBackTapRef.current = decision.nextLastRootBackTapAtMs;
+      setExitBackHintVisible(true);
+      if (exitHintTimerRef.current !== null) {
+        window.clearTimeout(exitHintTimerRef.current);
       }
-      const cur = screenRef.current;
-      if (cur === 'review') {
-        setPendingShot(null);
-        setScreen('camera');
-      } else if (cur === 'camera') {
-        setScreen(activeCaseIdRef.current ? 'detail' : 'name_entry');
-      } else if (cur === 'name_entry' || cur === 'detail' || cur === 'sent_confirmation') {
-        setActiveCaseId(null);
-        setScreen('vault');
-      } else {
-        // Already on vault root: keep guard entry so Back never jumps to chooser
+      exitHintTimerRef.current = window.setTimeout(() => {
+        setExitBackHintVisible(false);
+        exitHintTimerRef.current = null;
+      }, DEFAULT_EXIT_DOUBLE_TAP_MS);
+      return 'handled';
+    }
+
+    lastRootBackTapRef.current = 0;
+    setExitBackHintVisible(false);
+    return 'exit_confirmed';
+  }, []);
+
+  useEffect(() => {
+    const win = window as Window & {
+      __abdruckHandleAndroidBack?: () => 'handled' | 'exit_confirmed';
+    };
+    win.__abdruckHandleAndroidBack = handleBackNavigation;
+
+    const onPopState = () => {
+      const outcome = handleBackNavigation();
+      if (outcome === 'handled' && screenRef.current === 'vault' && !settingsOpenRef.current) {
         window.history.pushState(
           { appRoute: 'mobil', appGuard: 'active', mobilScreen: 'vault' },
           '',
@@ -183,8 +223,14 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
       }
     };
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+    return () => {
+      delete win.__abdruckHandleAndroidBack;
+      window.removeEventListener('popstate', onPopState);
+      if (exitHintTimerRef.current !== null) {
+        window.clearTimeout(exitHintTimerRef.current);
+      }
+    };
+  }, [handleBackNavigation]);
 
   const activeCase = useMemo(
     () => (activeCaseId ? cases.find((c) => c.caseId === activeCaseId) ?? null : null),
@@ -690,6 +736,17 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
         onOpenDesktopApp={onOpenDesktopApp}
         onOpenHome={onOpenHome}
       />
+
+      {exitBackHintVisible && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="android-exit-back-hint"
+          className="fixed bottom-20 left-1/2 z-50 w-max max-w-[90vw] -translate-x-1/2 rounded-2xl bg-[#23221F]/92 px-4 py-2.5 text-center text-xs font-medium text-white shadow-lg backdrop-blur-md"
+        >
+          Erneut „Zurück“ tippen, um AbdruckMobil zu schließen
+        </div>
+      )}
     </>
   );
 }

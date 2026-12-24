@@ -2,13 +2,21 @@ package de.abdruckatelier.mobil;
 
 import android.Manifest;
 import android.app.Dialog;
+import android.content.ContentResolver;
+import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Message;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -19,6 +27,7 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
@@ -30,8 +39,10 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -42,17 +53,41 @@ import java.util.Locale;
  * Custom Capacitor MainActivity for AbdruckMobil.
  * 1. Keeps Firebase Google signInWithPopup inside an in-app WebView Dialog (onCreateWindow)
  *    so sessionStorage and window.opener stay intact and never bounce to an external browser.
- * 2. Ensures Android runtime CAMERA permission is granted and forwards WebView getUserMedia requests.
- * 3. Exposes native AbdruckAndroidUpdater JS bridge to check GitHub Release manifests without CORS,
- *    download updated APKs with progress + SHA-256 verification, and open Android's native installer.
+ * 2. Intercepts Android hardware/gesture Back via OnBackPressedDispatcher so Back navigates
+ *    within AbdruckMobil and requires double-tap on the home screen before leaving the app.
+ * 3. Exposes native AbdruckAndroidTorch bridge (CameraManager.setTorchMode) as a reliable LED
+ *    flashlight fallback alongside WebRTC track torch constraints.
+ * 4. Ensures Android runtime CAMERA permission is granted and forwards WebView getUserMedia requests.
+ * 5. Exposes native AbdruckAndroidUpdater JS bridge for SHA-256 verified APK auto-updates.
  */
 public class MainActivity extends BridgeActivity {
     private static final int CAMERA_PERMISSION_REQUEST_CODE = 2048;
     private PermissionRequest pendingWebViewPermissionRequest;
+    private String cachedRearFlashCameraId = null;
+    private boolean nativeTorchEnabled = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Route native Android Back button / gesture through AbdruckMobil's in-app router
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (bridge != null && bridge.getWebView() != null) {
+                    bridge.getWebView().evaluateJavascript(
+                            "(function(){ return window.__abdruckHandleAndroidBack ? window.__abdruckHandleAndroidBack() : 'exit_confirmed'; })()",
+                            result -> {
+                                if ("\"exit_confirmed\"".equals(result)) {
+                                    moveTaskToBack(true);
+                                }
+                            }
+                    );
+                } else {
+                    moveTaskToBack(true);
+                }
+            }
+        });
 
         if (this.bridge != null && this.bridge.getWebView() != null) {
             WebView webView = this.bridge.getWebView();
@@ -78,6 +113,7 @@ public class MainActivity extends BridgeActivity {
             cookieManager.setAcceptThirdPartyCookies(webView, true);
 
             webView.addJavascriptInterface(new AndroidUpdaterBridge(), "AbdruckAndroidUpdater");
+            webView.addJavascriptInterface(new AndroidTorchBridge(), "AbdruckAndroidTorch");
 
             webView.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
                 @Override
@@ -198,6 +234,85 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onPause() {
+        super.onPause();
+        if (nativeTorchEnabled) {
+            setNativeTorchInternal(false);
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        if (nativeTorchEnabled) {
+            setNativeTorchInternal(false);
+        }
+        super.onDestroy();
+    }
+
+    private String findRearFlashCameraId(CameraManager cm) {
+        if (cachedRearFlashCameraId != null) {
+            return cachedRearFlashCameraId;
+        }
+        try {
+            String fallbackFlashId = null;
+            for (String id : cm.getCameraIdList()) {
+                CameraCharacteristics chars = cm.getCameraCharacteristics(id);
+                Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                if (!Boolean.TRUE.equals(hasFlash)) continue;
+                Integer facing = chars.get(CameraCharacteristics.LENS_FACING);
+                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
+                    cachedRearFlashCameraId = id;
+                    return id;
+                }
+                if (fallbackFlashId == null) {
+                    fallbackFlashId = id;
+                }
+            }
+            cachedRearFlashCameraId = fallbackFlashId;
+            return fallbackFlashId;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean setNativeTorchInternal(boolean enabled) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return false;
+        }
+        try {
+            CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+            if (cm == null) return false;
+            String cameraId = findRearFlashCameraId(cm);
+            if (cameraId == null) return false;
+            cm.setTorchMode(cameraId, enabled);
+            nativeTorchEnabled = enabled;
+            return true;
+        } catch (Exception e) {
+            if (!enabled) {
+                nativeTorchEnabled = false;
+            }
+            return false;
+        }
+    }
+
+    private class AndroidTorchBridge {
+        @JavascriptInterface
+        public boolean setTorch(boolean enabled) {
+            return setNativeTorchInternal(enabled);
+        }
+
+        @JavascriptInterface
+        public boolean isAvailable() {
+            try {
+                CameraManager cm = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
+                return cm != null && findRearFlashCameraId(cm) != null;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+    }
+
+    @Override
     public void onRequestPermissionsResult(
             int requestCode,
             @NonNull String[] permissions,
@@ -291,6 +406,78 @@ public class MainActivity extends BridgeActivity {
             sb.append(String.format(Locale.ROOT, "%02x", b));
         }
         return sb.toString();
+    }
+
+    private String extractCertSha256(PackageInfo pInfo) {
+        if (pInfo == null) return null;
+        try {
+            Signature[] sigs = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && pInfo.signingInfo != null) {
+                sigs = pInfo.signingInfo.hasMultipleSigners()
+                        ? pInfo.signingInfo.getApkContentsSigners()
+                        : pInfo.signingInfo.getSigningCertificateHistory();
+            } else {
+                //noinspection deprecation
+                sigs = pInfo.signatures;
+            }
+            if (sigs == null || sigs.length == 0 || sigs[0] == null) return null;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return bytesToHex(md.digest(sigs[0].toByteArray()));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String getInstalledSigningCertSha256() {
+        try {
+            int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? PackageManager.GET_SIGNING_CERTIFICATES
+                    : PackageManager.GET_SIGNATURES;
+            PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), flags);
+            return extractCertSha256(pInfo);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String getApkSigningCertSha256(File apkFile) {
+        try {
+            int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? PackageManager.GET_SIGNING_CERTIFICATES
+                    : PackageManager.GET_SIGNATURES;
+            PackageInfo pInfo = getPackageManager().getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+            return extractCertSha256(pInfo);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean copyApkToPublicDownloads(File sourceApk, String displayName) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, displayName);
+                values.put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive");
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                ContentResolver resolver = getContentResolver();
+                Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return false;
+                try (InputStream in = new FileInputStream(sourceApk);
+                     OutputStream out = resolver.openOutputStream(uri)) {
+                    if (out == null) return false;
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                    }
+                    out.flush();
+                }
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private class AndroidUpdaterBridge {
@@ -409,6 +596,24 @@ public class MainActivity extends BridgeActivity {
                     }
 
                     final File finalApk = apkFile;
+                    final String installedSig = getInstalledSigningCertSha256();
+                    final String incomingSig = getApkSigningCertSha256(finalApk);
+                    final boolean signatureMismatch = installedSig != null
+                            && incomingSig != null
+                            && !installedSig.equalsIgnoreCase(incomingSig);
+
+                    if (signatureMismatch) {
+                        boolean savedToDownloads = copyApkToPublicDownloads(finalApk, "AbdruckMobil-Update.apk");
+                        emitUpdateEvent(
+                                "available",
+                                100,
+                                savedToDownloads
+                                        ? "Diese installierte Version nutzt noch eine ältere Signatur. Die neue APK wurde unter „Downloads/AbdruckMobil-Update.apk“ gespeichert – bitte AbdruckMobil einmalig deinstallieren und diese Datei installieren. Danach funktionieren alle künftigen Updates automatisch."
+                                        : "Diese installierte Version nutzt noch eine ältere Signatur. Bitte AbdruckMobil einmalig deinstallieren und die aktuelle APK neu installieren – danach funktionieren alle künftigen Updates automatisch."
+                        );
+                        return;
+                    }
+
                     runOnUiThread(() -> {
                         try {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O

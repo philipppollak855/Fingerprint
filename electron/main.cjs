@@ -417,6 +417,27 @@ function registerUpdaterIpc() {
   ipcMain.handle('abdruck-updater:download-and-install', async (_event, remote) => {
     return performDesktopUpdateInstall(remote);
   });
+
+  ipcMain.handle('abdruck-desktop:select-directory', async (_event, defaultPath) => {
+    try {
+      const result = await dialog.showOpenDialog(mainWindow || undefined, {
+        title: 'Globalen Firmenarchiv-Ordner auswählen',
+        defaultPath: typeof defaultPath === 'string' && defaultPath.trim() ? defaultPath.trim() : undefined,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+        return { ok: false, cancelled: true, path: '' };
+      }
+      return { ok: true, cancelled: false, path: result.filePaths[0] };
+    } catch (err) {
+      return {
+        ok: false,
+        cancelled: false,
+        path: '',
+        error: err instanceof Error ? err.message : 'Ordner-Auswahl fehlgeschlagen.',
+      };
+    }
+  });
 }
 
 function scheduleBackgroundUpdateChecks() {

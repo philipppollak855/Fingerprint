@@ -23,6 +23,7 @@ import type {
   FingerprintPhoto,
   FingertipMaskRect,
   QualityRating,
+  StandardAttachment,
   StyleTemplateId,
 } from '../types';
 import { DEFAULT_FINE_TUNE } from '../types';
@@ -645,18 +646,97 @@ export function subscribeCloudCases(
   );
 }
 
+const GLOBAL_SETTINGS_DOC_ID = 'office';
+const MAX_CLOUD_ATTACHMENT_DATA_URL_LEN = 740000;
+const MAX_CLOUD_ATTACHMENT_BYTES = 580000;
+
+function sanitizeAttachmentDocId(rawId: string): string {
+  const cleaned = String(rawId || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+  return cleaned || `att_${Date.now()}`;
+}
+
 /**
- * Loads synced office settings from `/userSettings/{uid}` (merges with local standard PDF attachments).
+ * Loads globally synchronized office settings (Begleitdokumente + Archivpfad + Vorlagen)
+ * from `/globalSettings/office` & `/globalSettings/office/attachments`.
+ * Falls back to legacy `/userSettings/{uid}` on first migration if global doc does not exist yet.
  */
 export async function loadCloudUserSettings(
   user: User,
   fallbackSettings: AdminSettings,
 ): Promise<AdminSettings> {
-  const path = `userSettings/${user.uid}`;
+  const globalPath = `globalSettings/${GLOBAL_SETTINGS_DOC_ID}`;
   try {
-    const snap = await getDoc(doc(db, 'userSettings', user.uid));
-    if (!snap.exists()) return fallbackSettings;
-    const d = snap.data();
+    const globalRef = doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID);
+    const globalSnap = await getDoc(globalRef);
+
+    if (globalSnap.exists()) {
+      const d = globalSnap.data();
+      const ti = d.templateInstructions as Record<string, string> | undefined;
+
+      let cloudAttachments: StandardAttachment[] | null = null;
+      try {
+        const attSnap = await getDocs(
+          query(collection(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments'), limit(30)),
+        );
+        if (!attSnap.empty) {
+          cloudAttachments = attSnap.docs
+            .map((docSnap) => {
+              const ad = docSnap.data();
+              if (typeof ad.name !== 'string' || typeof ad.dataUrl !== 'string') return null;
+              return {
+                id: docSnap.id,
+                name: ad.name,
+                description: typeof ad.description === 'string' ? ad.description : '',
+                enabledByDefault: Boolean(ad.enabledByDefault),
+                mimeType: typeof ad.mimeType === 'string' ? ad.mimeType : 'application/octet-stream',
+                dataUrl: ad.dataUrl,
+                sizeBytes: typeof ad.sizeBytes === 'number' ? ad.sizeBytes : ad.dataUrl.length,
+              } satisfies StandardAttachment;
+            })
+            .filter((x): x is StandardAttachment => x !== null)
+            .sort((a, b) => a.name.localeCompare(b.name, 'de'));
+        } else {
+          // Empty collection on an already-initialized global doc means global attachments were explicitly cleared
+          cloudAttachments = [];
+        }
+      } catch {
+        cloudAttachments = null;
+      }
+
+      return {
+        ...fallbackSettings,
+        archiveBasePath:
+          typeof d.archiveBasePath === 'string'
+            ? d.archiveBasePath
+            : fallbackSettings.archiveBasePath ?? '',
+        archivePathSyntax:
+          typeof d.archivePathSyntax === 'string' && d.archivePathSyntax.trim()
+            ? d.archivePathSyntax
+            : fallbackSettings.archivePathSyntax,
+        usbFolderPrefix:
+          typeof d.usbFolderPrefix === 'string' && d.usbFolderPrefix.trim()
+            ? d.usbFolderPrefix
+            : fallbackSettings.usbFolderPrefix,
+        standardAttachments:
+          cloudAttachments !== null ? cloudAttachments : fallbackSettings.standardAttachments,
+        templateInstructions: {
+          'classic-white':
+            ti?.['classic-white'] ?? fallbackSettings.templateInstructions['classic-white'],
+          'engraving-transparent':
+            ti?.['engraving-transparent'] ??
+            fallbackSettings.templateInstructions['engraving-transparent'],
+          'memorial-card':
+            ti?.['memorial-card'] ?? fallbackSettings.templateInstructions['memorial-card'],
+        },
+      };
+    }
+
+    // One-time fallback to legacy per-user settings if global doc has not been initialized yet
+    const legacySnap = await getDoc(doc(db, 'userSettings', user.uid));
+    if (!legacySnap.exists()) return fallbackSettings;
+    const d = legacySnap.data();
     const ti = d.templateInstructions as Record<string, string> | undefined;
     return {
       ...fallbackSettings,
@@ -679,7 +759,7 @@ export async function loadCloudUserSettings(
       },
     };
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, path);
+    handleFirestoreError(error, OperationType.GET, globalPath);
   }
 }
 
@@ -687,10 +767,10 @@ export async function saveCloudUserSettings(
   settings: AdminSettings,
   user: User,
 ): Promise<void> {
-  const path = `userSettings/${user.uid}`;
-  const ref = doc(db, 'userSettings', user.uid);
+  const globalPath = `globalSettings/${GLOBAL_SETTINGS_DOC_ID}`;
+  const ref = doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID);
   const payload = {
-    ownerId: user.uid,
+    archiveBasePath: clampStr((settings.archiveBasePath || '').trim(), 260),
     archivePathSyntax: clampStr(settings.archivePathSyntax || '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}', 160),
     usbFolderPrefix: clampStr(settings.usbFolderPrefix || 'Fingerabdruck', 80),
     templateInstructions: {
@@ -698,22 +778,58 @@ export async function saveCloudUserSettings(
       'engraving-transparent': clampStr(settings.templateInstructions['engraving-transparent'], 1000),
       'memorial-card': clampStr(settings.templateInstructions['memorial-card'], 1000),
     },
+    updatedBy: user.uid,
     updatedAt: serverTimestamp(),
   };
 
   try {
     const existing = await getDoc(ref);
     if (existing.exists()) {
-      await updateDoc(ref, {
-        archivePathSyntax: payload.archivePathSyntax,
-        usbFolderPrefix: payload.usbFolderPrefix,
-        templateInstructions: payload.templateInstructions,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(ref, payload);
     } else {
       await setDoc(ref, payload);
     }
+
+    // Synchronize global Begleitdokumente subcollection (within Firestore per-doc size cap)
+    const attachmentsCol = collection(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments');
+    const existingAttSnap = await getDocs(query(attachmentsCol, limit(40)));
+    const existingIds = new Set(existingAttSnap.docs.map((d) => d.id));
+    const desiredIds = new Set<string>();
+
+    for (const att of settings.standardAttachments) {
+      if (!att.dataUrl || att.dataUrl.length > MAX_CLOUD_ATTACHMENT_DATA_URL_LEN) {
+        continue;
+      }
+      const docId = sanitizeAttachmentDocId(att.id);
+      desiredIds.add(docId);
+      const attRef = doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments', docId);
+      const safeSize = Math.min(
+        MAX_CLOUD_ATTACHMENT_BYTES,
+        Math.max(0, Math.round(att.sizeBytes || 0)),
+      );
+      const attPayload = {
+        name: clampStr(att.name || 'Begleitdokument', 160),
+        description: clampStr(att.description || '', 240),
+        enabledByDefault: Boolean(att.enabledByDefault),
+        mimeType: clampStr(att.mimeType || 'application/octet-stream', 120),
+        dataUrl: att.dataUrl,
+        sizeBytes: safeSize,
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      };
+      if (existingIds.has(docId)) {
+        await updateDoc(attRef, attPayload);
+      } else {
+        await setDoc(attRef, attPayload);
+      }
+    }
+
+    for (const staleId of existingIds) {
+      if (!desiredIds.has(staleId)) {
+        await deleteDoc(doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments', staleId));
+      }
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, globalPath);
   }
 }
