@@ -43,6 +43,7 @@ import type {
 } from '../../types';
 import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../../types';
 import {
+  buildUsbFolderName,
   formatCardFullName,
   formatDisplayName,
   formatGermanDate,
@@ -67,14 +68,19 @@ import { requestAutomaticExtraction } from '../../services/geminiService';
 import {
   collectCaseExportFiles,
   downloadHandoverZip,
+  fetchLocalDesktopCapabilities,
+  isDirectoryPickerSupported,
   loadIncludeOriginalsPreference,
   saveIncludeOriginalsPreference,
   shareOrDownloadSelectedFiles,
   writeArchiveToDrive,
+  writeHandoverToLocalBackendUsb,
   writeHandoverToUsb,
+  type LocalDesktopCapabilities,
 } from '../../services/storageService';
 import { StatusBadge } from '../CaseSidebar';
 import { PWAInstallButton } from '../PWAInstallButton';
+import { UsbDrivePickerModal } from '../UsbDrivePickerModal';
 
 type MobileOfficeStep = 0 | 1 | 2 | 3;
 
@@ -184,8 +190,27 @@ export function MobileOfficeWizard({
   const [exportBusy, setExportBusy] = useState<'usb' | 'archive' | 'share' | 'zip' | null>(null);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [caseMenuOpen, setCaseMenuOpen] = useState(false);
+  const [usbModalOpen, setUsbModalOpen] = useState(false);
+  const [localCaps, setLocalCaps] = useState<LocalDesktopCapabilities | null>(null);
+  const [selectedDrivePath, setSelectedDrivePath] = useState('');
+  const [scanningDrives, setScanningDrives] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  async function refreshMobileDrives() {
+    setScanningDrives(true);
+    try {
+      const caps = await fetchLocalDesktopCapabilities();
+      setLocalCaps(caps);
+      setSelectedDrivePath((prev) =>
+        prev && caps.removableDrives.some((d) => d.mountPath === prev)
+          ? prev
+          : caps.removableDrives[0]?.mountPath ?? '',
+      );
+    } finally {
+      setScanningDrives(false);
+    }
+  }
 
   // Sync step if user jumps from desktop or external state
   useEffect(() => {
@@ -321,6 +346,7 @@ export function MobileOfficeWizard({
         finalPreviewDataUrl: bundle.finalPreviewDataUrl,
         exportJpgDataUrl: bundle.exportJpgDataUrl,
         exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+        exportSvgDataUrl: bundle.exportSvgDataUrl,
         exportCardPngDataUrl: bundle.exportCardPngDataUrl,
       }));
     } finally {
@@ -587,29 +613,10 @@ export function MobileOfficeWizard({
         setExportNotice(`ZIP (${res.fileCount} Dateien) gespeichert.`);
         onMarkHandoverState({ usbSaved: true, archiveSaved: true, completed: true });
       } else if (kind === 'usb') {
-        const res = await writeHandoverToUsb({
-          caseItem: selectedCase,
-          settings,
-          selectedAttachments: defaultAttachments,
-          selectedFileIds,
-          includeOriginals,
-        });
-        if (!res.cancelled) {
-          if (res.ok) {
-            setExportNotice(`${res.fileCount ?? 0} Dateien auf USB-Stick gespeichert.`);
-            onMarkHandoverState({ usbSaved: true, completed: true });
-          } else {
-            const zip = await downloadHandoverZip({
-              caseItem: selectedCase,
-              settings,
-              selectedAttachments: defaultAttachments,
-              selectedFileIds,
-              includeOriginals,
-            });
-            setExportNotice(`USB-Ordner als ZIP (${zip.fileCount} Dateien) geladen.`);
-            onMarkHandoverState({ usbSaved: true, completed: true });
-          }
-        }
+        setExportBusy(null);
+        setUsbModalOpen(true);
+        void refreshMobileDrives();
+        return;
       } else if (kind === 'archive') {
         const res = await writeArchiveToDrive({
           caseItem: selectedCase,
@@ -1808,6 +1815,70 @@ export function MobileOfficeWizard({
             </div>
           </div>
         </div>
+      )}
+      {/* Large Internal USB Drive Picker Modal */}
+      {selectedCase && (
+        <UsbDrivePickerModal
+          open={usbModalOpen}
+          caseName={formatCardFullName(selectedCase)}
+          targetFolderName={buildUsbFolderName(selectedCase, settings.usbFolderPrefix)}
+          fileCount={chosenFinishedFiles.length}
+          attachmentCount={defaultAttachments.length}
+          drives={localCaps?.removableDrives ?? []}
+          selectedDrivePath={selectedDrivePath}
+          scanning={scanningDrives}
+          writing={exportBusy === 'usb'}
+          localBackendAvailable={Boolean(localCaps?.available)}
+          fsSupported={isDirectoryPickerSupported()}
+          onSelectDrive={setSelectedDrivePath}
+          onRefreshDrives={() => void refreshMobileDrives()}
+          onConfirmWrite={async (drivePath) => {
+            setExportBusy('usb');
+            try {
+              const res = await writeHandoverToLocalBackendUsb({
+                drivePath,
+                caseItem: selectedCase,
+                settings,
+                selectedAttachments: defaultAttachments,
+                selectedFileIds,
+                includeOriginals,
+              });
+              if (res.ok) {
+                setUsbModalOpen(false);
+                setExportNotice(`${res.fileCount ?? 0} Dateien auf USB-Stick gespeichert.`);
+                onMarkHandoverState({ usbSaved: true, completed: true });
+              } else {
+                setExportNotice(res.errorMessage || 'Schreiben auf USB-Stick fehlgeschlagen.');
+              }
+            } finally {
+              setExportBusy(null);
+            }
+          }}
+          onFallbackZip={() => {
+            setUsbModalOpen(false);
+            void runExportAction('zip');
+          }}
+          onManualBrowserFolder={async () => {
+            setExportBusy('usb');
+            try {
+              const res = await writeHandoverToUsb({
+                caseItem: selectedCase,
+                settings,
+                selectedAttachments: defaultAttachments,
+                selectedFileIds,
+                includeOriginals,
+              });
+              if (!res.cancelled && res.ok) {
+                setUsbModalOpen(false);
+                setExportNotice(`${res.fileCount ?? 0} Dateien im gewählten Ordner gespeichert.`);
+                onMarkHandoverState({ usbSaved: true, completed: true });
+              }
+            } finally {
+              setExportBusy(null);
+            }
+          }}
+          onClose={() => setUsbModalOpen(false)}
+        />
       )}
     </div>
   );

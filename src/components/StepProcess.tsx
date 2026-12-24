@@ -179,6 +179,7 @@ export function StepProcess({
       finalPreviewDataUrl: bundle.finalPreviewDataUrl,
       exportJpgDataUrl: bundle.exportJpgDataUrl,
       exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+      exportSvgDataUrl: bundle.exportSvgDataUrl,
       exportCardPngDataUrl: bundle.exportCardPngDataUrl,
     }));
   };
@@ -232,15 +233,21 @@ export function StepProcess({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fullName]);
 
-  // Ensure red overlay exists if a photo was loaded from storage already processed
+  // Ensure red overlay & high-res SVG exist if a photo was loaded from storage already processed
   useEffect(() => {
-    if (!activePhoto || !activePhoto.finalPreviewDataUrl || redOverlayMap[activePhoto.id]) {
+    if (
+      !activePhoto ||
+      !activePhoto.finalPreviewDataUrl ||
+      (redOverlayMap[activePhoto.id] && activePhoto.exportSvgDataUrl)
+    ) {
       return;
     }
     processFingerprintOutputs({
       sourceDataUrl: activePhoto.originalDataUrl,
       templateId: activePhoto.templateId ?? selectedTemplate,
+      selectedTemplates: getPhotoSelectedTemplates(activePhoto),
       fullName,
+      cardText: activePhoto.cardText,
       fineTune: activePhoto.fineTune,
       fingertipMask: activePhoto.fingertipMask,
     })
@@ -249,11 +256,20 @@ export function StepProcess({
           ...prev,
           [activePhoto.id]: bundle.redOverlayDataUrl,
         }));
+        if (!activePhoto.exportSvgDataUrl) {
+          onUpdatePhoto(activePhoto.id, (cur) => ({
+            ...cur,
+            exportJpgDataUrl: bundle.exportJpgDataUrl,
+            exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+            exportSvgDataUrl: bundle.exportSvgDataUrl,
+            ...(bundle.exportCardPngDataUrl ? { exportCardPngDataUrl: bundle.exportCardPngDataUrl } : {}),
+          }));
+        }
       })
       .catch(() => {
         // ignore background preview hydration error
       });
-  }, [activePhoto, fullName, redOverlayMap, selectedTemplate]);
+  }, [activePhoto, fullName, onUpdatePhoto, redOverlayMap, selectedTemplate]);
 
   if (!activePhoto) {
     return null;

@@ -68,8 +68,10 @@ export interface FingerprintPhoto {
   finalPreviewDataUrl?: string;
   /** Pure white JPG data URL for USB/Archive export */
   exportJpgDataUrl?: string;
-  /** Transparent RGBA PNG data URL for engraving/jewelry */
+  /** High-res transparent RGBA PNG data URL for engraving/jewelry */
   exportTransparentPngDataUrl?: string;
+  /** High-res vector SVG data URL for laser engraving, goldsmiths & print */
+  exportSvgDataUrl?: string;
   /** Memorial card PNG data URL (if memorial-card chosen) */
   exportCardPngDataUrl?: string;
   approvedForHandover?: boolean;

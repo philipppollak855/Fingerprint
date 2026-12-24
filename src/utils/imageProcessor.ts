@@ -12,18 +12,22 @@ import {
 import {
   computeForensicRidgeField,
   renderAlphaFromRidgeField,
+  renderHighResAlphaFromRidgeField,
   type CachedRidgeField,
   type FingertipMask,
 } from './fingerprintExtractor';
+import { vectorizeRidgeFieldToSvg } from './svgVectorizer';
 
 export interface ProcessedOutputBundle {
   /** Preview matching the selected style template */
   finalPreviewDataUrl: string;
-  /** Pure white background JPG for standard viewing/printing */
+  /** High-resolution (2400px+) pure white background JPG for standard viewing/printing */
   exportJpgDataUrl: string;
-  /** True RGBA transparent PNG for engraving & jewelry */
+  /** High-resolution (2400px+) true RGBA transparent PNG for engraving & jewelry */
   exportTransparentPngDataUrl: string;
-  /** Memorial card PNG (populated when memorial-card template is active) */
+  /** True infinitely scalable vector SVG for goldsmiths, laser engraving & print */
+  exportSvgDataUrl: string;
+  /** Print-ready 2160x2880 Memorial card PNG (populated when memorial-card template is active) */
   exportCardPngDataUrl?: string;
   /** Crimson-tinted transparent ridge layer for 1:1 authenticity overlay */
   redOverlayDataUrl: string;
@@ -61,7 +65,7 @@ async function getOrComputeRidgeField(
   }
 
   const img = await loadImage(sourceDataUrl);
-  const maxDim = 820;
+  const maxDim = 1100;
   const origW = img.naturalWidth || 540;
   const origH = img.naturalHeight || 680;
   const scale = Math.min(1, maxDim / Math.max(origW, origH));
@@ -207,10 +211,12 @@ function renderMemorialCardCanvas(
 ): HTMLCanvasElement {
   const cardW = 1080;
   const cardH = 1440;
+  const cardScale = 2; // 2160×2880 true 300-DPI print resolution
   const canvas = document.createElement('canvas');
-  canvas.width = cardW;
-  canvas.height = cardH;
+  canvas.width = cardW * cardScale;
+  canvas.height = cardH * cardScale;
   const ctx = canvas.getContext('2d')!;
+  ctx.scale(cardScale, cardScale);
 
   const resolved = resolveEffectiveCardText(cardText, fullName);
   const maxTextW = cardW - 216;
@@ -466,35 +472,64 @@ export async function processFingerprintOutputs(params: {
   }
 
   const field = await getOrComputeRidgeField(sourceDataUrl, fingertipMask);
-  const alpha = renderAlphaFromRidgeField(field, fineTune);
+  const nativeAlpha = renderAlphaFromRidgeField(field, fineTune);
   const { width, height } = field;
 
-  // 1. Pure white JPG (deep charcoal/black lines on pure #FFFFFF)
-  const whiteCanvas = renderSolidCanvas(width, height, alpha, [16, 16, 16], [255, 255, 255]);
-  const exportJpgDataUrl = whiteCanvas.toDataURL('image/jpeg', 0.95);
+  // Supersample continuous Gabor field to 2400px long edge BEFORE thresholding -> silky smooth 300-DPI curves
+  const highRes = renderHighResAlphaFromRidgeField(field, fineTune, 2400, nativeAlpha);
 
-  // 2. True RGBA Transparent PNG (pure alpha transparency, zero checkerboard baked in)
-  const transparentCanvas = renderSolidCanvas(width, height, alpha, [14, 14, 14], null);
+  // 1. High-res Pure white JPG (deep charcoal/black lines on pure #FFFFFF, quality 0.98)
+  const whiteCanvas = renderSolidCanvas(
+    highRes.width,
+    highRes.height,
+    highRes.alpha,
+    [14, 14, 14],
+    [255, 255, 255],
+  );
+  const exportJpgDataUrl = whiteCanvas.toDataURL('image/jpeg', 0.98);
+
+  // 2. High-res True RGBA Transparent PNG (pure alpha transparency, zero checkerboard baked in)
+  const transparentCanvas = renderSolidCanvas(
+    highRes.width,
+    highRes.height,
+    highRes.alpha,
+    [12, 12, 12],
+    null,
+  );
   const exportTransparentPngDataUrl = transparentCanvas.toDataURL('image/png');
 
-  // 3. 1:1 Red Overlay PNG (exact same pixel coordinates as original photo for authenticity verification)
-  const redOverlayCanvas = renderSolidCanvas(width, height, alpha, [214, 32, 44], null);
+  // 3. Infinitely scalable True Vector SVG (smooth closed Bezier contours from continuous ridge field)
+  const svgResult = vectorizeRidgeFieldToSvg(field, fineTune, {
+    color: '#0E0E0E',
+    targetLongEdge: 2400,
+    cropToContent: true,
+  });
+  const exportSvgDataUrl = svgResult.dataUrl;
+
+  // 4. 1:1 Red Overlay PNG (native analysis resolution, exact pixel coordinates for instant Deckungsprüfung)
+  const redOverlayCanvas = renderSolidCanvas(width, height, nativeAlpha, [214, 32, 44], null);
   const redOverlayDataUrl = redOverlayCanvas.toDataURL('image/png');
 
-  // 4. Optional Memorial Card PNG (rendered whenever selected in single or multi-template mode)
+  // 5. Optional Print-Ready 2160×2880 Memorial Card PNG (using high-res 2400px transparent fingerprint)
   let exportCardPngDataUrl: string | undefined;
   if (needsMemorialCard) {
-    const softCharcoalTransparent = renderSolidCanvas(width, height, alpha, [34, 32, 29], null);
+    const softCharcoalTransparent = renderSolidCanvas(
+      highRes.width,
+      highRes.height,
+      highRes.alpha,
+      [34, 32, 29],
+      null,
+    );
     const cardCanvas = renderMemorialCardCanvas(
       softCharcoalTransparent,
-      alpha,
+      highRes.alpha,
       fullName,
       cardText,
     );
     exportCardPngDataUrl = cardCanvas.toDataURL('image/png');
   }
 
-  // 5. Active preview matching the currently focused template
+  // 6. Active preview matching the currently focused template
   let finalPreviewDataUrl = exportJpgDataUrl;
   if (templateId === 'engraving-transparent') {
     finalPreviewDataUrl = exportTransparentPngDataUrl;
@@ -506,6 +541,7 @@ export async function processFingerprintOutputs(params: {
     finalPreviewDataUrl,
     exportJpgDataUrl,
     exportTransparentPngDataUrl,
+    exportSvgDataUrl,
     exportCardPngDataUrl,
     redOverlayDataUrl,
     usedMask: field.mask,

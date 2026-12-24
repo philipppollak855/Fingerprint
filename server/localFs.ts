@@ -15,11 +15,33 @@ export interface RemovableDriveInfo {
   id: string;
   label: string;
   mountPath: string;
+  totalBytes?: number;
+  freeBytes?: number;
 }
 
 export interface WritableFilePayload {
   filename: string;
   dataUrl: string;
+}
+
+function readDiskSpaceStats(targetPath: string): { totalBytes?: number; freeBytes?: number } {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const stats = fs.statfsSync(targetPath);
+      const bsize = Number(stats.bsize);
+      const blocks = Number(stats.blocks);
+      const bavail = Number(stats.bavail);
+      if (Number.isFinite(bsize) && Number.isFinite(blocks) && blocks > 0) {
+        return {
+          totalBytes: blocks * bsize,
+          freeBytes: Number.isFinite(bavail) ? Math.max(0, bavail * bsize) : undefined,
+        };
+      }
+    }
+  } catch {
+    // Ignore unsupported filesystem stats
+  }
+  return {};
 }
 
 function decodeDataUrlToBuffer(dataUrl: string): Buffer | null {
@@ -47,7 +69,7 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | Select-Object DeviceID,VolumeName | ConvertTo-Json -Compress",
+          "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | Select-Object DeviceID,VolumeName,Size,FreeSpace | ConvertTo-Json -Compress",
         ],
         { timeout: 3500 },
       );
@@ -55,8 +77,8 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
       const trimmed = stdout.trim();
       if (trimmed) {
         const parsed = JSON.parse(trimmed) as
-          | { DeviceID?: string; VolumeName?: string }
-          | Array<{ DeviceID?: string; VolumeName?: string }>;
+          | { DeviceID?: string; VolumeName?: string; Size?: number; FreeSpace?: number }
+          | Array<{ DeviceID?: string; VolumeName?: string; Size?: number; FreeSpace?: number }>;
         const list = Array.isArray(parsed) ? parsed : [parsed];
         for (const item of list) {
           if (!item?.DeviceID) continue;
@@ -68,6 +90,11 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
               ? `${item.VolumeName} (${item.DeviceID})`
               : `USB-Stick (${item.DeviceID})`,
             mountPath,
+            totalBytes: typeof item.Size === 'number' && item.Size > 0 ? item.Size : undefined,
+            freeBytes:
+              typeof item.FreeSpace === 'number' && item.FreeSpace >= 0
+                ? item.FreeSpace
+                : undefined,
           });
         }
       }
@@ -84,6 +111,7 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
               id: full,
               label: `${entry} (Wechseldatenträger)`,
               mountPath: full,
+              ...readDiskSpaceStats(full),
             });
           } catch {
             // Skip unreadable mount
@@ -123,6 +151,7 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
             id: mountPoint,
             label: `${path.basename(mountPoint) || 'USB-Stick'} (${mountPoint})`,
             mountPath: mountPoint,
+            ...readDiskSpaceStats(mountPoint),
           });
         }
       }
@@ -140,6 +169,7 @@ export async function detectRemovableDrives(): Promise<RemovableDriveInfo[]> {
         id: resolved,
         label: `USB-Laufwerk (${path.basename(resolved)})`,
         mountPath: resolved,
+        ...readDiskSpaceStats(resolved),
       });
     }
   }
@@ -170,18 +200,19 @@ function readCaseMarkerFromDisk(dirPath: string): FolderCaseMarker | null {
 /**
  * Guarantees that writing a case folder onto a USB drive or company archive NEVER merges into
  * or overwrites an existing folder belonging to another case (or an unmarked pre-existing folder).
- * - If `desiredName` does not exist -> creates it.
- * - If `desiredName` exists and has a `.abdruck-fall.json` with the exact same non-empty `caseId`
- *   -> safely updates that same case's own folder.
- * - Otherwise (different `caseId`, empty `caseId`, or pre-existing folder without marker)
- *   -> automatically selects `desiredName_2`, `desiredName_3`, ...
+ * - When `writeMarker` is false (customer USB sticks): NEVER creates `.abdruck-fall.json`.
+ *   Any pre-existing folder simply advances cleanly to `desiredName_2`, `desiredName_3`, ...
+ * - When `writeMarker` is true (internal company archive): reuses the exact same `caseId` folder
+ *   safely and creates `_2`, `_3`, ... on any collision with a different case or unmarked folder.
  */
 function resolveNonCollidingFsDir(
   parentDir: string,
   desiredName: string,
   caseId?: string,
   caseNumber?: string,
+  options: { writeMarker?: boolean } = {},
 ): string {
+  const writeMarker = options.writeMarker !== false;
   const normalizedCaseId = (caseId || '').trim();
 
   for (let attempt = 1; attempt < 10_000; attempt++) {
@@ -190,7 +221,7 @@ function resolveNonCollidingFsDir(
 
     if (!fs.existsSync(candidatePath)) {
       fs.mkdirSync(candidatePath, { recursive: true });
-      if (normalizedCaseId) {
+      if (writeMarker && normalizedCaseId) {
         const marker: FolderCaseMarker = {
           caseId: normalizedCaseId,
           caseNumber: caseNumber?.trim() || undefined,
@@ -205,7 +236,7 @@ function resolveNonCollidingFsDir(
       return candidatePath;
     }
 
-    if (normalizedCaseId) {
+    if (writeMarker && normalizedCaseId) {
       const existingMarker = readCaseMarkerFromDisk(candidatePath);
       if (existingMarker?.caseId === normalizedCaseId) {
         fs.writeFileSync(
@@ -233,7 +264,8 @@ function resolveNonCollidingFsDir(
 
 /**
  * Writes finished handover files + attachments directly onto a verified removable USB drive.
- * Never overwrites or merges into a folder belonging to a different case.
+ * Never overwrites or merges into an existing folder, and NEVER writes `.abdruck-fall.json`
+ * or any hidden metadata onto customer USB sticks.
  */
 export async function writeHandoverToLocalUsb(params: {
   drivePath: string;
@@ -261,6 +293,7 @@ export async function writeHandoverToLocalUsb(params: {
     safeFolder,
     params.caseId,
     params.caseNumber,
+    { writeMarker: false },
   );
 
   let written = 0;

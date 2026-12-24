@@ -1,0 +1,107 @@
+name: Android APK bauen (AbdruckMobil)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Fertige APK zusätzlich als GitHub Release veröffentlichen'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android-apk:
+    name: AbdruckMobil Android APK erstellen
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Java 21 (Temurin) einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Android SDK einrichten
+        uses: android-actions/setup-android@v3
+
+      - name: Abhängigkeiten installieren
+        run: npm install --no-audit --no-fund
+
+      - name: Capacitor Android-Plattform passend installieren
+        run: |
+          CAP_CORE_VER=$(node -p "require('./node_modules/@capacitor/core/package.json').version")
+          echo "Installiere @capacitor/android@${CAP_CORE_VER} ..."
+          npm install --no-save "@capacitor/android@${CAP_CORE_VER}" || npm install --no-save @capacitor/android
+
+      - name: Mobile Web-App bauen (dist-mobil)
+        run: npm run build:mobil
+
+      - name: Capacitor Android-Projekt erzeugen & Kamera-Templates anwenden
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          cp android-templates/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+          mkdir -p android/app/src/main/java/de/abdruckatelier/mobil
+          cp android-templates/MainActivity.java android/app/src/main/java/de/abdruckatelier/mobil/MainActivity.java
+          npx cap sync android
+
+      - name: Android APK kompilieren (Gradle)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: APK-Datei für Außenteam benennen
+        run: |
+          mkdir -p release-apk
+          APK_SOURCE=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          if [ -z "$APK_SOURCE" ]; then
+            echo "Fehler: Keine APK-Datei im Gradle-Ausgabeordner gefunden."
+            exit 1
+          fi
+          cp "$APK_SOURCE" release-apk/AbdruckMobil-Android.apk
+          ls -lh release-apk/AbdruckMobil-Android.apk
+
+      - name: APK als Download-Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: AbdruckMobil-Android-APK
+          path: release-apk/AbdruckMobil-Android.apk
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Optionales GitHub Release mit APK erstellen
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('apk-build-{0}', github.run_number) }}
+          name: AbdruckMobil Android APK (Build #${{ github.run_number }})
+          body: |
+            Automatisch gebaute Android-App (**AbdruckMobil**) für das Außenteam.
+            
+            **Installation auf Android-Smartphones:**
+            1. `AbdruckMobil-Android.apk` unten herunterladen.
+            2. Datei auf dem Smartphone antippen und Installation aus dieser Quelle einmalig erlauben.
+          files: release-apk/AbdruckMobil-Android.apk

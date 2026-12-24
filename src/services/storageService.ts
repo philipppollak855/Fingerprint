@@ -279,7 +279,23 @@ export function collectCaseExportFiles(
           usedFinishedNames,
         ),
         dataUrl: photo.exportTransparentPngDataUrl,
-        description: `Freigestellt ohne Hintergrund für Schmuck & Gravur (${photo.label})`,
+        description: `Hochauflösend freigestellt ohne Hintergrund (PNG) – ${photo.label}`,
+      });
+    }
+
+    if (photo.exportSvgDataUrl) {
+      allFinished.push({
+        id: `${photo.id}::vector-svg`,
+        photoId: photo.id,
+        photoLabel: photo.label,
+        templateId: 'engraving-transparent',
+        templateTitle: 'Vektor-Grafik (SVG)',
+        filename: ensureUniqueFilename(
+          `${safeBase}_${fingerSeg}_Vektor_Gravur.svg`,
+          usedFinishedNames,
+        ),
+        dataUrl: photo.exportSvgDataUrl,
+        description: `Verlustfreie Vektor-Datei (SVG) für Lasergravur, Goldschmied & Großdruck – ${photo.label}`,
       });
     }
 
@@ -357,14 +373,18 @@ async function writeFileToDir(
 
 /**
  * Resolves a non-colliding child directory via the Browser File System Access API.
- * Never merges or overwrites an existing folder belonging to a different case or an unmarked legacy folder.
+ * Never merges or overwrites an existing folder belonging to a different case or an unmarked folder.
+ * When `writeMarker` is false (customer USB sticks), NO `.abdruck-fall.json` file is ever written;
+ * any existing folder name simply advances cleanly to `_2`, `_3`, ...
  */
 async function resolveNonCollidingBrowserDir(
   parentDir: DirectoryHandleLike,
   desiredName: string,
   caseId: string,
   caseNumber?: string,
+  options: { writeMarker?: boolean } = {},
 ): Promise<{ dir: DirectoryHandleLike; folderName: string }> {
+  const writeMarker = options.writeMarker !== false;
   const normalizedCaseId = caseId.trim();
   const markerContent = JSON.stringify(
     {
@@ -387,14 +407,14 @@ async function resolveNonCollidingBrowserDir(
 
     if (!existingDir) {
       const created = await parentDir.getDirectoryHandle(candidate, { create: true });
-      if (normalizedCaseId) {
+      if (writeMarker && normalizedCaseId) {
         await writeFileToDir(created, BROWSER_CASE_MARKER, markerContent).catch(() => {});
       }
       return { dir: created, folderName: candidate };
     }
 
-    // Existing folder found: only reuse if its marker explicitly matches the exact same caseId
-    if (normalizedCaseId) {
+    // Existing folder found: only reuse on internal archive when marker matches the exact same caseId
+    if (writeMarker && normalizedCaseId) {
       try {
         const markerHandle = await existingDir.getFileHandle(BROWSER_CASE_MARKER, { create: false });
         if (typeof markerHandle.getFile === 'function') {
@@ -451,11 +471,13 @@ export async function writeHandoverToUsb(params: {
     });
 
     const desiredFolderName = buildUsbFolderName(params.caseItem, params.settings.usbFolderPrefix);
+    // Customer USB sticks must remain 100% clean: NEVER write .abdruck-fall.json onto USB sticks
     const { dir: targetDir, folderName } = await resolveNonCollidingBrowserDir(
       rootHandle,
       desiredFolderName,
       params.caseItem.id,
       params.caseItem.caseNumber,
+      { writeMarker: false },
     );
 
     const handoverFiles = selectExportFilesForHandover(
@@ -708,6 +730,8 @@ export interface RemovableDriveInfo {
   id: string;
   label: string;
   mountPath: string;
+  totalBytes?: number;
+  freeBytes?: number;
 }
 
 export interface LocalDesktopCapabilities {

@@ -132,7 +132,7 @@ export function sanitizeFilename(filename: string, fallbackBase = 'Datei'): stri
   const ext = path.extname(base).toLowerCase().replace(/[^.a-z0-9]/g, '');
   const stem = ext ? base.slice(0, -ext.length) : base;
   const safeStem = sanitizeFsSegment(stem, fallbackBase);
-  const allowedExts = new Set(['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.txt', '.json']);
+  const allowedExts = new Set(['.jpg', '.jpeg', '.png', '.svg', '.webp', '.pdf', '.txt', '.json']);
   const safeExt = allowedExts.has(ext) ? ext : '';
   return `${safeStem}${safeExt}`;
 }

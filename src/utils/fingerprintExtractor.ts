@@ -731,18 +731,24 @@ export function computeForensicRidgeField(params: {
   };
 }
 
-/**
- * Renders the crisp anti-aliased alpha mask [0..255] from a precomputed forensic ridge field
- * and the user's live FineTuneSettings sliders. Runs in < 5ms for instant slider feedback.
- */
-export function renderAlphaFromRidgeField(
-  field: CachedRidgeField,
-  fineTune: FineTuneSettings,
-): Uint8ClampedArray {
-  const { width, height, response, confidence, mask } = field;
-  const total = width * height;
-  const alpha = new Uint8ClampedArray(total);
+export interface FineTuneThresholdParams {
+  threshold: number;
+  gain: number;
+  cosA: number;
+  sinA: number;
+  fadeStart: number;
+  fadeEnd: number;
+  fadeSpan: number;
+}
 
+/**
+ * Shared slider-to-threshold mapping used consistently by native alpha rendering,
+ * high-resolution supersampled exports (PNG/JPG), and sub-pixel SVG vectorization.
+ */
+export function computeFineTuneThresholdParams(
+  fineTune: FineTuneSettings,
+  mask: FingertipMask,
+): FineTuneThresholdParams {
   // Map intuitive sliders:
   // contrast (15..95, default 55): visibly controls ridge line thickness & ink strength
   //   (low = fine delicate lines, high = bold dense black ridges)
@@ -757,8 +763,6 @@ export function renderAlphaFromRidgeField(
   const brightnessDelta = brightnessNorm - 0.52;
 
   // At default (55/52), threshold is +0.04 and gain is 532 -> balanced crisp engraving lines.
-  // Moving contrast sweeps visibly from delicate fine hairlines to bold full ridges;
-  // moving brightness sweeps cleanly between deep ink detail and wide open valleys.
   const threshold = 0.04 + brightnessDelta * 1.55 - contrastDelta * 1.05;
   const gain = 130 + contrastNorm * 730;
 
@@ -770,6 +774,23 @@ export function renderAlphaFromRidgeField(
   const fadeStart = Math.max(0.45, 0.94 - edgeSoftFactor * 0.52);
   const fadeEnd = 1.02;
   const fadeSpan = Math.max(0.06, fadeEnd - fadeStart);
+
+  return { threshold, gain, cosA, sinA, fadeStart, fadeEnd, fadeSpan };
+}
+
+/**
+ * Renders the crisp anti-aliased alpha mask [0..255] from a precomputed forensic ridge field
+ * and the user's live FineTuneSettings sliders. Runs in < 5ms for instant slider feedback.
+ */
+export function renderAlphaFromRidgeField(
+  field: CachedRidgeField,
+  fineTune: FineTuneSettings,
+): Uint8ClampedArray {
+  const { width, height, response, confidence, mask } = field;
+  const total = width * height;
+  const alpha = new Uint8ClampedArray(total);
+  const { threshold, gain, cosA, sinA, fadeStart, fadeEnd, fadeSpan } =
+    computeFineTuneThresholdParams(fineTune, mask);
 
   for (let y = 0; y < height; y++) {
     const ny = y / height - mask.cy;
@@ -832,6 +853,159 @@ export function renderAlphaFromRidgeField(
   }
 
   return cleaned;
+}
+
+export interface HighResAlphaResult {
+  width: number;
+  height: number;
+  alpha: Uint8ClampedArray;
+}
+
+/**
+ * Supersamples the continuous floating-point Gabor ridge field (via bilinear interpolation)
+ * to high print/engraving resolution (default 2400px on the longest edge) BEFORE applying
+ * thresholding and S-curve sharpening.
+ *
+ * This eliminates pixel staircasing completely and yields silky-smooth curved papillary
+ * ridge edges ready for 300 DPI printing, jewelry engraving, and large enlargements.
+ */
+export function renderHighResAlphaFromRidgeField(
+  field: CachedRidgeField,
+  fineTune: FineTuneSettings,
+  targetLongEdgePx = 2400,
+  precomputedNativeAlpha?: Uint8ClampedArray,
+): HighResAlphaResult {
+  const { width: srcW, height: srcH, response, confidence, mask } = field;
+  const nativeLongEdge = Math.max(srcW, srcH);
+
+  if (nativeLongEdge >= targetLongEdgePx) {
+    return {
+      width: srcW,
+      height: srcH,
+      alpha: precomputedNativeAlpha ?? renderAlphaFromRidgeField(field, fineTune),
+    };
+  }
+
+  const scale = targetLongEdgePx / nativeLongEdge;
+  const outW = Math.max(srcW, Math.round(srcW * scale));
+  const outH = Math.max(srcH, Math.round(srcH * scale));
+  const alpha = new Uint8ClampedArray(outW * outH);
+
+  const nativeAlpha = precomputedNativeAlpha ?? renderAlphaFromRidgeField(field, fineTune);
+  // Build fast 1-pixel dilated native support mask so despeckled noise dots stay zeroed
+  // and empty background regions are skipped in O(1)
+  const support = new Uint8Array(srcW * srcH);
+  for (let y = 0; y < srcH; y++) {
+    const row = y * srcW;
+    for (let x = 0; x < srcW; x++) {
+      if (nativeAlpha[row + x] === 0) continue;
+      const y0 = y > 0 ? y - 1 : 0;
+      const y1 = y + 1 < srcH ? y + 1 : srcH - 1;
+      const x0 = x > 0 ? x - 1 : 0;
+      const x1 = x + 1 < srcW ? x + 1 : srcW - 1;
+      for (let yy = y0; yy <= y1; yy++) {
+        const r = yy * srcW;
+        for (let xx = x0; xx <= x1; xx++) {
+          support[r + xx] = 1;
+        }
+      }
+    }
+  }
+
+  const { threshold, gain, cosA, sinA, fadeStart, fadeEnd, fadeSpan } =
+    computeFineTuneThresholdParams(fineTune, mask);
+
+  const invOutW = 1 / outW;
+  const invOutH = 1 / outH;
+  const xRatio = srcW / outW;
+  const yRatio = srcH / outH;
+  const maxSrcX = srcW - 1;
+  const maxSrcY = srcH - 1;
+
+  // Tight bounding box around fingertip oval skips non-finger regions
+  const maxR = Math.max(mask.rx, mask.ry) * 1.08;
+  const oyStart = Math.max(0, Math.floor((mask.cy - maxR) * outH));
+  const oyEnd = Math.min(outH - 1, Math.ceil((mask.cy + maxR) * outH));
+  const oxStart = Math.max(0, Math.floor((mask.cx - maxR) * outW));
+  const oxEnd = Math.min(outW - 1, Math.ceil((mask.cx + maxR) * outW));
+
+  for (let oy = oyStart; oy <= oyEnd; oy++) {
+    const fy = (oy + 0.5) * yRatio - 0.5;
+    const y0 = fy < 0 ? 0 : fy > maxSrcY ? maxSrcY : Math.floor(fy);
+    const y1 = y0 < maxSrcY ? y0 + 1 : maxSrcY;
+    const wy = fy < 0 ? 0 : fy > maxSrcY ? 0 : fy - y0;
+    const wy0 = 1 - wy;
+
+    const srcRow0 = y0 * srcW;
+    const srcRow1 = y1 * srcW;
+    const dstRow = oy * outW;
+    const ny = (oy + 0.5) * invOutH - mask.cy;
+
+    for (let ox = oxStart; ox <= oxEnd; ox++) {
+      const fx = (ox + 0.5) * xRatio - 0.5;
+      const x0 = fx < 0 ? 0 : fx > maxSrcX ? maxSrcX : Math.floor(fx);
+      const x1 = x0 < maxSrcX ? x0 + 1 : maxSrcX;
+
+      const i00 = srcRow0 + x0;
+      const i10 = srcRow0 + x1;
+      const i01 = srcRow1 + x0;
+      const i11 = srcRow1 + x1;
+
+      if ((support[i00] | support[i10] | support[i01] | support[i11]) === 0) continue;
+
+      const nx = (ox + 0.5) * invOutW - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      const dist2 = rxLoc * rxLoc + ryLoc * ryLoc;
+      if (dist2 >= fadeEnd * fadeEnd) continue;
+
+      const wx = fx < 0 ? 0 : fx > maxSrcX ? 0 : fx - x0;
+      const wx0 = 1 - wx;
+
+      const w00 = wx0 * wy0;
+      const w10 = wx * wy0;
+      const w01 = wx0 * wy;
+      const w11 = wx * wy;
+
+      const conf =
+        confidence[i00] * w00 +
+        confidence[i10] * w10 +
+        confidence[i01] * w01 +
+        confidence[i11] * w11;
+      if (conf <= 0.05) continue;
+
+      const resp =
+        response[i00] * w00 +
+        response[i10] * w10 +
+        response[i01] * w01 +
+        response[i11] * w11;
+
+      const delta = resp - threshold;
+      if (delta <= 0) continue;
+
+      const dist = Math.sqrt(dist2);
+      let maskWeight = 1;
+      if (dist > fadeStart) {
+        const t = Math.max(0, Math.min(1, (fadeEnd - dist) / fadeSpan));
+        maskWeight = t * t * (3 - 2 * t);
+      }
+
+      const confWeight = conf < 0.3 ? conf / 0.3 : 1;
+      const raw = Math.min(1, (delta * gain * maskWeight * confWeight) / 255);
+      // Sharper S-curve at high resolution yields razor-sharp anti-aliased engraving curves
+      const s1 = raw * raw * (3 - 2 * raw);
+      const crisp = s1 * s1 * (3 - 2 * s1);
+      let a = Math.round(crisp * 255);
+      if (a < 20) {
+        a = 0;
+      } else if (a > 236) {
+        a = 255;
+      }
+      alpha[dstRow + ox] = a;
+    }
+  }
+
+  return { width: outW, height: outH, alpha };
 }
 
 /**

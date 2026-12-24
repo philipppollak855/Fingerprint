@@ -37,6 +37,7 @@ import {
   writeHandoverToUsb,
   type LocalDesktopCapabilities,
 } from '../services/storageService';
+import { UsbDrivePickerModal } from './UsbDrivePickerModal';
 
 interface StepHandoverProps {
   caseItem: CaseItem;
@@ -72,6 +73,7 @@ export function StepHandover({
   const [localCaps, setLocalCaps] = useState<LocalDesktopCapabilities | null>(null);
   const [selectedDrivePath, setSelectedDrivePath] = useState<string>('');
   const [scanningDrives, setScanningDrives] = useState(false);
+  const [usbModalOpen, setUsbModalOpen] = useState(false);
 
   const [usbBusy, setUsbBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
@@ -161,32 +163,56 @@ export function StepHandover({
     );
   }
 
-  async function handleWriteUsb(forceBrowserPicker = false) {
+  function handleOpenUsbPickerModal() {
+    setFeedbackError(null);
+    setUsbModalOpen(true);
+    void refreshLocalCapabilities();
+  }
+
+  async function handleConfirmWriteUsbDrive(drivePath: string) {
     setFeedbackError(null);
     setUsbBusy(true);
     try {
-      const res =
-        !forceBrowserPicker && hasDetectedDrive
-          ? await writeHandoverToLocalBackendUsb({
-              drivePath: selectedDrivePath,
-              caseItem,
-              settings,
-              selectedAttachments,
-              selectedFileIds,
-              includeOriginals,
-            })
-          : await writeHandoverToUsb({
-              caseItem,
-              settings,
-              selectedAttachments,
-              selectedFileIds,
-              includeOriginals,
-            });
+      const res = await writeHandoverToLocalBackendUsb({
+        drivePath,
+        caseItem,
+        settings,
+        selectedAttachments,
+        selectedFileIds,
+        includeOriginals,
+      });
       if (res.cancelled) return;
       if (!res.ok) {
         setFeedbackError(res.errorMessage || 'Speichern auf dem USB-Stick fehlgeschlagen.');
         return;
       }
+      setUsbModalOpen(false);
+      setUsbMessage(
+        `${res.fileCount ?? 0} Dateien wurden in „${res.folderName}“ gespeichert.`,
+      );
+      onMarkHandoverState({ usbSaved: true, completed: true });
+    } finally {
+      setUsbBusy(false);
+    }
+  }
+
+  async function handleManualBrowserUsbFolder() {
+    setFeedbackError(null);
+    setUsbBusy(true);
+    try {
+      const res = await writeHandoverToUsb({
+        caseItem,
+        settings,
+        selectedAttachments,
+        selectedFileIds,
+        includeOriginals,
+      });
+      if (res.cancelled) return;
+      if (!res.ok) {
+        setFeedbackError(res.errorMessage || 'Speichern im gewählten Ordner fehlgeschlagen.');
+        return;
+      }
+      setUsbModalOpen(false);
       setUsbMessage(
         `${res.fileCount ?? 0} Dateien wurden in „${res.folderName}“ gespeichert.`,
       );
@@ -383,7 +409,7 @@ export function StepHandover({
                       : 'border-[#E6E1D7] bg-[#FCFBF9] opacity-65 hover:opacity-100'
                   }`}
                 >
-                  <div className="relative aspect-[4/4.2] w-full bg-white p-2">
+                  <div className="relative aspect-[4/4.2] w-full shrink-0 overflow-hidden bg-white p-3">
                     <img
                       src={file.dataUrl}
                       alt={file.description}
@@ -559,47 +585,32 @@ export function StepHandover({
 
           <div className="mt-6 space-y-2.5 border-t border-[#EFEBE2] pt-5">
             {localCaps?.available && (
-              <div className="rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-3.5 py-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-[#5F5C55]">
-                    {hasDetectedDrive
-                      ? 'Erkannter USB-Stick (Direkt-Schreiben)'
-                      : 'Kein angeschlossener USB-Stick erkannt'}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={scanningDrives}
-                    onClick={() => void refreshLocalCapabilities()}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[#4A6B5D] hover:underline disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3 w-3 ${scanningDrives ? 'animate-spin' : ''}`}
-                      aria-hidden="true"
-                    />
-                    <span>Neu suchen</span>
-                  </button>
-                </div>
-                {hasDetectedDrive && (
-                  <select
-                    aria-label="Erkannten USB-Stick auswählen"
-                    value={selectedDrivePath}
-                    onChange={(e) => setSelectedDrivePath(e.target.value)}
-                    className="mt-2 w-full rounded-lg border border-[#D8D1C3] bg-white px-2.5 py-2 text-xs font-medium text-[#23221F] focus:border-[#4A6B5D] focus:outline-none"
-                  >
-                    {detectedDrives.map((drive) => (
-                      <option key={drive.id} value={drive.mountPath}>
-                        {drive.label} ({drive.mountPath})
-                      </option>
-                    ))}
-                  </select>
-                )}
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-3.5 py-2.5">
+                <span className="text-xs font-medium text-[#5F5C55]">
+                  {hasDetectedDrive
+                    ? `${detectedDrives.length} ${detectedDrives.length === 1 ? 'USB-Stick' : 'USB-Sticks'} bereit`
+                    : 'Noch kein USB-Stick erkannt'}
+                </span>
+                <button
+                  type="button"
+                  disabled={scanningDrives}
+                  onClick={() => void refreshLocalCapabilities()}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#4A6B5D] hover:underline disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${scanningDrives ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>Neu suchen</span>
+                </button>
               </div>
             )}
 
             <button
               type="button"
+              data-testid="open-usb-drive-picker-btn"
               disabled={usbBusy || finishedFiles.length === 0}
-              onClick={() => void handleWriteUsb(false)}
+              onClick={handleOpenUsbPickerModal}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-5 py-3 text-[15px] font-medium text-white shadow-xs transition-colors hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
             >
               {usbBusy ? (
@@ -610,24 +621,10 @@ export function StepHandover({
               ) : (
                 <>
                   <Usb className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>
-                    {hasDetectedDrive
-                      ? 'Direkt auf USB-Stick schreiben'
-                      : 'USB-Stick auswählen & beschreiben'}
-                  </span>
+                  <span>Datenträger auswählen &amp; beschreiben</span>
                 </>
               )}
             </button>
-            {hasDetectedDrive && fsSupported && (
-              <button
-                type="button"
-                disabled={usbBusy || finishedFiles.length === 0}
-                onClick={() => void handleWriteUsb(true)}
-                className="w-full text-center text-xs text-[#6E6A61] hover:text-[#23221F] hover:underline"
-              >
-                Anderen Zielordner manuell auswählen
-              </button>
-            )}
             {usbMessage && (
               <p className="text-xs font-medium text-[#285A3A]">{usbMessage}</p>
             )}
@@ -704,7 +701,7 @@ export function StepHandover({
                       {finishedFiles.length}{' '}
                       {finishedFiles.length === 1
                         ? 'fertig freigestellte Übergabedatei'
-                        : 'fertig freigestellte Übergabedateien (JPG, Transparent-PNG)'}
+                        : 'fertig freigestellte Übergabedateien (JPG, Transparent-PNG, Vektor-SVG)'}
                     </p>
                   </div>
                 </div>
@@ -815,6 +812,30 @@ export function StepHandover({
           </button>
         )}
       </div>
+
+      {/* Large Internal USB Drive Selection Modal (replaces OS File Explorer) */}
+      <UsbDrivePickerModal
+        open={usbModalOpen}
+        caseName={formatCardFullName(caseItem)}
+        targetFolderName={usbFolderName}
+        fileCount={finishedFiles.length + (includeOriginals ? originalFiles.length : 0)}
+        attachmentCount={selectedAttachments.length}
+        drives={detectedDrives}
+        selectedDrivePath={selectedDrivePath}
+        scanning={scanningDrives}
+        writing={usbBusy}
+        localBackendAvailable={Boolean(localCaps?.available)}
+        fsSupported={fsSupported}
+        onSelectDrive={setSelectedDrivePath}
+        onRefreshDrives={() => void refreshLocalCapabilities()}
+        onConfirmWrite={(drivePath) => void handleConfirmWriteUsbDrive(drivePath)}
+        onFallbackZip={() => {
+          setUsbModalOpen(false);
+          void handleDownloadZip();
+        }}
+        onManualBrowserFolder={() => void handleManualBrowserUsbFolder()}
+        onClose={() => setUsbModalOpen(false)}
+      />
     </section>
   );
 }

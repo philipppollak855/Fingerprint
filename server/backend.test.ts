@@ -11,7 +11,11 @@ import {
   verifyBearerToken,
 } from './security';
 import { createDiskStore } from './store';
-import { writeCaseToLocalArchive } from './localFs';
+import {
+  detectRemovableDrives,
+  writeCaseToLocalArchive,
+  writeHandoverToLocalUsb,
+} from './localFs';
 
 const TINY_PNG_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -179,6 +183,54 @@ test('writeCaseToLocalArchive never merges or overwrites a different case or unm
     assert.equal(fs.existsSync(path.join(resA.archivePath, '02_Fertig', 'a_fertig_v2.png')), true);
   } finally {
     fs.rmSync(tmpArchive, { recursive: true, force: true });
+  }
+});
+
+test('writeHandoverToLocalUsb writes ZERO .abdruck-fall.json on customer USB sticks and separates collisions cleanly', async () => {
+  const tmpUsb = fs.mkdtempSync(path.join(os.tmpdir(), 'abdruck-usb-'));
+  const prevEnv = process.env.LOCAL_USB_MOUNT_DIR;
+  process.env.LOCAL_USB_MOUNT_DIR = tmpUsb;
+
+  try {
+    const drives = await detectRemovableDrives();
+    const matched = drives.find((d) => path.resolve(d.mountPath) === path.resolve(tmpUsb));
+    assert.ok(matched, 'Expected custom LOCAL_USB_MOUNT_DIR to be detected as removable drive');
+
+    const svgDataUrl = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString('base64')}`;
+    const first = await writeHandoverToLocalUsb({
+      drivePath: tmpUsb,
+      folderName: 'Fingerabdruck_Gruber_Johann_FA-2026-001',
+      caseId: 'case-usb-1',
+      caseNumber: 'FA-2026-001',
+      files: [
+        { filename: 'Gruber_Klassisch.jpg', dataUrl: TINY_PNG_DATA_URL },
+        { filename: 'Gruber_Vektor_Gravur.svg', dataUrl: svgDataUrl },
+      ],
+    });
+
+    assert.equal(first.fileCount, 2);
+    const firstEntries = fs.readdirSync(first.folderPath);
+    assert.equal(firstEntries.includes('.abdruck-fall.json'), false, 'Customer USB must NOT contain .abdruck-fall.json');
+    assert.equal(firstEntries.includes('Gruber_Klassisch.jpg'), true);
+    assert.equal(firstEntries.includes('Gruber_Vektor_Gravur.svg'), true);
+
+    // Second write with same folder name must NOT merge or overwrite, and still must NOT write .abdruck-fall.json
+    const second = await writeHandoverToLocalUsb({
+      drivePath: tmpUsb,
+      folderName: 'Fingerabdruck_Gruber_Johann_FA-2026-001',
+      caseId: 'case-usb-2',
+      caseNumber: 'FA-2026-002',
+      files: [{ filename: 'Gruber_2_Klassisch.jpg', dataUrl: TINY_PNG_DATA_URL }],
+    });
+
+    assert.equal(path.basename(second.folderPath), 'Fingerabdruck_Gruber_Johann_FA-2026-001_2');
+    const secondEntries = fs.readdirSync(second.folderPath);
+    assert.equal(secondEntries.includes('.abdruck-fall.json'), false);
+    assert.equal(secondEntries.includes('Gruber_2_Klassisch.jpg'), true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.LOCAL_USB_MOUNT_DIR;
+    else process.env.LOCAL_USB_MOUNT_DIR = prevEnv;
+    fs.rmSync(tmpUsb, { recursive: true, force: true });
   }
 });
 

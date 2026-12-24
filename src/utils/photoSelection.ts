@@ -78,6 +78,7 @@ export function mergeCloudCasePhotosPreservingLocal({
       finalPreviewDataUrl: localP.finalPreviewDataUrl,
       exportJpgDataUrl: localP.exportJpgDataUrl,
       exportTransparentPngDataUrl: localP.exportTransparentPngDataUrl,
+      exportSvgDataUrl: localP.exportSvgDataUrl,
       exportCardPngDataUrl: localP.exportCardPngDataUrl,
     });
   }
