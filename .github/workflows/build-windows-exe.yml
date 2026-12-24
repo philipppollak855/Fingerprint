@@ -1,0 +1,92 @@
+name: Windows EXE Installer bauen (AbdruckAtelier Büro)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Fertigen Windows-Installer zusätzlich als GitHub Release veröffentlichen'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-exe:
+    name: AbdruckAtelier Büro-Installer (.exe) erstellen
+    runs-on: windows-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Node.js 24 einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Abhängigkeiten installieren
+        run: npm install --no-audit --no-fund
+
+      - name: Desktop-Paket & lokalen Büro-Server bauen
+        run: node scripts/build-desktop-bundle.mjs
+
+      - name: Electron & electron-builder installieren
+        run: npm install --no-save --no-audit --no-fund electron@35 electron-builder@25
+
+      - name: Windows-Installer (.exe) erstellen
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $configPath = Join-Path $root "electron/electron-builder.json"
+          $releaseDir = Join-Path $root "release-exe"
+          $electronVer = (node -p "require('./node_modules/electron/package.json').version").Trim()
+          Write-Host "Verwende Electron $electronVer -> Ausgabe: $releaseDir"
+          npx electron-builder --projectDir desktop-build --win nsis --x64 --config "$configPath" -c.electronVersion="$electronVer" -c.directories.output="$releaseDir" --publish never
+
+      - name: Fertige EXE-Datei prüfen
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "release-exe" -Filter "*.exe" | Select-Object -First 1
+          if (-not $exe) {
+            Write-Error "Fehler: Keine .exe Installer-Datei im Ordner release-exe gefunden."
+            exit 1
+          }
+          if ($exe.Name -ne "AbdruckAtelier-Buero-Setup.exe") {
+            Copy-Item $exe.FullName "release-exe/AbdruckAtelier-Buero-Setup.exe" -Force
+          }
+          Get-Item "release-exe/AbdruckAtelier-Buero-Setup.exe" | Format-List Name, Length
+
+      - name: Windows-Installer als Download-Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: AbdruckAtelier-Buero-Windows-EXE
+          path: release-exe/AbdruckAtelier-Buero-Setup.exe
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Optionales GitHub Release mit EXE erstellen
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('exe-build-{0}', github.run_number) }}
+          name: AbdruckAtelier Büro-Installer (.exe) – Build #${{ github.run_number }}
+          body: |
+            Automatisch gebauter Windows-Installer (**AbdruckAtelier**) für das Büroteam.
+
+            **Installation auf Windows-Büro-PCs (Windows 10 / 11):**
+            1. `AbdruckAtelier-Buero-Setup.exe` unten herunterladen.
+            2. Doppelklick auf die Datei (bei Windows-SmartScreen-Hinweis auf „Weitere Informationen“ → „Trotzdem ausführen“ klicken).
+            3. Nach der Installation direkt über das Desktop-Symbol **AbdruckAtelier** starten – inkl. direkter USB-Stick-Erkennung und Firmenarchiv.
+          files: release-exe/AbdruckAtelier-Buero-Setup.exe

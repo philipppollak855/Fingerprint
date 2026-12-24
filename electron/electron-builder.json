@@ -1,0 +1,37 @@
+{
+  "appId": "de.abdruckatelier.buero",
+  "productName": "AbdruckAtelier",
+  "copyright": "AbdruckAtelier",
+  "asar": false,
+  "npmRebuild": false,
+  "directories": {
+    "output": "../release-exe"
+  },
+  "files": [
+    "main.cjs",
+    "server-bundle.cjs",
+    "icon.png",
+    "dist-buero/**/*",
+    "package.json"
+  ],
+  "win": {
+    "icon": "icon.png",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ],
+    "artifactName": "AbdruckAtelier-Buero-Setup.exe"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "AbdruckAtelier",
+    "installerLanguages": ["de_DE"],
+    "language": "1031",
+    "deleteAppDataOnUninstall": false
+  }
+}

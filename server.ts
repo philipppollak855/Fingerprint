@@ -20,16 +20,21 @@ import {
   type WritableFilePayload,
 } from './server/localFs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const currentDir =
+  typeof __dirname !== 'undefined'
+    ? __dirname
+    : path.dirname(fileURLToPath(import.meta.url));
 
-const envLoad = loadPersistentEnv({ projectDir: __dirname });
+const envLoad = loadPersistentEnv({ projectDir: currentDir });
 if (envLoad.loadedFiles.length > 0) {
   console.log(`Konfiguration geladen aus: ${envLoad.loadedFiles.join(', ')}`);
 }
 
 const PORT = Number(process.env.PORT || 3000);
-const distDir = path.resolve(__dirname, 'dist');
+const HOST = process.env.HOST?.trim() || '0.0.0.0';
+const distDir = process.env.STATIC_DIR?.trim()
+  ? path.resolve(process.env.STATIC_DIR.trim())
+  : path.resolve(currentDir, 'dist');
 const distIndexPath = path.join(distDir, 'index.html');
 const cliArgs = new Set(process.argv.slice(2));
 const isDevMode = cliArgs.has('--prod')
@@ -38,7 +43,7 @@ const isDevMode = cliArgs.has('--prod')
     process.env.DEV_MODE === 'true' ||
     (process.env.NODE_ENV !== 'production' && !fs.existsSync(distIndexPath));
 
-const DATA_DIR = process.env.DATA_DIR?.trim() || path.resolve(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR?.trim() || path.resolve(currentDir, 'data');
 const SYNC_API_TOKEN = process.env.SYNC_API_TOKEN?.trim() || '';
 const ARCHIVE_BASE_DIR = process.env.ARCHIVE_BASE_DIR?.trim() || '';
 
@@ -540,9 +545,9 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  app.listen(PORT, HOST, () => {
     console.log(
-      `AbdruckAtelier Server läuft im ${isDevMode ? 'Entwicklungs' : 'Produktiv'}-Modus auf http://0.0.0.0:${PORT}`,
+      `AbdruckAtelier Server läuft im ${isDevMode ? 'Entwicklungs' : 'Produktiv'}-Modus auf http://${HOST}:${PORT}`,
     );
   });
 }
