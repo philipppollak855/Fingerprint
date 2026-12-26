@@ -9,6 +9,7 @@ import {
   Contrast,
   Loader2,
   RotateCcw,
+  RotateCw,
   Sliders,
   Sparkles,
   Type,
@@ -35,8 +36,16 @@ import {
 } from '../utils/templateSelection';
 import { resolveActiveWorkingPhotoId } from '../utils/photoSelection';
 import {
+  DEFAULT_CARD_PRINT_ROTATION,
+  DEFAULT_CARD_PRINT_SCALE,
   DEFAULT_MEMORIAL_SUBTITLE,
+  MAX_CARD_PRINT_ROTATION,
+  MAX_CARD_PRINT_SCALE,
   MEMORIAL_CARD_SUBTITLE_PRESETS,
+  MIN_CARD_PRINT_ROTATION,
+  MIN_CARD_PRINT_SCALE,
+  normalizeCardRotationDeg,
+  resolveCardPrintTransform,
 } from '../utils/cardText';
 import { requestAutomaticExtraction } from '../services/geminiService';
 import { CompareSlider } from './CompareSlider';
@@ -436,6 +445,7 @@ export function StepProcess({
   const showCardTextEditor =
     selectedTemplate === 'memorial-card' || selectedTemplates.includes('memorial-card');
   const currentCardText: MemorialCardText = activePhoto.cardText ?? {};
+  const cardTransform = resolveCardPrintTransform(currentCardText);
   const cardTopLineVal = currentCardText.topLine ?? '';
   const cardTitleVal = currentCardText.title !== undefined ? currentCardText.title : fullName;
   const cardSubtitleVal =
@@ -600,7 +610,7 @@ export function StepProcess({
               >
                 <span className="inline-flex items-center gap-2">
                   <Type className="h-4 w-4 text-[#8A6D3B]" aria-hidden="true" />
-                  <span>Kartentext frei gestalten</span>
+                  <span>Karte & Abdruck gestalten</span>
                 </span>
                 {cardTextOpen ? (
                   <ChevronUp className="h-4 w-4 text-[#78746B]" aria-hidden="true" />
@@ -611,6 +621,160 @@ export function StepProcess({
 
               {cardTextOpen && (
                 <div className="space-y-3 border-t border-[#ECE4D4] px-4 pt-3.5 pb-4">
+                  {/* Fingerprint Size & Rotation on the Memorial Card */}
+                  <div className="space-y-3 border-b border-[#ECE4D4] pb-3.5">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="card-print-scale-slider"
+                          className="text-[11px] font-semibold text-[#3B3934]"
+                        >
+                          Abdruck-Größe
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid="card-print-scale-down"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printScale: Math.max(
+                                  MIN_CARD_PRINT_SCALE,
+                                  cardTransform.scalePercent - 10,
+                                ),
+                              })
+                            }
+                            className="rounded-md border border-[#E2DACB] bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#4D4A43] transition-colors hover:border-[#4A6B5D] hover:text-[#233E33]"
+                          >
+                            −10%
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="card-print-scale-reset"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printScale: DEFAULT_CARD_PRINT_SCALE,
+                              })
+                            }
+                            className="min-w-[3.1rem] rounded-md border border-[#E2DACB] bg-[#F7F3EA] px-1.5 py-0.5 text-center text-[11px] font-semibold tabular-nums text-[#23221F] transition-colors hover:border-[#4A6B5D]"
+                            title="Auf 100 % zurücksetzen"
+                          >
+                            {cardTransform.scalePercent} %
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="card-print-scale-up"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printScale: Math.min(
+                                  MAX_CARD_PRINT_SCALE,
+                                  cardTransform.scalePercent + 10,
+                                ),
+                              })
+                            }
+                            className="rounded-md border border-[#E2DACB] bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#4D4A43] transition-colors hover:border-[#4A6B5D] hover:text-[#233E33]"
+                          >
+                            +10%
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        id="card-print-scale-slider"
+                        data-testid="card-print-scale-slider"
+                        type="range"
+                        min={MIN_CARD_PRINT_SCALE}
+                        max={MAX_CARD_PRINT_SCALE}
+                        step={2}
+                        value={cardTransform.scalePercent}
+                        onChange={(e) =>
+                          void handleCardTextChange({
+                            ...currentCardText,
+                            printScale: Number(e.target.value),
+                          })
+                        }
+                        className="h-1.5 w-full cursor-pointer accent-[#4A6B5D]"
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="card-print-rotation-slider"
+                          className="text-[11px] font-semibold text-[#3B3934]"
+                        >
+                          Abdruck drehen
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid="card-print-rotate-ccw"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printRotationDeg: normalizeCardRotationDeg(
+                                  cardTransform.rotationDeg - 90,
+                                ),
+                              })
+                            }
+                            className="inline-flex items-center gap-0.5 rounded-md border border-[#E2DACB] bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#4D4A43] transition-colors hover:border-[#4A6B5D] hover:text-[#233E33]"
+                            title="Um 90° nach links drehen"
+                          >
+                            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                            <span>90°</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="card-print-rotate-reset"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printRotationDeg: DEFAULT_CARD_PRINT_ROTATION,
+                              })
+                            }
+                            className="min-w-[3.1rem] rounded-md border border-[#E2DACB] bg-[#F7F3EA] px-1.5 py-0.5 text-center text-[11px] font-semibold tabular-nums text-[#23221F] transition-colors hover:border-[#4A6B5D]"
+                            title="Drehung auf 0° zurücksetzen"
+                          >
+                            {cardTransform.rotationDeg}°
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="card-print-rotate-cw"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printRotationDeg: normalizeCardRotationDeg(
+                                  cardTransform.rotationDeg + 90,
+                                ),
+                              })
+                            }
+                            className="inline-flex items-center gap-0.5 rounded-md border border-[#E2DACB] bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#4D4A43] transition-colors hover:border-[#4A6B5D] hover:text-[#233E33]"
+                            title="Um 90° nach rechts drehen"
+                          >
+                            <RotateCw className="h-3 w-3" aria-hidden="true" />
+                            <span>90°</span>
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        id="card-print-rotation-slider"
+                        data-testid="card-print-rotation-slider"
+                        type="range"
+                        min={MIN_CARD_PRINT_ROTATION}
+                        max={MAX_CARD_PRINT_ROTATION}
+                        step={1}
+                        value={cardTransform.rotationDeg}
+                        onChange={(e) =>
+                          void handleCardTextChange({
+                            ...currentCardText,
+                            printRotationDeg: Number(e.target.value),
+                          })
+                        }
+                        className="h-1.5 w-full cursor-pointer accent-[#4A6B5D]"
+                      />
+                    </div>
+                  </div>
                   <label className="block space-y-1">
                     <span className="text-[11px] font-medium text-[#5F5C55]">
                       Kopfzeile oben (optional)
@@ -715,18 +879,21 @@ export function StepProcess({
 
                   <button
                     type="button"
+                    data-testid="card-reset-all-btn"
                     onClick={() =>
                       void handleCardTextChange({
                         topLine: '',
                         title: fullName,
                         subtitle: DEFAULT_MEMORIAL_SUBTITLE,
                         footerLine: '',
+                        printScale: DEFAULT_CARD_PRINT_SCALE,
+                        printRotationDeg: DEFAULT_CARD_PRINT_ROTATION,
                       })
                     }
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-[#6B655B] hover:text-[#23221F]"
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Standardtext wiederherstellen</span>
+                    <span>Karte zurücksetzen</span>
                   </button>
                 </div>
               )}

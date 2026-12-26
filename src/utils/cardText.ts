@@ -1,6 +1,88 @@
 import type { MemorialCardText } from '../types';
 
 export const DEFAULT_MEMORIAL_SUBTITLE = 'In liebevoller Erinnerung';
+export const DEFAULT_CARD_PRINT_SCALE = 100;
+export const MIN_CARD_PRINT_SCALE = 60;
+export const MAX_CARD_PRINT_SCALE = 180;
+export const DEFAULT_CARD_PRINT_ROTATION = 0;
+export const MIN_CARD_PRINT_ROTATION = -180;
+export const MAX_CARD_PRINT_ROTATION = 180;
+
+export interface ResolvedCardPrintTransform {
+  scalePercent: number;
+  scaleFactor: number;
+  rotationDeg: number;
+  rotationRad: number;
+}
+
+export interface CardPrintDrawBox {
+  centerX: number;
+  centerY: number;
+  drawW: number;
+  drawH: number;
+  rotationRad: number;
+}
+
+/**
+ * Wraps any angle cleanly into the canonical (-180, 180] range so repeated ±90° steps
+ * cycle naturally back to 0° without hitting a hard clamp wall.
+ */
+export function normalizeCardRotationDeg(rawDeg: number): number {
+  if (!Number.isFinite(rawDeg)) return DEFAULT_CARD_PRINT_ROTATION;
+  let deg = Math.round(rawDeg) % 360;
+  if (deg > 180) deg -= 360;
+  if (deg < -180) deg += 360;
+  if (Object.is(deg, -0) || deg === -180) return deg === -180 ? 180 : 0;
+  return deg;
+}
+
+export function resolveCardPrintTransform(
+  cardText: MemorialCardText | undefined,
+): ResolvedCardPrintTransform {
+  const rawScale = cardText?.printScale;
+  const scalePercent =
+    typeof rawScale === 'number' && Number.isFinite(rawScale)
+      ? Math.max(MIN_CARD_PRINT_SCALE, Math.min(MAX_CARD_PRINT_SCALE, Math.round(rawScale)))
+      : DEFAULT_CARD_PRINT_SCALE;
+
+  const rawRot = cardText?.printRotationDeg;
+  const rotationDeg =
+    typeof rawRot === 'number' && Number.isFinite(rawRot)
+      ? Math.max(MIN_CARD_PRINT_ROTATION, Math.min(MAX_CARD_PRINT_ROTATION, Math.round(rawRot)))
+      : DEFAULT_CARD_PRINT_ROTATION;
+
+  return {
+    scalePercent,
+    scaleFactor: scalePercent / 100,
+    rotationDeg,
+    rotationRad: (rotationDeg * Math.PI) / 180,
+  };
+}
+
+export function computeCardPrintDrawBox(params: {
+  cardW: number;
+  cardH: number;
+  trimmedW: number;
+  trimmedH: number;
+  maxPrintRatio: number;
+  printCenterY: number;
+  scaleFactor: number;
+  rotationDeg: number;
+}): CardPrintDrawBox {
+  const safeW = Math.max(1, params.trimmedW);
+  const safeH = Math.max(1, params.trimmedH);
+  const maxPrintW = params.cardW * params.maxPrintRatio;
+  const maxPrintH = params.cardH * params.maxPrintRatio;
+  const baseScale = Math.min(maxPrintW / safeW, maxPrintH / safeH);
+  const effectiveScale = baseScale * Math.max(0.4, Math.min(2.2, params.scaleFactor));
+  return {
+    centerX: params.cardW / 2,
+    centerY: params.printCenterY,
+    drawW: safeW * effectiveScale,
+    drawH: safeH * effectiveScale,
+    rotationRad: (params.rotationDeg * Math.PI) / 180,
+  };
+}
 
 export interface ResolvedMemorialCardText {
   topLine: string;

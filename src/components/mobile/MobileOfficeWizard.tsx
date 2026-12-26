@@ -19,6 +19,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Search,
   Settings,
   Share2,
@@ -49,8 +50,16 @@ import {
   formatGermanDate,
 } from '../../utils/caseLogic';
 import {
+  DEFAULT_CARD_PRINT_ROTATION,
+  DEFAULT_CARD_PRINT_SCALE,
   DEFAULT_MEMORIAL_SUBTITLE,
+  MAX_CARD_PRINT_ROTATION,
+  MAX_CARD_PRINT_SCALE,
   MEMORIAL_CARD_SUBTITLE_PRESETS,
+  MIN_CARD_PRINT_ROTATION,
+  MIN_CARD_PRINT_SCALE,
+  normalizeCardRotationDeg,
+  resolveCardPrintTransform,
 } from '../../utils/cardText';
 import { processFingerprintOutputs } from '../../utils/imageProcessor';
 import {
@@ -1305,7 +1314,7 @@ export function MobileOfficeWizard({
                       className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#4A6B5D]/45 bg-[#EDF3F0] px-2 text-[11px] font-semibold text-[#233E33]"
                     >
                       <Type className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Text</span>
+                      <span>Karte</span>
                     </button>
                   )}
                   <button
@@ -1713,7 +1722,7 @@ export function MobileOfficeWizard({
           <div className="pointer-events-auto w-full rounded-t-3xl border-t border-[#DED8CB] bg-white/97 px-4 pt-3.5 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-[0_-12px_32px_rgba(0,0,0,0.14)] backdrop-blur-md space-y-2.5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-[#23221F]">Kartentext gestalten</h3>
+                <h3 className="text-sm font-semibold text-[#23221F]">Karte & Abdruck gestalten</h3>
                 {renderBusy && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4A6B5D]" aria-hidden="true" />
                 )}
@@ -1737,6 +1746,101 @@ export function MobileOfficeWizard({
                 </button>
               </div>
             </div>
+
+            {(() => {
+              const mobileCardTransform = resolveCardPrintTransform(localCardText);
+              return (
+                <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[#ECE4D4] bg-[#FCFBF7] p-2.5">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] font-semibold text-[#3B3934]">
+                      <span>Abdruck-Größe</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleMobileCardTextChange({ printScale: DEFAULT_CARD_PRINT_SCALE })
+                        }
+                        className="tabular-nums text-[#4A6B5D]"
+                      >
+                        {mobileCardTransform.scalePercent} %
+                      </button>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="mobile-card-print-scale-slider"
+                      aria-label="Abdruck-Größe auf der Karte"
+                      min={MIN_CARD_PRINT_SCALE}
+                      max={MAX_CARD_PRINT_SCALE}
+                      step={2}
+                      value={mobileCardTransform.scalePercent}
+                      onChange={(e) =>
+                        handleMobileCardTextChange({ printScale: Number(e.target.value) })
+                      }
+                      className="h-1.5 w-full accent-[#4A6B5D]"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px] font-semibold text-[#3B3934]">
+                      <span>Drehen</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label="90 Grad nach links drehen"
+                          onClick={() =>
+                            handleMobileCardTextChange({
+                              printRotationDeg: normalizeCardRotationDeg(
+                                mobileCardTransform.rotationDeg - 90,
+                              ),
+                            })
+                          }
+                          className="rounded border border-[#DDD7CA] bg-white p-0.5 text-[#4D4A43]"
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleMobileCardTextChange({
+                              printRotationDeg: DEFAULT_CARD_PRINT_ROTATION,
+                            })
+                          }
+                          className="min-w-[2.2rem] text-center tabular-nums text-[#4A6B5D]"
+                        >
+                          {mobileCardTransform.rotationDeg}°
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="90 Grad nach rechts drehen"
+                          onClick={() =>
+                            handleMobileCardTextChange({
+                              printRotationDeg: normalizeCardRotationDeg(
+                                mobileCardTransform.rotationDeg + 90,
+                              ),
+                            })
+                          }
+                          className="rounded border border-[#DDD7CA] bg-white p-0.5 text-[#4D4A43]"
+                        >
+                          <RotateCw className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="mobile-card-print-rotation-slider"
+                      aria-label="Abdruck auf der Karte drehen"
+                      min={MIN_CARD_PRINT_ROTATION}
+                      max={MAX_CARD_PRINT_ROTATION}
+                      step={1}
+                      value={mobileCardTransform.rotationDeg}
+                      onChange={(e) =>
+                        handleMobileCardTextChange({ printRotationDeg: Number(e.target.value) })
+                      }
+                      className="h-1.5 w-full accent-[#4A6B5D]"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-2 gap-2">
               <label className="block space-y-0.5">

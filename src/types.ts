@@ -41,6 +41,10 @@ export interface MemorialCardText {
   subtitle?: string;
   /** Optional second subtitle / quote / dedication below subtitle (wraps cleanly up to 2 lines) */
   footerLine?: string;
+  /** Fingerprint size on the memorial card in percent (60..180, default 100) */
+  printScale?: number;
+  /** Fingerprint rotation on the memorial card in degrees (-180..180, default 0) */
+  printRotationDeg?: number;
 }
 
 export interface FingerprintPhoto {

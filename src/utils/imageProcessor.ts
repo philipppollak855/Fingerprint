@@ -5,7 +5,9 @@ import type {
   StyleTemplateId,
 } from '../types';
 import {
+  computeCardPrintDrawBox,
   computeMemorialCardLayout,
+  resolveCardPrintTransform,
   resolveEffectiveCardText,
   wrapCardLines,
 } from './cardText';
@@ -304,47 +306,89 @@ function renderMemorialCardCanvas(
     );
   }
 
-  // 3. Soft luminous ivory medallion halo framing the fingerprint centerpiece
+  // 3. Compute scaled & rotated fingerprint geometry and inner print bounds
   const { printCenterY, haloRx, haloRy, maxPrintRatio } = layout;
+  const printTransform = resolveCardPrintTransform(cardText);
+  const trimmedPrint = cropToOpaqueBounds(transparentRidgeCanvas, alpha);
+  const drawBox = computeCardPrintDrawBox({
+    cardW,
+    cardH,
+    trimmedW: trimmedPrint.width,
+    trimmedH: trimmedPrint.height,
+    maxPrintRatio,
+    printCenterY,
+    scaleFactor: printTransform.scaleFactor,
+    rotationDeg: printTransform.rotationDeg,
+  });
+
+  const clipLeft = innerPad + 16;
+  const clipRight = cardW - innerPad - 16;
+  const clipTop = layout.topLineY !== null ? layout.topLineY + 26 : innerPad + 16;
+  const clipBottom = layout.dividerY !== null ? layout.dividerY - 16 : cardH - innerPad - 16;
+  const clipW = Math.max(10, clipRight - clipLeft);
+  const clipH = Math.max(10, clipBottom - clipTop);
+
+  // Soft luminous ivory medallion halo framing the fingerprint centerpiece
+  const cosA = Math.abs(Math.cos(drawBox.rotationRad));
+  const sinA = Math.abs(Math.sin(drawBox.rotationRad));
+  const rotatedHalfW = (drawBox.drawW * cosA + drawBox.drawH * sinA) / 2;
+  const rotatedHalfH = (drawBox.drawW * sinA + drawBox.drawH * cosA) / 2;
+  const availHalfW = clipW / 2;
+  const availHalfH = Math.min(printCenterY - clipTop, clipBottom - printCenterY);
+
+  const glowRadius = Math.max(
+    haloRx,
+    haloRy,
+    Math.min(Math.max(rotatedHalfW, rotatedHalfH) * 1.18, Math.max(availHalfW, availHalfH) * 1.08),
+  );
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(clipLeft, clipTop, clipW, clipH);
+  ctx.clip();
+
   const haloGrad = ctx.createRadialGradient(
     centerX,
     printCenterY,
     40,
     centerX,
     printCenterY,
-    Math.max(haloRx, haloRy) * 0.92,
+    glowRadius,
   );
   haloGrad.addColorStop(0, 'rgba(255, 255, 255, 0.88)');
   haloGrad.addColorStop(0.68, 'rgba(255, 253, 248, 0.48)');
   haloGrad.addColorStop(1, 'rgba(255, 253, 248, 0)');
   ctx.fillStyle = haloGrad;
-  ctx.beginPath();
-  ctx.ellipse(centerX, printCenterY, haloRx, haloRy, 0, 0, Math.PI * 2);
-  ctx.fill();
+  ctx.fillRect(clipLeft, clipTop, clipW, clipH);
 
-  // Delicate ultra-fine oval medallion hairline around the print area
-  ctx.strokeStyle = 'rgba(184, 154, 100, 0.24)';
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.ellipse(centerX, printCenterY, Math.round(haloRx * 0.92), Math.round(haloRy * 0.94), 0, 0, Math.PI * 2);
-  ctx.stroke();
+  // Delicate ultra-fine oval medallion hairline aligned with the print whenever it fits cleanly
+  const ovalRx = Math.max(Math.round(haloRx * 0.92), Math.round(drawBox.drawW * 0.56));
+  const ovalRy = Math.max(Math.round(haloRy * 0.94), Math.round(drawBox.drawH * 0.56));
+  const ovalRotHalfW = Math.hypot(ovalRx * cosA, ovalRy * sinA);
+  const ovalRotHalfH = Math.hypot(ovalRx * sinA, ovalRy * cosA);
+  if (ovalRotHalfW <= availHalfW - 6 && ovalRotHalfH <= availHalfH - 6) {
+    ctx.strokeStyle = 'rgba(184, 154, 100, 0.24)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(centerX, printCenterY, ovalRx, ovalRy, drawBox.rotationRad, 0, Math.PI * 2);
+    ctx.stroke();
+  }
 
-  // 4. Centered crisp warm-anthracite fingerprint with generous museum margins
-  const trimmedPrint = cropToOpaqueBounds(transparentRidgeCanvas, alpha);
-  const maxPrintW = cardW * maxPrintRatio;
-  const maxPrintH = cardH * maxPrintRatio;
-  const scale = Math.min(
-    maxPrintW / trimmedPrint.width,
-    maxPrintH / trimmedPrint.height,
-  );
-  const drawW = trimmedPrint.width * scale;
-  const drawH = trimmedPrint.height * scale;
-  const drawX = centerX - drawW / 2;
-  const drawY = printCenterY - drawH / 2;
-
+  // 4. Centered crisp warm-anthracite fingerprint with user scale & rotation
+  ctx.translate(drawBox.centerX, drawBox.centerY);
+  if (drawBox.rotationRad !== 0) {
+    ctx.rotate(drawBox.rotationRad);
+  }
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(trimmedPrint, drawX, drawY, drawW, drawH);
+  ctx.drawImage(
+    trimmedPrint,
+    -drawBox.drawW / 2,
+    -drawBox.drawH / 2,
+    drawBox.drawW,
+    drawBox.drawH,
+  );
+  ctx.restore();
 
   // 5. Refined gold ornament divider (shown whenever any bottom text is active)
   if (layout.dividerY !== null) {
