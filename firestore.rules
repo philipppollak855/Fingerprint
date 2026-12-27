@@ -26,6 +26,10 @@ service cloud.firestore {
       return code is string && code.size() == 12 && code.matches('^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$');
     }
 
+    function isValidTeamCode(code) {
+      return code is string && code.size() == 12 && code.matches('^TM-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -108,10 +112,23 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidTeamDirectoryEntry(data, teamCode) {
+      return data.keys().hasAll(['teamId', 'teamCode', 'teamName', 'leaderUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['teamId', 'teamCode', 'teamName', 'leaderUid', 'createdAt', 'updatedAt']) &&
+        isValidId(data.teamId) &&
+        data.teamCode == teamCode &&
+        isValidTeamCode(data.teamCode) &&
+        data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 80 &&
+        isValidId(data.leaderUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidTeam(data) {
       return data.keys().hasAll(['name', 'leaderUid', 'leaderCode', 'leaderName', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['name', 'leaderUid', 'leaderCode', 'leaderName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'teamCode', 'leaderUid', 'leaderCode', 'leaderName', 'createdAt', 'updatedAt']) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        (!('teamCode' in data) || isValidTeamCode(data.teamCode)) &&
         isValidId(data.leaderUid) &&
         isValidUserCode(data.leaderCode) &&
         data.leaderName is string && data.leaderName.size() >= 1 && data.leaderName.size() <= 80 &&
@@ -121,12 +138,13 @@ service cloud.firestore {
 
     function isValidTeamMember(data, memberUid) {
       return data.keys().hasAll(['uid', 'userCode', 'displayName', 'role', 'joinedAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'userCode', 'displayName', 'role', 'joinedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'userCode', 'displayName', 'role', 'joinedViaCode', 'joinedAt', 'updatedAt']) &&
         data.uid == memberUid &&
         isValidId(data.uid) &&
         isValidUserCode(data.userCode) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
         data.role in ['leader', 'member'] &&
+        (!('joinedViaCode' in data) || isValidTeamCode(data.joinedViaCode)) &&
         data.joinedAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -460,6 +478,47 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
+    // Collection: /teamDirectory/{teamCode} (Non-PII exact Team-ID lookup only)
+    // -------------------------------------------------------------------------
+    match /teamDirectory/{teamCode} {
+      allow get: if isVerified() && isValidTeamCode(teamCode);
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidTeamCode(teamCode) &&
+        isValidTeamDirectoryEntry(incoming(), teamCode) &&
+        incoming().leaderUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/teams/$(incoming().teamId)) &&
+        getAfter(/databases/$(database)/documents/teams/$(incoming().teamId)).data.leaderUid == request.auth.uid &&
+        getAfter(/databases/$(database)/documents/teams/$(incoming().teamId)).data.teamCode == teamCode;
+
+      allow update: if isVerified() &&
+        isValidTeamCode(teamCode) &&
+        isValidTeamDirectoryEntry(incoming(), teamCode) &&
+        existing().leaderUid == request.auth.uid &&
+        incoming().teamId == existing().teamId &&
+        incoming().teamCode == existing().teamCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Team Leader mirrors updated team name
+          (
+            incoming().leaderUid == existing().leaderUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['teamName', 'updatedAt'])
+          ) ||
+          // Action 2: Team Leader transfers leadership to an existing team member
+          (
+            exists(/databases/$(database)/documents/teams/$(existing().teamId)/members/$(incoming().leaderUid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['leaderUid', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() && isValidTeamCode(teamCode) && existing().leaderUid == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
     // Collection: /teams/{teamId} (Team Leader governed workspace)
     // -------------------------------------------------------------------------
     match /teams/{teamId} {
@@ -489,6 +548,13 @@ service cloud.firestore {
           (
             exists(/databases/$(database)/documents/teams/$(teamId)/members/$(incoming().leaderUid)) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['leaderUid', 'leaderCode', 'leaderName', 'updatedAt'])
+          ) ||
+          // Action 3: Team Leader sets or rotates the shareable Team-ID
+          (
+            incoming().leaderUid == existing().leaderUid &&
+            'teamCode' in incoming() &&
+            isValidTeamCode(incoming().teamCode) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['teamCode', 'updatedAt'])
           )
         );
 
@@ -533,6 +599,18 @@ service cloud.firestore {
               exists(/databases/$(database)/documents/teamInvites/$(teamId + '__' + memberUid)) &&
               get(/databases/$(database)/documents/teamInvites/$(teamId + '__' + memberUid)).data.status == 'pending' &&
               getAfter(/databases/$(database)/documents/teamInvites/$(teamId + '__' + memberUid)).data.status == 'accepted'
+            ) ||
+            // Action 3: Colleague joins directly using the exact active Team-ID (TM-XXXX-XXXX)
+            (
+              memberUid == request.auth.uid &&
+              incoming().role == 'member' &&
+              'joinedViaCode' in incoming() &&
+              isValidTeamCode(incoming().joinedViaCode) &&
+              exists(/databases/$(database)/documents/teams/$(teamId)) &&
+              'teamCode' in get(/databases/$(database)/documents/teams/$(teamId)).data &&
+              get(/databases/$(database)/documents/teams/$(teamId)).data.teamCode == incoming().joinedViaCode &&
+              exists(/databases/$(database)/documents/teamDirectory/$(incoming().joinedViaCode)) &&
+              get(/databases/$(database)/documents/teamDirectory/$(incoming().joinedViaCode)).data.teamId == teamId
             )
           );
 

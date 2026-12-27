@@ -17,6 +17,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
+  TeamDirectoryEntry,
   TeamInfo,
   TeamInvite,
   TeamInviteStatus,
@@ -27,8 +28,11 @@ import type {
 } from '../types';
 import {
   buildTeamInviteId,
+  generateTeamCode,
   generateUserCode,
+  isValidTeamCode,
   isValidUserCode,
+  normalizeTeamCode,
   normalizeUserCode,
 } from '../utils/teamLogic';
 import { sanitizeFirestoreId } from './firebaseSyncService';
@@ -71,9 +75,11 @@ function parseUserProfile(uid: string, d: Record<string, unknown>): UserProfile 
 }
 
 function parseTeamInfo(id: string, d: Record<string, unknown>): TeamInfo {
+  const rawTeamCode = typeof d.teamCode === 'string' && isValidTeamCode(d.teamCode) ? d.teamCode : undefined;
   return {
     id,
     name: String(d.name || 'Team'),
+    teamCode: rawTeamCode,
     leaderUid: String(d.leaderUid || ''),
     leaderCode: String(d.leaderCode || ''),
     leaderName: String(d.leaderName || 'Teamleader'),
@@ -83,11 +89,16 @@ function parseTeamInfo(id: string, d: Record<string, unknown>): TeamInfo {
 }
 
 function parseTeamMember(uid: string, d: Record<string, unknown>): TeamMember {
+  const joinedViaCode =
+    typeof d.joinedViaCode === 'string' && isValidTeamCode(d.joinedViaCode)
+      ? d.joinedViaCode
+      : undefined;
   return {
     uid,
     userCode: String(d.userCode || ''),
     displayName: String(d.displayName || 'Mitarbeiter'),
     role: d.role === 'leader' ? 'leader' : 'member',
+    joinedViaCode,
     joinedAt: tsToIso(d.joinedAt),
     updatedAt: tsToIso(d.updatedAt),
   };
@@ -232,8 +243,45 @@ export async function lookupUserByCode(rawCode: string): Promise<UserDirectoryEn
   }
 }
 
+async function pickUnusedTeamCode(): Promise<string> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = generateTeamCode();
+    try {
+      const snap = await getDoc(doc(db, 'teamDirectory', candidate));
+      if (!snap.exists()) return candidate;
+    } catch {
+      // Transient lookup error — try next candidate
+    }
+  }
+  return generateTeamCode();
+}
+
 /**
- * Creates a new team with the current user as Team Leader (`role: 'leader'`).
+ * Looks up a team by exact shareable Team-ID (`TM-XXXX-XXXX`).
+ * Never exposes member PII — returns only teamId, teamCode, teamName, and leaderUid.
+ */
+export async function lookupTeamByCode(rawTeamCode: string): Promise<TeamDirectoryEntry | null> {
+  const code = normalizeTeamCode(rawTeamCode);
+  if (!code || !isValidTeamCode(code)) return null;
+  const path = `teamDirectory/${code}`;
+  try {
+    const snap = await getDoc(doc(db, 'teamDirectory', code));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      teamId: String(d.teamId || ''),
+      teamCode: String(d.teamCode || code),
+      teamName: String(d.teamName || 'Team'),
+      leaderUid: String(d.leaderUid || ''),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+/**
+ * Creates a new team with the current user as Team Leader (`role: 'leader'`)
+ * and assigns a shareable Team-ID (`TM-XXXX-XXXX`) atomically.
  */
 export async function createTeam(
   user: User,
@@ -250,14 +298,24 @@ export async function createTeam(
 
   const randomSuffix = Math.random().toString(36).slice(2, 8);
   const teamId = sanitizeFirestoreId(`team-${Date.now().toString(36)}-${randomSuffix}`, 'team');
+  const teamCode = await pickUnusedTeamCode();
   const teamPath = `teams/${teamId}`;
 
   const batch = writeBatch(db);
   batch.set(doc(db, 'teams', teamId), {
     name,
+    teamCode,
     leaderUid: user.uid,
     leaderCode: profile.userCode,
     leaderName: profile.displayName,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'teamDirectory', teamCode), {
+    teamId,
+    teamCode,
+    teamName: name,
+    leaderUid: user.uid,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -285,12 +343,142 @@ export async function createTeam(
   return {
     id: teamId,
     name,
+    teamCode,
     leaderUid: user.uid,
     leaderCode: profile.userCode,
     leaderName: profile.displayName,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
+}
+
+/**
+ * Idempotent backfill: ensures an existing team created before Team-IDs existed gets a valid
+ * `TM-XXXX-XXXX` code and matching `/teamDirectory/{teamCode}` entry when viewed by its Team Leader.
+ */
+export async function ensureTeamCode(team: TeamInfo, leaderUid: string): Promise<string> {
+  if (team.leaderUid !== leaderUid) return team.teamCode ?? '';
+  if (team.teamCode && isValidTeamCode(team.teamCode)) {
+    const dirRef = doc(db, 'teamDirectory', team.teamCode);
+    try {
+      const snap = await getDoc(dirRef);
+      if (!snap.exists()) {
+        const batch = writeBatch(db);
+        batch.set(dirRef, {
+          teamId: team.id,
+          teamCode: team.teamCode,
+          teamName: team.name,
+          leaderUid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        await batch.commit();
+      }
+    } catch {
+      // Non-fatal background self-heal
+    }
+    return team.teamCode;
+  }
+
+  const nextCode = await pickUnusedTeamCode();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'teams', team.id), {
+    teamCode: nextCode,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'teamDirectory', nextCode), {
+    teamId: team.id,
+    teamCode: nextCode,
+    teamName: team.name,
+    leaderUid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+    return nextCode;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `teams/${team.id}`);
+  }
+}
+
+/**
+ * Team Leader rotates the shareable Team-ID (`TM-XXXX-XXXX`), immediately invalidating the old ID.
+ */
+export async function rotateTeamCode(team: TeamInfo, leaderUid: string): Promise<string> {
+  if (team.leaderUid !== leaderUid) {
+    throw new Error('Nur der Teamleader darf die Team-ID erneuern.');
+  }
+  const nextCode = await pickUnusedTeamCode();
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'teams', team.id), {
+    teamCode: nextCode,
+    updatedAt: serverTimestamp(),
+  });
+  batch.set(doc(db, 'teamDirectory', nextCode), {
+    teamId: team.id,
+    teamCode: nextCode,
+    teamName: team.name,
+    leaderUid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  if (team.teamCode && isValidTeamCode(team.teamCode) && team.teamCode !== nextCode) {
+    batch.delete(doc(db, 'teamDirectory', team.teamCode));
+  }
+
+  try {
+    await batch.commit();
+    return nextCode;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `teams/${team.id}`);
+  }
+}
+
+/**
+ * Colleague joins a team directly using its active shareable Team-ID (`TM-XXXX-XXXX`).
+ */
+export async function joinTeamByCode(
+  user: User,
+  profile: UserProfile,
+  rawTeamCode: string,
+): Promise<TeamDirectoryEntry> {
+  if (profile.teamId) {
+    throw new Error('Sie gehören bereits einem Team an. Bitte verlassen Sie zuerst Ihr aktuelles Team.');
+  }
+  const code = normalizeTeamCode(rawTeamCode);
+  if (!code || !isValidTeamCode(code)) {
+    throw new Error('Ungültige Team-ID. Erwartetes Format: TM-XXXX-XXXX.');
+  }
+
+  const entry = await lookupTeamByCode(code);
+  if (!entry || !entry.teamId) {
+    throw new Error(`Kein aktives Team mit der Team-ID ${code} gefunden. Bitte ID beim Teamleader prüfen.`);
+  }
+
+  const memberPath = `teams/${entry.teamId}/members/${user.uid}`;
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'teams', entry.teamId, 'members', user.uid), {
+    uid: user.uid,
+    userCode: profile.userCode,
+    displayName: profile.displayName,
+    role: 'member',
+    joinedViaCode: code,
+    joinedAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+  batch.update(doc(db, 'userProfiles', user.uid), {
+    teamId: entry.teamId,
+    teamRole: 'member',
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return entry;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, memberPath);
+  }
 }
 
 /**
@@ -458,19 +646,27 @@ export async function acceptTeamInvite(
 }
 
 /**
- * Team Leader renames the team.
+ * Team Leader renames the team (and mirrors updated name to `/teamDirectory/{teamCode}`).
  */
-export async function renameTeam(teamId: string, rawName: string): Promise<string> {
+export async function renameTeam(teamId: string, rawName: string, teamCode?: string): Promise<string> {
   const name = clampTeamName(rawName);
   if (name.length < 2) {
     throw new Error('Der Teamname muss mindestens 2 Zeichen lang sein.');
   }
   const path = `teams/${teamId}`;
-  try {
-    await updateDoc(doc(db, 'teams', teamId), {
-      name,
+  const batch = writeBatch(db);
+  batch.update(doc(db, 'teams', teamId), {
+    name,
+    updatedAt: serverTimestamp(),
+  });
+  if (teamCode && isValidTeamCode(teamCode)) {
+    batch.update(doc(db, 'teamDirectory', teamCode), {
+      teamName: name,
       updatedAt: serverTimestamp(),
     });
+  }
+  try {
+    await batch.commit();
     return name;
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -496,6 +692,7 @@ export async function transferTeamLeadership(
   teamId: string,
   currentLeaderUid: string,
   nextLeader: TeamMember,
+  teamCode?: string,
 ): Promise<void> {
   if (nextLeader.uid === currentLeaderUid) return;
   const path = `teams/${teamId}`;
@@ -506,6 +703,12 @@ export async function transferTeamLeadership(
     leaderName: nextLeader.displayName,
     updatedAt: serverTimestamp(),
   });
+  if (teamCode && isValidTeamCode(teamCode)) {
+    batch.update(doc(db, 'teamDirectory', teamCode), {
+      leaderUid: nextLeader.uid,
+      updatedAt: serverTimestamp(),
+    });
+  }
   batch.update(doc(db, 'teams', teamId, 'members', nextLeader.uid), {
     role: 'leader',
     updatedAt: serverTimestamp(),
@@ -547,13 +750,14 @@ export async function leaveTeam(user: User, teamId: string): Promise<void> {
 }
 
 /**
- * Team Leader dissolves the team completely (removes all members, cancels pending invites, deletes team).
+ * Team Leader dissolves the team completely (removes all members, cancels pending invites, deletes team + teamDirectory).
  */
 export async function dissolveTeam(
   user: User,
   teamId: string,
   members: TeamMember[],
   outgoingInvites: TeamInvite[],
+  teamCode?: string,
 ): Promise<void> {
   const path = `teams/${teamId}`;
   // 1. Cancel any pending outgoing invites first (while still leader)
@@ -570,10 +774,13 @@ export async function dissolveTeam(
     }
   }
 
-  // 2. Delete all member records (other members first, then leader) and team doc atomically
+  // 2. Delete all member records, teamDirectory entry, and team doc atomically
   const batch = writeBatch(db);
   for (const m of members) {
     batch.delete(doc(db, 'teams', teamId, 'members', m.uid));
+  }
+  if (teamCode && isValidTeamCode(teamCode)) {
+    batch.delete(doc(db, 'teamDirectory', teamCode));
   }
   batch.delete(doc(db, 'teams', teamId));
   batch.update(doc(db, 'userProfiles', user.uid), {

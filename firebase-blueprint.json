@@ -102,6 +102,51 @@
       },
       "required": ["uid", "userCode", "displayName", "createdAt", "updatedAt"]
     },
+    "TeamDirectoryEntry": {
+      "title": "TeamDirectoryEntry",
+      "description": "Non-PII exact-ID lookup record keyed strictly by shareable teamCode (TM-XXXX-XXXX, get-only, list forbidden) enabling colleagues to join a team by Team-ID.",
+      "type": "object",
+      "properties": {
+        "teamId": {
+          "type": "string",
+          "description": "Target team document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamCode": {
+          "type": "string",
+          "description": "Exact shareable Team-ID (TM-XXXX-XXXX) matching the document ID.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^TM-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "teamName": {
+          "type": "string",
+          "description": "Human-readable team name shown before joining.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "leaderUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Team Leader governing this directory entry.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on rename or leadership transfer."
+        }
+      },
+      "required": ["teamId", "teamCode", "teamName", "leaderUid", "createdAt", "updatedAt"]
+    },
     "Team": {
       "title": "Team",
       "description": "Funeral-home team workspace managed by a designated Team Leader.",
@@ -112,6 +157,13 @@
           "description": "Human-readable team name.",
           "minLength": 1,
           "maxLength": 80
+        },
+        "teamCode": {
+          "type": "string",
+          "description": "Optional shareable Team-ID (TM-XXXX-XXXX) allowing colleagues to join directly by ID; rotatable by Team Leader.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^TM-[A-Z0-9]{4}-[A-Z0-9]{4}$"
         },
         "leaderUid": {
           "type": "string",
@@ -175,6 +227,13 @@
           "type": "string",
           "description": "Team role.",
           "enum": ["leader", "member"]
+        },
+        "joinedViaCode": {
+          "type": "string",
+          "description": "Optional Team-ID (TM-XXXX-XXXX) presented when joining directly by Team-ID.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^TM-[A-Z0-9]{4}-[A-Z0-9]{4}$"
         },
         "joinedAt": {
           "type": "string",
@@ -644,6 +703,10 @@
     "/userDirectory/{userCode}": {
       "schema": { "$ref": "#/entities/UserDirectoryEntry" },
       "description": "Non-PII exact-ID lookup table (get-only, list forbidden) allowing Team Leaders to resolve a colleague's display name by User-ID."
+    },
+    "/teamDirectory/{teamCode}": {
+      "schema": { "$ref": "#/entities/TeamDirectoryEntry" },
+      "description": "Non-PII exact-ID lookup table (get-only, list forbidden) allowing colleagues with an exact Team-ID (TM-XXXX-XXXX) to verify and join a team."
     },
     "/teams/{teamId}": {
       "schema": { "$ref": "#/entities/Team" },

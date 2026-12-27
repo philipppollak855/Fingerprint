@@ -73,3 +73,67 @@ export async function requestAutomaticExtraction(params: {
     };
   }
 }
+
+export interface AiInkHandprintResult {
+  ok: boolean;
+  imageDataUrl?: string;
+  code?: string;
+  message?: string;
+}
+
+/**
+ * Calls the server-side Gemini image generation endpoint (`gemini-nano-banana-3`)
+ * to render an authentic hand-stamped black ink-pad fingerprint modeled after
+ * the user's reference style while preserving the person's exact papillary ridges.
+ */
+export async function requestAiInkHandprint(params: {
+  extractedImageDataUrl: string;
+  originalImageDataUrl?: string;
+  customInstruction?: string;
+}): Promise<AiInkHandprintResult> {
+  try {
+    const response = await fetch('/api/generate-ink-print', {
+      method: 'POST',
+      headers: buildAuthHeaders({
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({
+        extractedImageDataUrl: params.extractedImageDataUrl,
+        originalImageDataUrl: params.originalImageDataUrl,
+        customInstruction: params.customInstruction,
+      }),
+    });
+
+    const data = (await response.json().catch(() => null)) as
+      | {
+          ok?: boolean;
+          imageDataUrl?: string;
+          code?: string;
+          message?: string;
+        }
+      | null;
+
+    if (!response.ok || !data?.imageDataUrl) {
+      return {
+        ok: false,
+        code: data?.code || 'INK_GENERATION_FAILED',
+        message:
+          data?.message ||
+          'Der KI-Tintenabdruck konnte gerade nicht erstellt werden. Bitte versuchen Sie es noch einmal.',
+      };
+    }
+
+    return {
+      ok: true,
+      imageDataUrl: data.imageDataUrl,
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'NETWORK_ERROR',
+      message:
+        'Die Verbindung zum KI-Dienst für den Tintenabdruck wurde unterbrochen. Bitte versuchen Sie es erneut.',
+    };
+  }
+}
+

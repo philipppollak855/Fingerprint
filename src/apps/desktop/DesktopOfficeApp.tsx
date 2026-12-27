@@ -81,6 +81,9 @@ import { useAppUpdater } from '../../hooks/useAppUpdater';
 interface DesktopOfficeAppProps {
   onOpenMobileApp?: () => void;
   onOpenHome?: () => void;
+  onOpenTeam?: () => void;
+  initialCaseId?: string | null;
+  onInitialCaseHandled?: () => void;
 }
 
 const STEPS: { step: WorkflowStep; label: string }[] = [
@@ -91,7 +94,13 @@ const STEPS: { step: WorkflowStep; label: string }[] = [
 
 const AUTO_POLL_INTERVAL_MS = 15_000;
 
-export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeAppProps) {
+export function DesktopOfficeApp({
+  onOpenMobileApp,
+  onOpenHome,
+  onOpenTeam,
+  initialCaseId,
+  onInitialCaseHandled,
+}: DesktopOfficeAppProps) {
   const {
     user,
     authReady,
@@ -184,6 +193,16 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   useEffect(() => {
     selectedCaseIdRef.current = selectedCaseId;
   }, [selectedCaseId]);
+
+  useEffect(() => {
+    if (!initialCaseId) return;
+    const match = cases.find((c) => c.id === initialCaseId);
+    if (match) {
+      setSelectedCaseId(match.id);
+      setActiveStep(1);
+      onInitialCaseHandled?.();
+    }
+  }, [initialCaseId, cases, onInitialCaseHandled]);
 
   useEffect(() => {
     filterTabRef.current = filterTab;
@@ -1078,7 +1097,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
               <button
                 type="button"
                 data-testid="office-team-btn"
-                onClick={() => setTeamModalOpen(true)}
+                onClick={() => (onOpenTeam ? onOpenTeam() : setTeamModalOpen(true))}
                 className="relative inline-flex items-center gap-1.5 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-2.5 py-1.5 text-xs font-medium text-[#2F3D36] transition-colors hover:bg-[#EFEBE2] whitespace-nowrap"
                 title={
                   activeTeam
@@ -1341,6 +1360,11 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       <TeamManagementModal
         isOpen={teamModalOpen}
         onClose={() => setTeamModalOpen(false)}
+        onOpenCaseInOffice={(caseId) => {
+          setSelectedCaseId(caseId);
+          setActiveStep(1);
+          setTeamModalOpen(false);
+        }}
       />
 
       {/* Rename Case Modal */}

@@ -24,18 +24,23 @@ jobs:
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Node.js 24 einrichten
         uses: actions/setup-node@v4
         with:
           node-version: '24'
 
+      - name: App-Version ab 1.0 ermitteln
+        run: node scripts/resolve-app-version.mjs --github-env
+
       - name: Abhängigkeiten installieren
         run: npm install --no-audit --no-fund
 
       - name: Desktop-Paket & lokalen Büro-Server bauen
         env:
-          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_VERSION: ${{ env.APP_VERSION }}
           VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
           VITE_APP_COMMIT_SHA: ${{ github.sha }}
           VITE_UPDATE_REPO: ${{ github.repository }}
@@ -51,8 +56,10 @@ jobs:
           $configPath = Join-Path (Get-Location).Path "electron-builder-ci.json"
           npx electron-builder --projectDir desktop-build --win nsis --x64 --config "$configPath" --publish never
 
-      - name: Fertige EXE-Datei prüfen & Update-Manifest erstellen
+      - name: Fertige EXE-Datei prüfen & Update-Manifest + Versionsverlauf erstellen
         shell: pwsh
+        env:
+          APP_VERSION: ${{ env.APP_VERSION }}
         run: |
           $exe = Get-ChildItem -Path "release-exe" -Filter "*.exe" | Select-Object -First 1
           if (-not $exe) {
@@ -63,7 +70,7 @@ jobs:
             Copy-Item $exe.FullName "release-exe/AbdruckAtelier-Buero-Setup.exe" -Force
           }
           node scripts/generate-update-manifest.mjs buero release-exe/AbdruckAtelier-Buero-Setup.exe release-exe
-          Get-Item "release-exe/AbdruckAtelier-Buero-Setup.exe", "release-exe/update-manifest.json" | Format-List Name, Length
+          Get-Item "release-exe/AbdruckAtelier-Buero-Setup.exe", "release-exe/update-manifest.json", "release-exe/versionsverlauf.md" | Format-List Name, Length
 
       - name: Windows-Installer als Download-Artefakt hochladen
         uses: actions/upload-artifact@v4
@@ -72,6 +79,7 @@ jobs:
           path: |
             release-exe/AbdruckAtelier-Buero-Setup.exe
             release-exe/update-manifest.json
+            release-exe/versionsverlauf.md
           retention-days: 90
           if-no-files-found: error
 
@@ -87,9 +95,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: buero-latest
-          name: AbdruckAtelier Büro-App – v1.0.${{ github.run_number }} (Build #${{ github.run_number }})
+          name: AbdruckAtelier Büro – Version ${{ env.APP_FRIENDLY_VERSION }}
           body_path: release-exe/release-body.md
           make_latest: 'false'
           files: |
             release-exe/AbdruckAtelier-Buero-Setup.exe
             release-exe/update-manifest.json
+            release-exe/versionsverlauf.md

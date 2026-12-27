@@ -6,25 +6,39 @@ import {
   buildUserScopedStorageKey,
   canUserAccessCase,
   canUserDeleteCase,
+  generateTeamCode,
   generateUserCode,
+  isValidTeamCode,
   isValidUserCode,
   mergeOwnedAndTeamCases,
+  normalizeTeamCode,
   normalizeUserCode,
 } from './teamLogic';
 
-test('generateUserCode creates valid AT-XXXX-XXXX IDs without ambiguous 0/O/1/I characters', () => {
+test('generateUserCode and generateTeamCode create valid AT/TM-XXXX-XXXX IDs without ambiguous 0/O/1/I characters', () => {
   const deterministic = generateUserCode(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]));
   assert.equal(isValidUserCode(deterministic), true);
   assert.match(deterministic, /^AT-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
   assert.equal(/[01OI]/.test(deterministic.slice(3)), false);
+
+  const teamCode = generateTeamCode(new Uint8Array([8, 9, 10, 11, 12, 13, 14, 15]));
+  assert.equal(isValidTeamCode(teamCode), true);
+  assert.match(teamCode, /^TM-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+  assert.equal(/[01OI]/.test(teamCode.slice(3)), false);
 });
 
-test('normalizeUserCode accepts lowercase, missing hyphens, and bare 8-char codes while rejecting invalid strings', () => {
+test('normalizeUserCode and normalizeTeamCode accept lowercase, missing hyphens, and bare 8-char codes while rejecting invalid strings', () => {
   assert.equal(normalizeUserCode('at-7k3m-92qx'), 'AT-7K3M-92QX');
   assert.equal(normalizeUserCode('  at7k3m92qx  '), 'AT-7K3M-92QX');
   assert.equal(normalizeUserCode('7k3m 92qx'), 'AT-7K3M-92QX');
   assert.equal(normalizeUserCode('AT-123'), null);
   assert.equal(normalizeUserCode(''), null);
+
+  assert.equal(normalizeTeamCode('tm-8p4r-29wx'), 'TM-8P4R-29WX');
+  assert.equal(normalizeTeamCode('tm8p4r29wx'), 'TM-8P4R-29WX');
+  assert.equal(normalizeTeamCode('8p4r 29wx'), 'TM-8P4R-29WX');
+  assert.equal(normalizeTeamCode('TM-12'), null);
+  assert.equal(normalizeTeamCode(''), null);
 });
 
 test('buildTeamInviteId produces deterministic sanitized IDs for Firestore atomic verification', () => {

@@ -25,7 +25,7 @@ function buildSyntheticRidgeAlpha(width: number, height: number): Uint8ClampedAr
   return alpha;
 }
 
-test('renderRealisticInkPrintRgba produces clean neutral paper ground outside fingerprint with zero hallucinated ridges', () => {
+test('renderRealisticInkPrintRgba produces pure crisp white neutral ground outside fingerprint with zero hallucinated ridges', () => {
   const w = 120;
   const h = 160;
   const alpha = buildSyntheticRidgeAlpha(w, h);
@@ -33,7 +33,7 @@ test('renderRealisticInkPrintRgba produces clean neutral paper ground outside fi
 
   assert.equal(rgba.length, w * h * 4);
 
-  // Check corners (far outside fingerprint): must be clean neutral archival paper (~240..248, neutral RGB balance)
+  // Outside fingerprint must be pure crisp white (#FFFFFF), zero color cast or smudge
   const cornerPixels = [
     [4, 4],
     [w - 5, 4],
@@ -42,19 +42,16 @@ test('renderRealisticInkPrintRgba produces clean neutral paper ground outside fi
   ];
   for (const [x, y] of cornerPixels) {
     const idx = (y * w + x) * 4;
-    const r = rgba[idx];
-    const g = rgba[idx + 1];
-    const b = rgba[idx + 2];
-    const a = rgba[idx + 3];
-    assert.equal(a, 255);
-    assert.ok(r >= 230 && r <= 250, `Expected neutral paper R near 240, got ${r}`);
-    assert.ok(Math.abs(r - b) <= 8, `Expected neutral paper without color cast, got RGB(${r},${g},${b})`);
+    assert.equal(rgba[idx], 255);
+    assert.equal(rgba[idx + 1], 255);
+    assert.equal(rgba[idx + 2], 255);
+    assert.equal(rgba[idx + 3], 255);
   }
 });
 
-test('renderRealisticInkPrintRgba renders dark authentic ink ridges with natural center-to-edge pressure falloff and deterministic output', () => {
-  const w = 120;
-  const h = 160;
+test('renderRealisticInkPrintRgba renders crisp black stamp-pad ink with sweat-pore texture, center-to-edge pressure breakup, and deterministic output', () => {
+  const w = 160;
+  const h = 200;
   const alpha = buildSyntheticRidgeAlpha(w, h);
   const rgba1 = renderRealisticInkPrintRgba({ width: w, height: h, alpha, seed: 99 });
   const rgba2 = renderRealisticInkPrintRgba({ width: w, height: h, alpha, seed: 99 });
@@ -62,9 +59,10 @@ test('renderRealisticInkPrintRgba renders dark authentic ink ridges with natural
   // Deterministic output
   assert.deepEqual(rgba1, rgba2);
 
-  // Measure average darkness of strong ridge pixels near center vs outer perimeter
+  // Measure darkness & crisp ink breakup near center vs outer perimeter
   let centerSum = 0;
   let centerCount = 0;
+  let centerDeepBlackCount = 0;
   let outerSum = 0;
   let outerCount = 0;
   const cx = w * 0.5;
@@ -77,11 +75,15 @@ test('renderRealisticInkPrintRgba renders dark authentic ink ridges with natural
       const a = alpha[y * w + x];
       if (a < 230) continue;
       const idx = (y * w + x) * 4;
-      const lum = (rgba1[idx] + rgba1[idx + 1] + rgba1[idx + 2]) / 3;
+      // Neutral achromatic black/white (R == G == B)
+      assert.equal(rgba1[idx], rgba1[idx + 1]);
+      assert.equal(rgba1[idx + 1], rgba1[idx + 2]);
+      const lum = rgba1[idx];
       const rNorm = Math.sqrt(((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2);
-      if (rNorm < 0.35) {
+      if (rNorm < 0.4) {
         centerSum += lum;
         centerCount++;
+        if (lum < 35) centerDeepBlackCount++;
       } else if (rNorm > 0.72) {
         outerSum += lum;
         outerCount++;
@@ -89,15 +91,17 @@ test('renderRealisticInkPrintRgba renders dark authentic ink ridges with natural
     }
   }
 
-  assert.ok(centerCount > 20, 'Should have central ridge pixels');
-  assert.ok(outerCount > 20, 'Should have outer ridge pixels');
+  assert.ok(centerCount > 30, 'Should have central ridge pixels');
+  assert.ok(outerCount > 30, 'Should have outer ridge pixels');
   const avgCenter = centerSum / centerCount;
   const avgOuter = outerSum / outerCount;
 
-  // Center ink ridges should be dark stamp-pad ink (< 105 lum) and darker than outer tapered ridges
-  assert.ok(avgCenter < 105, `Expected rich dark center ink (<105), got ${avgCenter}`);
+  // Center ridges must be crisp deep black ink with strong black core
+  assert.ok(centerDeepBlackCount / centerCount > 0.55, 'Center ridges should be rich deep black stamp ink');
+  assert.ok(avgCenter < 90, `Expected crisp black center ink (<90), got ${avgCenter}`);
+  // Outer rim breaks naturally into drier stippled ink (higher average luminance than center)
   assert.ok(
-    avgOuter > avgCenter,
-    `Expected natural pressure falloff (outer ${avgOuter.toFixed(1)} lighter than center ${avgCenter.toFixed(1)})`,
+    avgOuter > avgCenter + 15,
+    `Expected organic outer dry-ink breakup (outer ${avgOuter.toFixed(1)} vs center ${avgCenter.toFixed(1)})`,
   );
 });

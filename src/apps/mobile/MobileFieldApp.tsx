@@ -46,6 +46,7 @@ type AppScreen = MobileAppScreen;
 interface MobileFieldAppProps {
   onOpenDesktopApp?: () => void;
   onOpenHome?: () => void;
+  onOpenTeam?: () => void;
 }
 
 const LS_CASE_COUNTER_KEY = 'abdruckmobil_last_case_num_v1';
@@ -76,7 +77,7 @@ function buildNextCaseId(existing: FieldCase[]): string {
   return `FA-${year}-${nextNum}-${suffix}`;
 }
 
-export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {
+export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: MobileFieldAppProps) {
   const { user, isSigningIn, authError, signInWithGoogle, signOutUser } =
     useFirebaseAuth();
   const { profile: teamProfile, team: activeTeam, teamSyncContext, incomingInvites } = useTeam();
@@ -741,7 +742,11 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
         pendingInviteCount={incomingInvites.length}
         onOpenTeam={() => {
           setSettingsOpen(false);
-          setTeamModalOpen(true);
+          if (onOpenTeam) {
+            onOpenTeam();
+          } else {
+            setTeamModalOpen(true);
+          }
         }}
         onCloudSignIn={() => void handleSignInAndSendCase()}
         onCloudSignOut={() => void signOutUser()}

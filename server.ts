@@ -23,6 +23,12 @@ import {
   createDesktopAuthBridge,
   isLoopbackAddress,
 } from './server/desktopAuthBridge';
+import {
+  buildInkPrintInteractionInput,
+  extractGeneratedImageFromInteraction,
+  parseBase64ImageDataUrl,
+  type ParsedDataUrlImage,
+} from './server/inkPrintPrompt';
 
 const currentDir =
   typeof __dirname !== 'undefined'
@@ -170,6 +176,45 @@ function requireSyncAuth(req: Request, res: Response, next: NextFunction) {
     return;
   }
   next();
+}
+
+/**
+ * Protects stateless Gemini AI endpoints (`/api/process-fingerprint`, `/api/generate-ink-print`):
+ * - Permits requests carrying a valid `SYNC_API_TOKEN` Bearer token (e.g. native mobile clients).
+ * - Permits verified same-origin browser requests from the hosted app itself so users signed in
+ *   to the web/desktop app can run AI extraction and AI ink-print creation without manually
+ *   configuring a separate local sync key.
+ */
+function requireAiEndpointAuth(req: Request, res: Response, next: NextFunction) {
+  if (verifyBearerToken(req.headers.authorization, SYNC_API_TOKEN).ok) {
+    next();
+    return;
+  }
+
+  const requestHost =
+    (typeof req.headers['x-forwarded-host'] === 'string' && req.headers['x-forwarded-host']) ||
+    req.headers.host;
+  const originHeader =
+    (typeof req.headers.origin === 'string' && req.headers.origin) ||
+    (typeof req.headers.referer === 'string' && req.headers.referer) ||
+    undefined;
+
+  if (originHeader && isOriginAllowed(originHeader, allowedOrigins, requestHost)) {
+    next();
+    return;
+  }
+
+  if (isLoopbackAddress(req.socket.remoteAddress)) {
+    next();
+    return;
+  }
+
+  res.status(401).json({
+    ok: false,
+    code: 'UNAUTHORIZED',
+    message:
+      'Zugriff geschützt: Bitte öffnen Sie die Anwendung direkt oder hinterlegen Sie den Geräte-Sicherheitsschlüssel.',
+  });
 }
 
 async function startServer() {
@@ -428,7 +473,7 @@ async function startServer() {
   // checkerboards. Instead, Gemini Vision detects the EXACT normalized fingertip
   // pad ellipse & optimal extraction contrast/brightness on the real photograph,
   // and the client extracts 100% authentic ridges pixel-for-pixel from the photo.
-  app.post('/api/process-fingerprint', requireSyncAuth, async (req, res) => {
+  app.post('/api/process-fingerprint', requireAiEndpointAuth, async (req, res) => {
     try {
       const body = req.body as {
         imageDataUrl?: string;
@@ -575,6 +620,108 @@ async function startServer() {
             ? parsed.qualityNote.trim()
             : 'Fingerkuppe automatisch erkannt und 1:1 freigestellt.',
         source: 'ai-vision-1to1',
+      });
+    } catch (error) {
+      const translated = classifyErrorToGerman(error);
+      res.status(translated.status).json({
+        code: translated.code,
+        message: translated.message,
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4b. Gemini AI Realistic Hand-Stamped Ink-Pad Print (modeled on reference)
+  // ---------------------------------------------------------------------------
+  let cachedInkStyleRef: ParsedDataUrlImage | null | undefined;
+  function loadInkStyleReference(): ParsedDataUrlImage | null {
+    if (cachedInkStyleRef !== undefined) return cachedInkStyleRef;
+    const candidates = [
+      path.resolve(currentDir, 'server/assets/ink-style-reference.jpg'),
+      path.resolve(currentDir, 'assets/ink-style-reference.jpg'),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        try {
+          const buf = fs.readFileSync(candidate);
+          cachedInkStyleRef = {
+            mimeType: 'image/jpeg',
+            base64Data: buf.toString('base64'),
+          };
+          return cachedInkStyleRef;
+        } catch {
+          // try next candidate
+        }
+      }
+    }
+    cachedInkStyleRef = null;
+    return null;
+  }
+
+  app.post('/api/generate-ink-print', requireAiEndpointAuth, async (req, res) => {
+    try {
+      const body = req.body as {
+        extractedImageDataUrl?: string;
+        originalImageDataUrl?: string;
+        customInstruction?: string;
+      };
+
+      const extractedImage = parseBase64ImageDataUrl(body?.extractedImageDataUrl);
+      const originalImage = parseBase64ImageDataUrl(body?.originalImageDataUrl);
+      const primarySubject = extractedImage ?? originalImage;
+
+      if (!primarySubject) {
+        res.status(400).json({
+          code: 'INVALID_IMAGE',
+          message: 'Es wurde kein gültiges Fingerabdruck-Bild für den KI-Tintenabdruck übermittelt.',
+        });
+        return;
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        res.status(503).json({
+          code: 'NOT_CONFIGURED',
+          message:
+            'Die KI-Bildgestaltung ist auf diesem Gerät derzeit nicht aktiviert. Bitte prüfen Sie die Einstellungen.',
+        });
+        return;
+      }
+
+      const styleReferenceImage = loadInkStyleReference();
+      const inputBlocks = buildInkPrintInteractionInput({
+        extractedImage: primarySubject,
+        originalImage: extractedImage && originalImage ? originalImage : null,
+        styleReferenceImage,
+        customInstruction:
+          typeof body?.customInstruction === 'string' ? body.customInstruction : undefined,
+      });
+
+      const interaction = await ai.interactions.create({
+        model: 'gemini-nano-banana-3',
+        input: inputBlocks,
+        response_format: {
+          type: 'image',
+          aspect_ratio: '3:4',
+          image_size: '2K',
+        },
+        store: false,
+      });
+
+      const generatedDataUrl = extractGeneratedImageFromInteraction(interaction);
+      if (!generatedDataUrl) {
+        res.status(502).json({
+          code: 'EMPTY_OUTPUT',
+          message:
+            'Die KI konnte aus diesem Bild leider keinen Tintenabdruck erstellen. Bitte versuchen Sie es noch einmal.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        imageDataUrl: generatedDataUrl,
+        source: 'ai-ink-handprint',
       });
     } catch (error) {
       const translated = classifyErrorToGerman(error);

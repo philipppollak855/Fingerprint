@@ -47,7 +47,10 @@ import {
   normalizeCardRotationDeg,
   resolveCardPrintTransform,
 } from '../utils/cardText';
-import { requestAutomaticExtraction } from '../services/geminiService';
+import {
+  requestAiInkHandprint,
+  requestAutomaticExtraction,
+} from '../services/geminiService';
 import { CompareSlider } from './CompareSlider';
 
 interface StepProcessProps {
@@ -136,10 +139,12 @@ export function StepProcess({
   const [fineTuneOpen, setFineTuneOpen] = useState(true);
   const [cardTextOpen, setCardTextOpen] = useState(true);
   const [isAiRunning, setIsAiRunning] = useState(false);
+  const [isInkAiRunning, setIsInkAiRunning] = useState(false);
   const [isLocalRunning, setIsLocalRunning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
+  const inkAiJobRef = useRef(0);
 
   // Sync active photo and templates ONLY when switching cases or if active photo is removed
   useEffect(() => {
@@ -167,9 +172,16 @@ export function StepProcess({
     fingertipMask?: FingertipMaskRect | null,
     aiQualityNote?: string,
     cardTextOverride?: MemorialCardText,
+    aiInkOverride?: string | null,
   ) => {
     const jobId = ++renderJobRef.current;
     const effectiveCardText = cardTextOverride !== undefined ? cardTextOverride : photo.cardText;
+    const effectiveAiInk =
+      aiInkOverride === null
+        ? undefined
+        : aiInkOverride !== undefined
+          ? aiInkOverride
+          : photo.aiInkPrintDataUrl;
     // ALWAYS extract 1:1 directly from the unmodified original photo!
     const bundle = await processFingerprintOutputs({
       sourceDataUrl: photo.originalDataUrl,
@@ -179,9 +191,10 @@ export function StepProcess({
       cardText: effectiveCardText,
       fineTune,
       fingertipMask,
+      existingAiInkDataUrl: effectiveAiInk,
     });
 
-    if (jobId !== renderJobRef.current) return;
+    if (jobId !== renderJobRef.current) return null;
 
     setRedOverlayMap((prev) => ({
       ...prev,
@@ -198,6 +211,7 @@ export function StepProcess({
       selectedTemplates: templatesList,
       cardText: effectiveCardText,
       fineTune,
+      aiInkPrintDataUrl: effectiveAiInk,
       finalPreviewDataUrl: bundle.finalPreviewDataUrl,
       exportJpgDataUrl: bundle.exportJpgDataUrl,
       exportInkJpgDataUrl: bundle.exportInkJpgDataUrl,
@@ -205,6 +219,53 @@ export function StepProcess({
       exportSvgDataUrl: bundle.exportSvgDataUrl,
       exportCardPngDataUrl: bundle.exportCardPngDataUrl,
     }));
+
+    return bundle;
+  };
+
+  const triggerAiInkGeneration = async (
+    photo: FingerprintPhoto,
+    extractedJpgDataUrl: string,
+    templatesList: StyleTemplateId[],
+    targetPreview: StyleTemplateId,
+  ) => {
+    const inkJobId = ++inkAiJobRef.current;
+    setErrorBanner(null);
+    setIsInkAiRunning(true);
+    try {
+      const res = await requestAiInkHandprint({
+        extractedImageDataUrl: extractedJpgDataUrl,
+        originalImageDataUrl: photo.originalDataUrl,
+        customInstruction: settings.templateInstructions['ink-handprint'],
+      });
+
+      if (inkJobId !== inkAiJobRef.current) return;
+
+      if (!res.ok || !res.imageDataUrl) {
+        setErrorBanner(
+          res.message ||
+            'Der KI-Tintenabdruck konnte gerade nicht erstellt werden. Bitte versuchen Sie es noch einmal.',
+        );
+        return;
+      }
+
+      const generatedUrl = res.imageDataUrl;
+      onUpdatePhoto(photo.id, (current) => {
+        const previewIsInk = (current.templateId ?? targetPreview) === 'ink-handprint';
+        return {
+          ...current,
+          processedMode: 'ai',
+          selectedTemplates: current.selectedTemplates ?? templatesList,
+          aiInkPrintDataUrl: generatedUrl,
+          exportInkJpgDataUrl: generatedUrl,
+          finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
+        };
+      });
+    } finally {
+      if (inkJobId === inkAiJobRef.current) {
+        setIsInkAiRunning(false);
+      }
+    }
   };
 
   // Automatically extract unprocessed photos immediately on open so the user sees the clean result without hunting for buttons
@@ -273,6 +334,7 @@ export function StepProcess({
       cardText: activePhoto.cardText,
       fineTune: activePhoto.fineTune,
       fingertipMask: activePhoto.fingertipMask,
+      existingAiInkDataUrl: activePhoto.aiInkPrintDataUrl,
     })
       .then((bundle) => {
         setRedOverlayMap((prev) => ({
@@ -300,6 +362,29 @@ export function StepProcess({
   }
 
   async function handleRunAiExtraction() {
+    if (selectedTemplate === 'ink-handprint') {
+      setErrorBanner(null);
+      const baseJpg =
+        activePhoto.exportJpgDataUrl ||
+        (
+          await applyCanvasRendering(
+            activePhoto,
+            'ink-handprint',
+            selectedTemplates.includes('ink-handprint')
+              ? selectedTemplates
+              : [...selectedTemplates, 'ink-handprint'],
+            activePhoto.fineTune,
+            activePhoto.processedMode || 'local',
+            activePhoto.fingertipMask,
+          )
+        )?.exportJpgDataUrl;
+
+      if (baseJpg) {
+        await triggerAiInkGeneration(activePhoto, baseJpg, selectedTemplates, 'ink-handprint');
+      }
+      return;
+    }
+
     setErrorBanner(null);
     setIsAiRunning(true);
     try {
@@ -324,7 +409,7 @@ export function StepProcess({
         edgeSoftness: activePhoto.fineTune.edgeSoftness,
       };
 
-      await applyCanvasRendering(
+      const bundle = await applyCanvasRendering(
         activePhoto,
         selectedTemplate,
         selectedTemplates,
@@ -333,6 +418,15 @@ export function StepProcess({
         result.fingertipMask,
         result.qualityNote,
       );
+
+      if (bundle && selectedTemplates.includes('ink-handprint') && !activePhoto.aiInkPrintDataUrl) {
+        void triggerAiInkGeneration(
+          activePhoto,
+          bundle.exportJpgDataUrl,
+          selectedTemplates,
+          selectedTemplate,
+        );
+      }
     } finally {
       setIsAiRunning(false);
     }
@@ -351,6 +445,8 @@ export function StepProcess({
         'local',
         null,
         '',
+        undefined,
+        null,
       );
     } catch {
       setErrorBanner('Das Bild konnte lokal nicht verarbeitet werden. Bitte prüfen Sie die Datei.');
@@ -360,15 +456,16 @@ export function StepProcess({
   }
 
   async function handleToggleTemplate(templateId: StyleTemplateId) {
+    const wasSelected = selectedTemplates.includes(templateId);
     const nextList = toggleTemplateSelection(selectedTemplates, templateId);
     const nextPreview = resolvePreviewTemplate(nextList, selectedTemplate, templateId);
     setSelectedTemplates(nextList);
     setSelectedTemplate(nextPreview);
-    if (nextPreview === 'memorial-card') {
+    if (nextPreview === 'memorial-card' || nextPreview === 'ink-handprint') {
       setViewerMode('result');
     }
     const mode = activePhoto.processedMode || 'local';
-    await applyCanvasRendering(
+    const bundle = await applyCanvasRendering(
       activePhoto,
       nextPreview,
       nextList,
@@ -376,6 +473,15 @@ export function StepProcess({
       mode,
       activePhoto.fingertipMask,
     );
+
+    if (
+      !wasSelected &&
+      templateId === 'ink-handprint' &&
+      !activePhoto.aiInkPrintDataUrl &&
+      bundle?.exportJpgDataUrl
+    ) {
+      void triggerAiInkGeneration(activePhoto, bundle.exportJpgDataUrl, nextList, nextPreview);
+    }
   }
 
   async function handleSelectAllTemplates() {
@@ -388,7 +494,7 @@ export function StepProcess({
       setViewerMode('result');
     }
     const mode = activePhoto.processedMode || 'local';
-    await applyCanvasRendering(
+    const bundle = await applyCanvasRendering(
       activePhoto,
       nextPreview,
       nextList,
@@ -396,15 +502,19 @@ export function StepProcess({
       mode,
       activePhoto.fingertipMask,
     );
+
+    if (!allSelected && !activePhoto.aiInkPrintDataUrl && bundle?.exportJpgDataUrl) {
+      void triggerAiInkGeneration(activePhoto, bundle.exportJpgDataUrl, nextList, nextPreview);
+    }
   }
 
   async function handlePreviewTemplate(templateId: StyleTemplateId) {
     setSelectedTemplate(templateId);
-    if (templateId === 'memorial-card') {
+    if (templateId === 'memorial-card' || templateId === 'ink-handprint') {
       setViewerMode('result');
     }
     const mode = activePhoto.processedMode || 'local';
-    await applyCanvasRendering(
+    const bundle = await applyCanvasRendering(
       activePhoto,
       templateId,
       selectedTemplates,
@@ -412,6 +522,19 @@ export function StepProcess({
       mode,
       activePhoto.fingertipMask,
     );
+
+    if (
+      templateId === 'ink-handprint' &&
+      !activePhoto.aiInkPrintDataUrl &&
+      bundle?.exportJpgDataUrl
+    ) {
+      void triggerAiInkGeneration(
+        activePhoto,
+        bundle.exportJpgDataUrl,
+        selectedTemplates,
+        templateId,
+      );
+    }
   }
 
   async function handleFineTuneChange(patch: Partial<FineTuneSettings>) {
@@ -918,14 +1041,29 @@ export function StepProcess({
           <div className="rounded-2xl border border-[#E5E0D5] bg-white p-4 space-y-2.5">
             <button
               type="button"
-              disabled={isAiRunning || isLocalRunning}
+              data-testid="run-ai-action-btn"
+              disabled={isAiRunning || isInkAiRunning || isLocalRunning}
               onClick={handleRunAiExtraction}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-4 py-3 text-sm font-semibold text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D]"
             >
-              {isAiRunning ? (
+              {isInkAiRunning ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>KI erstellt Tintenabdruck…</span>
+                </>
+              ) : isAiRunning ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                   <span>Fingerkuppe wird erkannt…</span>
+                </>
+              ) : selectedTemplate === 'ink-handprint' ? (
+                <>
+                  <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {activePhoto.aiInkPrintDataUrl
+                      ? 'KI-Tintenabdruck neu erstellen'
+                      : 'KI-Tintenabdruck nach Vorbild erstellen'}
+                  </span>
                 </>
               ) : (
                 <>
@@ -937,7 +1075,7 @@ export function StepProcess({
 
             <button
               type="button"
-              disabled={isAiRunning || isLocalRunning}
+              disabled={isAiRunning || isInkAiRunning || isLocalRunning}
               onClick={() => handleRunLocalDirectMode()}
               className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-4 py-2.5 text-xs font-medium text-[#3A3833] transition-colors hover:bg-[#F0ECE3] disabled:opacity-60"
             >
@@ -1095,9 +1233,13 @@ export function StepProcess({
               )}
               {hasCurrentProcessed && (
                 <span className="text-xs font-medium text-[#2E5040]">
-                  {activePhoto.processedMode === 'ai'
-                    ? 'Automatisch freigestellt'
-                    : 'Direkt-Kontrast'}
+                  {isInkAiRunning
+                    ? 'KI erstellt Tintenabdruck…'
+                    : selectedTemplate === 'ink-handprint' && activePhoto.aiInkPrintDataUrl
+                      ? 'KI-Tintenabdruck nach Vorbild'
+                      : activePhoto.processedMode === 'ai'
+                        ? 'Automatisch freigestellt'
+                        : 'Direkt-Kontrast'}
                 </span>
               )}
             </div>
@@ -1105,6 +1247,14 @@ export function StepProcess({
 
           {hasCurrentProcessed && activePhoto.finalPreviewDataUrl ? (
             <div className="space-y-3">
+              {isInkAiRunning && selectedTemplate === 'ink-handprint' && (
+                <div className="flex items-center gap-2.5 rounded-xl border border-[#C6D8CE] bg-[#EFF5F1] px-3.5 py-2.5 text-xs font-medium text-[#1D3E30]">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#2F4F42]" aria-hidden="true" />
+                  <span>
+                    KI gestaltet den realistischen Tintenabdruck nach Ihrem Vorbild – einen Moment bitte…
+                  </span>
+                </div>
+              )}
               {activePhoto.aiQualityNote && (
                 <p className="rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] px-3.5 py-2 text-xs text-[#4F4C46]">
                   {activePhoto.aiQualityNote}

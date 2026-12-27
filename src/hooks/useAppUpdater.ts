@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  formatBuildLabel,
+  formatUserVersion,
   getGitHubReleaseApiUrl,
   getManifestDownloadUrl,
   isNewerUpdate,
@@ -202,13 +202,16 @@ export function useAppUpdater(channel: AppUpdateChannel): UseAppUpdaterResult {
             setRemoteUpdate(result.remote);
             setPhase('available');
             setMessage(
-              `Neue Büro-Version ${formatBuildLabel(result.remote)} ist verfügbar.`,
+              result.remote.notes ||
+                `Eine neue Büro-Version (${formatUserVersion(result.remote.version)}) steht bereit.`,
             );
           } else {
             setRemoteUpdate(null);
             if (manual) {
               setPhase('up_to_date');
-              setMessage(`Ihre Büro-App ist aktuell (${formatBuildLabel(info)}).`);
+              setMessage(
+                `Ihre Büro-App ist auf dem neuesten Stand (${formatUserVersion(info.version)}).`,
+              );
             } else {
               setPhase('idle');
             }
@@ -234,7 +237,7 @@ export function useAppUpdater(channel: AppUpdateChannel): UseAppUpdaterResult {
           setPhase('up_to_date');
           setCheckedAt(new Date().toISOString());
           setMessage(
-            `Aktive Version: ${formatBuildLabel(info)}. Automatische Updates werden nach der Installation aus GitHub Releases aktiviert.`,
+            `Sie nutzen bereits ${formatUserVersion(info.version)}. In der installierten Büro- oder Mobil-App werden neue Versionen automatisch gefunden.`,
           );
         }
         return;
@@ -276,8 +279,8 @@ export function useAppUpdater(channel: AppUpdateChannel): UseAppUpdaterResult {
           } else if (manual) {
             throw new Error(
               response.status === 404
-                ? 'Noch keine veröffentlichte Update-Version auf GitHub gefunden (Repository muss öffentlich sein oder Release vorhanden).'
-                : `Update-Prüfung meldete HTTP ${response.status}.`,
+                ? 'Derzeit liegt noch keine neuere Programmversion zum Herunterladen vor.'
+                : 'Die Suche nach Updates konnte gerade nicht abgeschlossen werden. Bitte versuchen Sie es später erneut.',
             );
           }
         }
@@ -288,14 +291,15 @@ export function useAppUpdater(channel: AppUpdateChannel): UseAppUpdaterResult {
           setRemoteUpdate(remote);
           setPhase('available');
           setMessage(
-            `Neue ${channel === 'buero' ? 'Büro-Version' : 'App-Version'} ${formatBuildLabel(remote)} ist verfügbar.`,
+            remote.notes ||
+              `Eine neue ${channel === 'buero' ? 'Büro-Version' : 'App-Version'} (${formatUserVersion(remote.version)}) steht bereit.`,
           );
         } else {
           setRemoteUpdate(null);
           if (manual) {
             setPhase('up_to_date');
             setMessage(
-              `Ihre ${channel === 'buero' ? 'Büro-App' : 'Außenteam-App'} ist auf dem neuesten Stand (${formatBuildLabel(info)}).`,
+              `Ihre ${channel === 'buero' ? 'Büro-App' : 'Außenteam-App'} ist auf dem neuesten Stand (${formatUserVersion(info.version)}).`,
             );
           } else {
             setPhase('idle');
@@ -370,7 +374,7 @@ export function useAppUpdater(channel: AppUpdateChannel): UseAppUpdaterResult {
     if (typeof window !== 'undefined' && window.AbdruckAndroidUpdater?.downloadAndInstallApk) {
       setPhase('downloading');
       setProgressPercent(0);
-      setMessage('Neue APK wird heruntergeladen…');
+      setMessage('Neue App-Version wird heruntergeladen…');
       try {
         window.AbdruckAndroidUpdater.downloadAndInstallApk(
           remote.downloadUrl,
@@ -380,7 +384,9 @@ export function useAppUpdater(channel: AppUpdateChannel): UseAppUpdaterResult {
       } catch (err) {
         setPhase('error');
         setMessage(
-          err instanceof Error ? err.message : 'APK-Download fehlgeschlagen.',
+          err instanceof Error
+            ? err.message
+            : 'Das Update konnte nicht heruntergeladen werden.',
         );
       }
       return;

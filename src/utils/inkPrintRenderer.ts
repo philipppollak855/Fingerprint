@@ -1,16 +1,16 @@
 /**
- * Realistic Hand-Taken Ink Pad Fingerprint Renderer ("Tintenabdruck (Handabnahme)")
- * ----------------------------------------------------------------------------
+ * Realistic Hand-Taken Ink Pad Fingerprint Renderer ("Tintenabdruck")
+ * -------------------------------------------------------------------
  * Transforms the pixel-exact 1:1 papillary ridge alpha field into an authentic
- * hand-rolled stamp-pad ink impression on a clean neutral archival paper ground.
+ * hand-rolled black stamp-pad ink impression on a clean, pure white neutral ground:
  *
- * Key properties:
- * - 100% anatomical fidelity: strictly derived from the real extracted ridge alpha
+ * - 100% anatomical fidelity: ink is placed strictly on the real extracted ridges
  *   (never invents lines or smudges outside the real fingerprint).
- * - Neutral archival paper ground (#F4F3F0) with ultra-subtle micro paper grain.
- * - Realistic finger-pad pressure falloff (fuller center, soft natural outer edge).
- * - Authentic stamp-pad ink transfer texture (micro ink density variation + subtle
- *   capillary paper absorption along dense ridges).
+ * - Pure crisp white neutral background (#FFFFFF), zero beige tint or muddy halo.
+ * - High-contrast deep black stamp-pad ink (#050506..#161618) with organic rough
+ *   edge granulation, realistic microscopic sweat-pore dropouts along ridges, and
+ *   uneven finger-pad contact pressure that breaks outer/lighter ridges into crisp
+ *   stippled black flecks rather than soft gray blur.
  */
 
 export interface InkPrintRenderOptions {
@@ -18,7 +18,7 @@ export interface InkPrintRenderOptions {
   height: number;
   /** High-res 1:1 ridge alpha buffer (0..255, length = width * height) */
   alpha: Uint8ClampedArray;
-  /** Optional deterministic seed for micro ink/paper grain */
+  /** Optional deterministic seed for micro ink granulation and sweat pores */
   seed?: number;
 }
 
@@ -47,54 +47,13 @@ function smoothNoise(x: number, y: number, seed: number): number {
   return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
 }
 
-/**
- * Separable box blur on ridge alpha to simulate subtle capillary ink absorption
- * into neutral paper fibers directly adjacent to ink ridges.
- */
-function computeCapillaryHalo(
-  alpha: Uint8ClampedArray,
-  width: number,
-  height: number,
-  radius: number,
-): Float32Array {
-  const len = width * height;
-  const tmp = new Float32Array(len);
-  const out = new Float32Array(len);
-  const r = Math.max(1, Math.min(4, Math.round(radius)));
-  const invSpan = 1 / (2 * r + 1);
+function clamp01(v: number): number {
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
+}
 
-  // Horizontal pass
-  for (let y = 0; y < height; y++) {
-    const row = y * width;
-    let sum = 0;
-    for (let k = -r; k <= r; k++) {
-      const cx = k < 0 ? 0 : k >= width ? width - 1 : k;
-      sum += alpha[row + cx];
-    }
-    for (let x = 0; x < width; x++) {
-      tmp[row + x] = sum * invSpan;
-      const removeX = x - r < 0 ? 0 : x - r;
-      const addX = x + r + 1 >= width ? width - 1 : x + r + 1;
-      sum += alpha[row + addX] - alpha[row + removeX];
-    }
-  }
-
-  // Vertical pass
-  for (let x = 0; x < width; x++) {
-    let sum = 0;
-    for (let k = -r; k <= r; k++) {
-      const cy = k < 0 ? 0 : k >= height ? height - 1 : k;
-      sum += tmp[cy * width + x];
-    }
-    for (let y = 0; y < height; y++) {
-      out[y * width + x] = (sum * invSpan) / 255;
-      const removeY = y - r < 0 ? 0 : y - r;
-      const addY = y + r + 1 >= height ? height - 1 : y + r + 1;
-      sum += tmp[addY * width + x] - tmp[removeY * width + x];
-    }
-  }
-
-  return out;
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
 }
 
 /**
@@ -106,7 +65,7 @@ export function renderRealisticInkPrintRgba(options: InkPrintRenderOptions): Uin
   const total = width * height;
   const rgba = new Uint8ClampedArray(total * 4);
 
-  // 1. Find centroid and natural pad radii of the real fingerprint ridges
+  // 1. Locate centroid & natural fingertip oval radii of the real extracted ridges
   let minX = width;
   let minY = height;
   let maxX = 0;
@@ -134,99 +93,92 @@ export function renderRealisticInkPrintRgba(options: InkPrintRenderOptions): Uin
   const hasRidges = sumW > 0 && maxX > minX && maxY > minY;
   const cx = hasRidges ? sumX / sumW : width * 0.5;
   const cy = hasRidges ? sumY / sumW : height * 0.5;
-  const rx = hasRidges ? Math.max(12, (maxX - minX) * 0.54) : width * 0.36;
-  const ry = hasRidges ? Math.max(12, (maxY - minY) * 0.54) : height * 0.42;
+  const rx = hasRidges ? Math.max(12, (maxX - minX) * 0.52) : width * 0.36;
+  const ry = hasRidges ? Math.max(12, (maxY - minY) * 0.52) : height * 0.42;
 
-  // Scale noise frequencies to resolution so 400px tests & 2400px exports look identical
+  // Resolution-invariant spatial frequencies so 400px previews & 2400px exports match identically
   const longEdge = Math.max(width, height);
-  const scaleRef = Math.max(0.35, longEdge / 1200);
-  const haloRadius = Math.max(1, Math.min(3, Math.round(scaleRef * 1.4)));
-  const halo = hasRidges ? computeCapillaryHalo(alpha, width, height, haloRadius) : new Float32Array(total);
+  const scaleRef = Math.max(0.32, longEdge / 1200);
 
-  // Neutral archival stationery paper (#F4F3F0) — calm, completely neutral ground
-  const paperBaseR = 244;
-  const paperBaseG = 243;
-  const paperBaseB = 240;
+  const macroFreq = 0.011 / scaleRef; // Broad uneven hand-pressure zones
+  const dryPatchFreq = 0.038 / scaleRef; // Medium ink-pad contact variations
+  const poreFreq = 0.145 / scaleRef; // Microscopic skin sweat pores along ridges
+  const grainFreq = 0.31 / scaleRef; // Crisp stamp-pad granulation along edges & dry areas
+  const microSpeckFreq = 0.62 / scaleRef; // Fine dry-ink micro-stipple
 
-  // Authentic stamp-pad ink tone: deep graphite / subtle blue-black (like classic black ink pad)
-  const heavyInkR = 24;
-  const heavyInkG = 26;
-  const heavyInkB = 31;
-  const lightInkR = 56;
-  const lightInkG = 58;
-  const lightInkB = 64;
-
-  const macroFreq = 0.011 / scaleRef;
-  const midFreq = 0.055 / scaleRef;
-  const fineFreq = 0.24 / scaleRef;
-  const paperFreq = 0.14 / scaleRef;
+  // Pure deep black stamp-pad ink
+  const heavyInk = 6;
+  const dryInk = 26;
 
   for (let y = 0; y < height; y++) {
     const row = y * width;
-    const nyPaper = (y - height * 0.5) / Math.max(1, height * 0.5);
     const dyPad = (y - cy) / ry;
 
     for (let x = 0; x < width; x++) {
       const idx = row + x;
       const p4 = idx * 4;
 
-      // Subtle neutral paper texture (extremely restrained ±2.5 RGB, zero color cast)
-      const nxPaper = (x - width * 0.5) / Math.max(1, width * 0.5);
-      const subtleVignette = (nxPaper * nxPaper + nyPaper * nyPaper) * 2.2;
-      const paperGrain =
-        (smoothNoise(x * paperFreq, y * paperFreq, seed + 19) - 0.5) * 4.2 +
-        (hash2d(x, y, seed + 7) - 0.5) * 1.6;
-
-      const bgR = Math.max(228, Math.min(250, paperBaseR - subtleVignette + paperGrain));
-      const bgG = Math.max(227, Math.min(249, paperBaseG - subtleVignette + paperGrain));
-      const bgB = Math.max(224, Math.min(246, paperBaseB - subtleVignette + paperGrain * 0.95));
-
       const rawA = alpha[idx] / 255;
-      const hA = halo[idx];
 
-      if (rawA <= 0.002 && hA <= 0.02) {
-        rgba[p4] = Math.round(bgR);
-        rgba[p4 + 1] = Math.round(bgG);
-        rgba[p4 + 2] = Math.round(bgB);
+      // Pure crisp white neutral background strictly outside real ridges
+      if (rawA <= 0.03) {
+        rgba[p4] = 255;
+        rgba[p4 + 1] = 255;
+        rgba[p4 + 2] = 255;
         rgba[p4 + 3] = 255;
         continue;
       }
 
-      // Natural finger-pad pressure distribution (richer in the fleshy center, gently tapering toward the curved edge)
+      // Natural curved fingertip contact pressure (rich center pad, crisp stippled breakup near rim)
       const dxPad = (x - cx) / rx;
       const rPad = Math.sqrt(dxPad * dxPad + dyPad * dyPad);
-      const edgePressure =
-        rPad <= 0.35
+      const rimFalloff =
+        rPad <= 0.48
           ? 1.0
-          : Math.max(0.46, 1.0 - Math.pow((rPad - 0.35) / 0.72, 1.35) * 0.48);
+          : Math.max(0.22, 1.0 - Math.pow((rPad - 0.48) / 0.54, 1.35) * 0.72);
 
-      // Organic hand-pressure mottling (broad gentle variation like real hand-rolled ink pad)
-      const macroPressure = 0.88 + smoothNoise(x * macroFreq, y * macroFreq, seed + 31) * 0.18;
+      // Uneven hand-pressure patches (natural firmer/lighter contact zones as when rolled by hand)
+      const macroNoise = smoothNoise(x * macroFreq, y * macroFreq, seed + 17);
+      const dryPatch = smoothNoise(x * dryPatchFreq, y * dryPatchFreq, seed + 43);
+      const handPressure = (0.72 + macroNoise * 0.34) * (0.82 + dryPatch * 0.24);
 
-      // Micro ink-pad transfer texture & microscopic sweat-pore / fiber stipple strictly inside ridge
-      const midInk = smoothNoise(x * midFreq, y * midFreq, seed + 53);
-      const finePore = smoothNoise(x * fineFreq, y * fineFreq, seed + 97);
+      // Multi-scale crisp stamp-pad granulation (gives organic rough hand-stamped texture)
+      const g1 = smoothNoise(x * grainFreq, y * grainFreq, seed + 79);
+      const g2 = smoothNoise(x * microSpeckFreq, y * microSpeckFreq, seed + 131);
+      const pixelJitter = hash2d(x, y, seed + 211);
+      const granulation = g1 * 0.5 + g2 * 0.34 + pixelJitter * 0.16;
 
-      // Keep ridge core solid while letting tiny natural dry-ink micro-variations breathe
-      const inkTransfer = Math.max(
-        0.44,
-        Math.min(1.02, edgePressure * macroPressure * (0.85 + midInk * 0.19) * (0.88 + finePore * 0.15)),
-      );
+      // Microscopic sweat pores along ridges: isolated high peaks punch crisp white pinpricks
+      const poreField = smoothNoise(x * poreFreq, y * poreFreq, seed + 97);
+      const poreField2 = smoothNoise(x * (poreFreq * 1.42) + 13.7, y * (poreFreq * 1.42) + 7.3, seed + 163);
+      const poreSignal = poreField * 0.65 + poreField2 * 0.35;
+      const poreCut = poreSignal > 0.72 ? smoothstep(0.72, 0.86, poreSignal) * 0.68 : 0;
 
-      // Effective ridge coverage + subtle capillary ink-into-paper bleed
-      const ridgeCov = Math.min(1, Math.pow(rawA, 0.92) * inkTransfer);
-      const capillaryCov = Math.min(0.2, hA * 0.2 * edgePressure * (0.8 + midInk * 0.25));
-      const combinedInk = Math.min(1, ridgeCov + capillaryCov * (1 - ridgeCov));
+      // Local contact density: firm center holds strong black ink; lighter zones & edges break into crisp flecks
+      const contactStrength = clamp01(Math.pow(rawA, 0.78) * rimFalloff * handPressure);
 
-      // Blend ink tone between dense stamp-pad black and slightly lighter graphite ink
-      const densityTone = Math.min(1, Math.max(0, (inkTransfer - 0.52) / 0.48));
-      const inkR = lightInkR + (heavyInkR - lightInkR) * densityTone;
-      const inkG = lightInkG + (heavyInkG - lightInkG) * densityTone;
-      const inkB = lightInkB + (heavyInkB - lightInkB) * densityTone;
+      // High-contrast ink-transfer threshold: turns dry regions & ridge edges into crisp black specks on pure white
+      const dryBreakup = (1.0 - contactStrength) * 0.78 + 0.24;
+      const inkScore = contactStrength - (1.0 - granulation) * dryBreakup - poreCut;
 
-      rgba[p4] = Math.round(bgR * (1 - combinedInk) + inkR * combinedInk);
-      rgba[p4 + 1] = Math.round(bgG * (1 - combinedInk) + inkG * combinedInk);
-      rgba[p4 + 2] = Math.round(bgB * (1 - combinedInk) + inkB * combinedInk);
+      // Steep crisp S-curve -> true jet-black stamp ink vs pure white (no mushy gray wash!)
+      const inkCoverage = smoothstep(0.28, 0.52, inkScore);
+
+      if (inkCoverage <= 0.004) {
+        rgba[p4] = 255;
+        rgba[p4 + 1] = 255;
+        rgba[p4 + 2] = 255;
+        rgba[p4 + 3] = 255;
+        continue;
+      }
+
+      // Subtle pure-black ink density variation (still neutral achromatic black, zero color cast)
+      const inkTone = heavyInk + (dryInk - heavyInk) * (1 - clamp01(contactStrength * 1.15));
+      const gray = Math.round(255 * (1 - inkCoverage) + inkTone * inkCoverage);
+
+      rgba[p4] = gray;
+      rgba[p4 + 1] = gray;
+      rgba[p4 + 2] = gray;
       rgba[p4 + 3] = 255;
     }
   }

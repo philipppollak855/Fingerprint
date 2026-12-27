@@ -9,11 +9,10 @@ export const USER_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 /** Strict format pattern matching firestore.rules `isValidUserCode()` */
 export const USER_CODE_PATTERN = /^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
 
-/**
- * Generates a unique, human-friendly User-ID in the format `AT-XXXX-XXXX`.
- * Uses Web Crypto when available and accepts deterministic bytes for unit tests.
- */
-export function generateUserCode(randomBytes?: Uint8Array): string {
+/** Strict format pattern matching firestore.rules `isValidTeamCode()` */
+export const TEAM_CODE_PATTERN = /^TM-[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+
+function generatePrefixedCode(prefix: 'AT' | 'TM', randomBytes?: Uint8Array): string {
   let bytes: Uint8Array;
   if (randomBytes && randomBytes.length >= 8) {
     bytes = randomBytes;
@@ -34,7 +33,22 @@ export function generateUserCode(randomBytes?: Uint8Array): string {
   for (let i = 0; i < 8; i++) {
     chars.push(USER_CODE_ALPHABET[bytes[i] % base]);
   }
-  return `AT-${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}`;
+  return `${prefix}-${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}`;
+}
+
+/**
+ * Generates a unique, human-friendly User-ID in the format `AT-XXXX-XXXX`.
+ * Uses Web Crypto when available and accepts deterministic bytes for unit tests.
+ */
+export function generateUserCode(randomBytes?: Uint8Array): string {
+  return generatePrefixedCode('AT', randomBytes);
+}
+
+/**
+ * Generates a unique, shareable Team-ID in the format `TM-XXXX-XXXX`.
+ */
+export function generateTeamCode(randomBytes?: Uint8Array): string {
+  return generatePrefixedCode('TM', randomBytes);
 }
 
 /**
@@ -60,6 +74,31 @@ export function normalizeUserCode(raw: string): string | null {
 
 export function isValidUserCode(code: string | undefined | null): boolean {
   return typeof code === 'string' && USER_CODE_PATTERN.test(code);
+}
+
+/**
+ * Normalizes user-typed Team-IDs (accepts lowercase, missing hyphens, or bare 8-char codes)
+ * into canonical `TM-XXXX-XXXX` form, or returns `null` if invalid.
+ */
+export function normalizeTeamCode(raw: string): string | null {
+  const stripped = String(raw ?? '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+
+  if (stripped.length === 10 && stripped.startsWith('TM')) {
+    const formatted = `TM-${stripped.slice(2, 6)}-${stripped.slice(6, 10)}`;
+    return TEAM_CODE_PATTERN.test(formatted) ? formatted : null;
+  }
+  if (stripped.length === 8) {
+    const formatted = `TM-${stripped.slice(0, 4)}-${stripped.slice(4, 8)}`;
+    return TEAM_CODE_PATTERN.test(formatted) ? formatted : null;
+  }
+  return null;
+}
+
+export function isValidTeamCode(code: string | undefined | null): boolean {
+  return typeof code === 'string' && TEAM_CODE_PATTERN.test(code);
 }
 
 /**

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build as esbuild } from 'esbuild';
+import { resolveCurrentRepoVersion } from './resolve-app-version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -13,14 +14,13 @@ const buildNumber = Number.parseInt(
   process.env.VITE_APP_BUILD_NUMBER || process.env.GITHUB_RUN_NUMBER || '0',
   10,
 ) || 0;
-const appVersion =
-  (process.env.VITE_APP_VERSION || '').trim() || (buildNumber > 0 ? `1.0.${buildNumber}` : '1.0.0');
+const appVersion = (process.env.VITE_APP_VERSION || '').trim() || resolveCurrentRepoVersion();
 const commitSha = (process.env.VITE_APP_COMMIT_SHA || process.env.GITHUB_SHA || '').trim().slice(0, 40);
 const updateRepo = (process.env.VITE_UPDATE_REPO || process.env.GITHUB_REPOSITORY || '').trim();
 const builtAt = (process.env.VITE_APP_BUILD_DATE || new Date().toISOString()).trim();
 
 // 1. Build office web bundle (dist-buero) with embedded build & auto-update metadata
-console.log(`1/4 Baue Büro-Oberfläche (dist-buero) v${appVersion} (Build #${buildNumber})...`);
+console.log(`1/4 Baue Büro-Oberfläche (dist-buero) Version ${appVersion} (Build #${buildNumber})...`);
 execSync('npm run build:buero', {
   cwd: rootDir,
   stdio: 'inherit',
@@ -63,6 +63,12 @@ fs.copyFileSync(
 fs.cpSync(path.join(rootDir, 'dist-buero'), path.join(outDir, 'dist-buero'), {
   recursive: true,
 });
+const serverAssetsSrc = path.join(rootDir, 'server', 'assets');
+if (fs.existsSync(serverAssetsSrc)) {
+  fs.cpSync(serverAssetsSrc, path.join(outDir, 'server', 'assets'), {
+    recursive: true,
+  });
+}
 
 const buildInfo = {
   channel: 'buero',

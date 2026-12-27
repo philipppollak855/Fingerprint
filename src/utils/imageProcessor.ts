@@ -493,6 +493,8 @@ export async function processFingerprintOutputs(params: {
   cardText?: MemorialCardText;
   fineTune: FineTuneSettings;
   fingertipMask?: FingertipMaskRect | null;
+  /** Existing AI-generated ink-pad fingerprint image to preserve across template/card renders */
+  existingAiInkDataUrl?: string;
   /** @deprecated kept for backwards signature compatibility */
   isAlreadyCleanedByAi?: boolean;
 }): Promise<ProcessedOutputBundle> {
@@ -504,6 +506,7 @@ export async function processFingerprintOutputs(params: {
     cardText,
     fineTune,
     fingertipMask,
+    existingAiInkDataUrl,
   } = params;
 
   const needsMemorialCard =
@@ -560,16 +563,20 @@ export async function processFingerprintOutputs(params: {
   const redOverlayCanvas = renderSolidCanvas(width, height, nativeAlpha, [214, 32, 44], null);
   const redOverlayDataUrl = redOverlayCanvas.toDataURL('image/png');
 
-  // 5. Optional Realistic Hand-Taken Ink Pad JPG on neutral archival paper
+  // 5. Optional Realistic Hand-Taken Ink Pad JPG (prefers AI-generated image when available)
   let exportInkJpgDataUrl: string | undefined;
   if (needsInkHandprint) {
-    const inkCanvas = renderRealisticInkPrintCanvas(
-      highRes.width,
-      highRes.height,
-      highRes.alpha,
-      137,
-    );
-    exportInkJpgDataUrl = inkCanvas.toDataURL('image/jpeg', 0.97);
+    if (existingAiInkDataUrl) {
+      exportInkJpgDataUrl = existingAiInkDataUrl;
+    } else {
+      const inkCanvas = renderRealisticInkPrintCanvas(
+        highRes.width,
+        highRes.height,
+        highRes.alpha,
+        137,
+      );
+      exportInkJpgDataUrl = inkCanvas.toDataURL('image/jpeg', 0.97);
+    }
   }
 
   // 6. Optional Print-Ready 2160×2880 Memorial Card PNG (using high-res 2400px transparent fingerprint)

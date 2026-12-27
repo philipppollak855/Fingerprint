@@ -24,11 +24,16 @@ jobs:
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Node.js 24 einrichten
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: App-Version ab 1.0 ermitteln
+        run: node scripts/resolve-app-version.mjs --github-env
 
       - name: Java 21 (Temurin) einrichten
         uses: actions/setup-java@v4
@@ -98,7 +103,7 @@ jobs:
 
       - name: Mobile Web-App mit Update-Metadaten bauen (dist-mobil)
         env:
-          VITE_APP_VERSION: 1.0.${{ github.run_number }}
+          VITE_APP_VERSION: ${{ env.APP_VERSION }}
           VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
           VITE_APP_COMMIT_SHA: ${{ github.sha }}
           VITE_UPDATE_REPO: ${{ github.repository }}
@@ -108,6 +113,7 @@ jobs:
         env:
           CI: 'true'
           CAPACITOR_TELEMETRY: 'false'
+          APP_VERSION: ${{ env.APP_VERSION }}
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
@@ -121,8 +127,9 @@ jobs:
             const gradlePath = 'android/app/build.gradle';
             let g = fs.readFileSync(gradlePath, 'utf8');
             const runNum = Number(process.env.GITHUB_RUN_NUMBER || '1') || 1;
+            const appVer = (process.env.APP_VERSION || '1.0.0').trim();
             g = g.replace(/versionCode\s+\d+/, 'versionCode ' + runNum);
-            g = g.replace(/versionName\s+\"[^\"]+\"/, 'versionName \"1.0.' + runNum + '\"');
+            g = g.replace(/versionName\s+\"[^\"]+\"/, 'versionName \"' + appVer + '\"');
 
             const signingBlock = [
               '    signingConfigs {',
@@ -148,7 +155,9 @@ jobs:
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: APK-Datei benennen, Signatur prüfen & Update-Manifest erstellen
+      - name: APK-Datei benennen, Signatur prüfen & Update-Manifest + Versionsverlauf erstellen
+        env:
+          APP_VERSION: ${{ env.APP_VERSION }}
         run: |
           mkdir -p release-apk
           APK_SOURCE=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
@@ -159,7 +168,7 @@ jobs:
           cp "$APK_SOURCE" release-apk/AbdruckMobil-Android.apk
           keytool -printcert -jarfile release-apk/AbdruckMobil-Android.apk | grep -E "SHA256:|Owner:" || true
           node scripts/generate-update-manifest.mjs mobil release-apk/AbdruckMobil-Android.apk release-apk
-          ls -lh release-apk/AbdruckMobil-Android.apk release-apk/update-manifest.json
+          ls -lh release-apk/AbdruckMobil-Android.apk release-apk/update-manifest.json release-apk/versionsverlauf.md
 
       - name: APK als Download-Artefakt hochladen
         uses: actions/upload-artifact@v4
@@ -168,6 +177,7 @@ jobs:
           path: |
             release-apk/AbdruckMobil-Android.apk
             release-apk/update-manifest.json
+            release-apk/versionsverlauf.md
           retention-days: 90
           if-no-files-found: error
 
@@ -182,9 +192,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: mobil-latest
-          name: AbdruckMobil Android-App – v1.0.${{ github.run_number }} (Build #${{ github.run_number }})
+          name: AbdruckMobil Außenteam – Version ${{ env.APP_FRIENDLY_VERSION }}
           body_path: release-apk/release-body.md
           make_latest: 'false'
           files: |
             release-apk/AbdruckMobil-Android.apk
             release-apk/update-manifest.json
+            release-apk/versionsverlauf.md

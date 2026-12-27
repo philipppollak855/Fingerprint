@@ -74,7 +74,10 @@ import {
   resolveActiveWorkingPhotoId,
   resolveFocusedPhotoIndex,
 } from '../../utils/photoSelection';
-import { requestAutomaticExtraction } from '../../services/geminiService';
+import {
+  requestAiInkHandprint,
+  requestAutomaticExtraction,
+} from '../../services/geminiService';
 import {
   collectCaseExportFiles,
   downloadHandoverZip,
@@ -344,8 +347,9 @@ export function MobileOfficeWizard({
         cardText: effectiveCardText,
         fineTune: tune,
         fingertipMask: mask,
+        existingAiInkDataUrl: photo.aiInkPrintDataUrl,
       });
-      if (job !== renderJobRef.current) return;
+      if (job !== renderJobRef.current) return null;
       setRedOverlayMap((prev) => ({ ...prev, [photo.id]: bundle.redOverlayDataUrl }));
       onUpdatePhoto(photo.id, (cur) => ({
         ...cur,
@@ -364,10 +368,43 @@ export function MobileOfficeWizard({
         exportSvgDataUrl: bundle.exportSvgDataUrl,
         exportCardPngDataUrl: bundle.exportCardPngDataUrl,
       }));
+      return bundle;
     } finally {
       if (job === renderJobRef.current) setRenderBusy(false);
     }
   };
+
+  async function runMobileAiInkGeneration(
+    photo: FingerprintPhoto,
+    extractedJpgDataUrl: string,
+    tplList: StyleTemplateId[],
+    targetPreview: StyleTemplateId,
+  ) {
+    setAiBusy(true);
+    try {
+      const res = await requestAiInkHandprint({
+        extractedImageDataUrl: extractedJpgDataUrl,
+        originalImageDataUrl: photo.originalDataUrl,
+        customInstruction: settings.templateInstructions['ink-handprint'],
+      });
+      if (res.ok && res.imageDataUrl) {
+        const generatedUrl = res.imageDataUrl;
+        onUpdatePhoto(photo.id, (cur) => ({
+          ...cur,
+          processedMode: 'ai',
+          selectedTemplates: cur.selectedTemplates ?? tplList,
+          aiInkPrintDataUrl: generatedUrl,
+          exportInkJpgDataUrl: generatedUrl,
+          finalPreviewDataUrl:
+            (cur.templateId ?? targetPreview) === 'ink-handprint'
+              ? generatedUrl
+              : cur.finalPreviewDataUrl,
+        }));
+      }
+    } finally {
+      setAiBusy(false);
+    }
+  }
 
   function handleMobileCardTextChange(patch: Partial<MemorialCardText>) {
     if (!activeProcessPhoto) return;
@@ -512,18 +549,34 @@ export function MobileOfficeWizard({
 
   async function handleToggleTemplate(tplId: StyleTemplateId) {
     if (!activeProcessPhoto) return;
+    const wasSelected = selectedTemplates.includes(tplId);
     const nextList = toggleTemplateSelection(selectedTemplates, tplId);
     const nextPreview = resolvePreviewTemplate(nextList, previewTemplate, tplId);
     setLocalSelectedTemplates(nextList);
     setLocalPreviewTemplate(nextPreview);
-    if (nextPreview === 'memorial-card') setViewerMode('result');
-    await renderPhotoOutputs(
+    if (nextPreview === 'memorial-card' || nextPreview === 'ink-handprint') {
+      setViewerMode('result');
+    }
+    const bundle = await renderPhotoOutputs(
       activeProcessPhoto,
       nextPreview,
       nextList,
       localFineTune,
       activeProcessPhoto.processedMode || 'local',
     );
+    if (
+      !wasSelected &&
+      tplId === 'ink-handprint' &&
+      !activeProcessPhoto.aiInkPrintDataUrl &&
+      bundle?.exportJpgDataUrl
+    ) {
+      void runMobileAiInkGeneration(
+        activeProcessPhoto,
+        bundle.exportJpgDataUrl,
+        nextList,
+        nextPreview,
+      );
+    }
   }
 
   async function handleSelectAllTemplates() {
@@ -534,17 +587,48 @@ export function MobileOfficeWizard({
     setLocalSelectedTemplates(nextList);
     setLocalPreviewTemplate(nextPreview);
     if (nextPreview === 'memorial-card') setViewerMode('result');
-    await renderPhotoOutputs(
+    const bundle = await renderPhotoOutputs(
       activeProcessPhoto,
       nextPreview,
       nextList,
       localFineTune,
       activeProcessPhoto.processedMode || 'local',
     );
+    if (!allOn && !activeProcessPhoto.aiInkPrintDataUrl && bundle?.exportJpgDataUrl) {
+      void runMobileAiInkGeneration(
+        activeProcessPhoto,
+        bundle.exportJpgDataUrl,
+        nextList,
+        nextPreview,
+      );
+    }
   }
 
   async function handleAiRefine() {
     if (!activeProcessPhoto) return;
+    if (previewTemplate === 'ink-handprint') {
+      const baseJpg =
+        activeProcessPhoto.exportJpgDataUrl ||
+        (
+          await renderPhotoOutputs(
+            activeProcessPhoto,
+            'ink-handprint',
+            selectedTemplates,
+            localFineTune,
+            activeProcessPhoto.processedMode || 'local',
+          )
+        )?.exportJpgDataUrl;
+      if (baseJpg) {
+        await runMobileAiInkGeneration(
+          activeProcessPhoto,
+          baseJpg,
+          selectedTemplates,
+          'ink-handprint',
+        );
+      }
+      return;
+    }
+
     setAiBusy(true);
     try {
       const res = await requestAutomaticExtraction({

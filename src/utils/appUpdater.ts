@@ -11,6 +11,14 @@ export interface LocalBuildInfo {
   runtime: AppRuntimeKind;
 }
 
+export interface ChangelogEntry {
+  version: string;
+  date: string;
+  title: string;
+  summary: string;
+  highlights: string[];
+}
+
 export interface RemoteUpdateInfo {
   channel: AppUpdateChannel;
   version: string;
@@ -21,7 +29,10 @@ export interface RemoteUpdateInfo {
   assetName: string;
   sha256?: string;
   sizeBytes?: number;
+  title?: string;
   notes?: string;
+  highlights?: string[];
+  changelog?: ChangelogEntry[];
   releaseUrl?: string;
 }
 
@@ -154,6 +165,72 @@ export function formatBuildLabel(info: { version: string; buildNumber: number })
   return info.buildNumber > 0 ? `${v} (Build #${info.buildNumber})` : v;
 }
 
+/**
+ * Formats a technical semver string into calm, human-friendly German copy:
+ * - "1.0.0" -> "Version 1.0"
+ * - "1.0.1" -> "Version 1.0.1"
+ * - "1.2.0" -> "Version 1.2"
+ */
+export function formatUserVersion(version: string | undefined | null): string {
+  const cleaned = (version || '').trim().replace(/^v/i, '');
+  if (!cleaned) return 'Version 1.0';
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(cleaned);
+  if (!match) return `Version ${cleaned}`;
+  const [, major, minor, patch] = match;
+  return patch === '0' ? `Version ${major}.${minor}` : `Version ${major}.${minor}.${patch}`;
+}
+
+export function formatChangelogDate(isoDate: string | undefined | null): string {
+  const raw = (isoDate || '').trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+  if (!match) return raw;
+  const [, year, month, day] = match;
+  return `${day}.${month}.${year}`;
+}
+
+export function parseChangelogEntries(raw: unknown): ChangelogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: ChangelogEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const version = typeof obj.version === 'string' ? obj.version.trim().replace(/^v/i, '') : '';
+    const title = typeof obj.title === 'string' ? obj.title.trim() : '';
+    const summary = typeof obj.summary === 'string' ? obj.summary.trim() : '';
+    const date = typeof obj.date === 'string' ? obj.date.trim() : '';
+    const highlights = Array.isArray(obj.highlights)
+      ? obj.highlights
+          .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+          .map((h) => h.trim())
+      : [];
+    if (!version || (!summary && highlights.length === 0)) continue;
+    entries.push({
+      version,
+      date,
+      title: title || formatUserVersion(version),
+      summary,
+      highlights,
+    });
+  }
+  return entries;
+}
+
+export function mergeChangelogEntries(
+  localEntries: ChangelogEntry[],
+  remoteEntries?: ChangelogEntry[],
+): ChangelogEntry[] {
+  const byVersion = new Map<string, ChangelogEntry>();
+  for (const entry of localEntries) {
+    const key = entry.version.trim().replace(/^v/i, '');
+    if (key) byVersion.set(key, { ...entry, version: key });
+  }
+  for (const entry of remoteEntries ?? []) {
+    const key = entry.version.trim().replace(/^v/i, '');
+    if (key) byVersion.set(key, { ...entry, version: key });
+  }
+  return Array.from(byVersion.values()).sort((a, b) => compareSemver(b.version, a.version));
+}
+
 export function parseUpdateManifest(
   raw: unknown,
   fallbackChannel: AppUpdateChannel,
@@ -196,7 +273,14 @@ export function parseUpdateManifest(
       ? Math.floor(obj.sizeBytes)
       : undefined;
 
+  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : undefined;
   const notes = typeof obj.notes === 'string' && obj.notes.trim() ? obj.notes.trim() : undefined;
+  const highlights = Array.isArray(obj.highlights)
+    ? obj.highlights
+        .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+        .map((h) => h.trim())
+    : undefined;
+  const parsedChangelog = parseChangelogEntries(obj.changelog);
   const releaseUrl =
     typeof obj.releaseUrl === 'string' && /^https:\/\//i.test(obj.releaseUrl.trim())
       ? obj.releaseUrl.trim()
@@ -212,7 +296,10 @@ export function parseUpdateManifest(
     assetName,
     sha256,
     sizeBytes,
+    title,
     notes,
+    highlights: highlights && highlights.length > 0 ? highlights : undefined,
+    changelog: parsedChangelog.length > 0 ? parsedChangelog : undefined,
     releaseUrl,
   };
 }
@@ -293,10 +380,21 @@ export function parseGitHubReleaseResponse(
       ? embeddedMeta.sha256.trim().toLowerCase()
       : undefined;
 
+  const title =
+    typeof embeddedMeta.title === 'string' && embeddedMeta.title.trim()
+      ? embeddedMeta.title.trim()
+      : undefined;
+
   const notes =
     typeof embeddedMeta.notes === 'string' && embeddedMeta.notes.trim()
       ? embeddedMeta.notes.trim()
       : undefined;
+
+  const highlights = Array.isArray(embeddedMeta.highlights)
+    ? embeddedMeta.highlights
+        .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+        .map((h) => h.trim())
+    : undefined;
 
   return {
     channel,
@@ -313,7 +411,9 @@ export function parseGitHubReleaseResponse(
     assetName: binaryAsset.name || (channel === 'buero' ? 'AbdruckAtelier-Buero-Setup.exe' : 'AbdruckMobil-Android.apk'),
     sha256,
     sizeBytes: typeof binaryAsset.size === 'number' ? binaryAsset.size : undefined,
+    title,
     notes,
+    highlights: highlights && highlights.length > 0 ? highlights : undefined,
     releaseUrl: typeof rel.html_url === 'string' ? rel.html_url : undefined,
   };
 }
@@ -334,7 +434,7 @@ export function readBuildInfoFromEnv(channel: AppUpdateChannel): LocalBuildInfo 
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
   const rawBuild = Number.parseInt(env.VITE_APP_BUILD_NUMBER || '0', 10);
   const buildNumber = Number.isFinite(rawBuild) && rawBuild > 0 ? rawBuild : 0;
-  const version = (env.VITE_APP_VERSION || '').trim() || (buildNumber > 0 ? `1.0.${buildNumber}` : '1.0.0');
+  const version = (env.VITE_APP_VERSION || '').trim() || '1.0.0';
   const commitSha = (env.VITE_APP_COMMIT_SHA || '').trim();
   const builtAt = (env.VITE_APP_BUILD_DATE || '').trim();
   const repo = normalizeRepoSlug(env.VITE_UPDATE_REPO);

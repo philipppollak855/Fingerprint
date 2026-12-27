@@ -1,18 +1,29 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useFirebaseAuth } from './FirebaseAuthContext';
-import type { TeamInfo, TeamInvite, TeamMember, UserDirectoryEntry, UserProfile } from '../types';
+import type {
+  TeamDirectoryEntry,
+  TeamInfo,
+  TeamInvite,
+  TeamMember,
+  UserDirectoryEntry,
+  UserProfile,
+} from '../types';
 import {
   acceptTeamInvite,
   cancelTeamInvite,
   createTeam,
   declineTeamInvite,
   dissolveTeam,
+  ensureTeamCode,
   ensureUserProfile,
   inviteUserByCode,
+  joinTeamByCode,
   leaveTeam,
+  lookupTeamByCode,
   lookupUserByCode,
   removeTeamMember,
   renameTeam,
+  rotateTeamCode,
   subscribeIncomingTeamInvites,
   subscribeOutgoingTeamInvites,
   subscribeTeamDetails,
@@ -38,9 +49,16 @@ interface TeamContextValue {
   activeTeamId: string | undefined;
   teamSyncContext: TeamSyncContext | undefined;
   busyAction: string | null;
-  createNewTeam: (teamName: string) => Promise<void>;
+  createNewTeam: (teamName: string) => Promise<TeamInfo>;
   inviteByCode: (rawCode: string) => Promise<TeamInvite>;
+  inviteByCodeWithAutoTeam: (
+    rawCode: string,
+    optionalTeamName?: string,
+  ) => Promise<{ invite: TeamInvite; createdTeam?: TeamInfo }>;
   lookupCode: (rawCode: string) => Promise<UserDirectoryEntry | null>;
+  lookupTeamCode: (rawTeamCode: string) => Promise<TeamDirectoryEntry | null>;
+  joinByTeamCode: (rawTeamCode: string) => Promise<TeamDirectoryEntry>;
+  regenerateTeamCode: () => Promise<string>;
   cancelInvite: (inviteId: string) => Promise<void>;
   acceptInvite: (invite: TeamInvite) => Promise<void>;
   declineInvite: (inviteId: string) => Promise<void>;
@@ -182,6 +200,24 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   }, [user, team, isLeader]);
 
+  // 5. Auto-backfill shareable Team-ID (TM-XXXX-XXXX) for teams created before Team-ID existed
+  const backfilledTeamRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user || !team || !isLeader) return;
+    if (team.teamCode) return;
+    if (backfilledTeamRef.current === team.id) return;
+    backfilledTeamRef.current = team.id;
+    void ensureTeamCode(team, user.uid)
+      .then((code) => {
+        if (code) {
+          setTeam((prev) => (prev && prev.id === team.id ? { ...prev, teamCode: code } : prev));
+        }
+      })
+      .catch((err) => {
+        console.warn('[TeamContext] Konnte Team-ID nicht nachtragen:', err);
+      });
+  }, [user, team, isLeader]);
+
   const activeTeamId = useMemo(() => {
     if (!profileTeamId || !team || team.id !== profileTeamId) return undefined;
     return team.id;
@@ -206,6 +242,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setProfile((prev) => (prev ? { ...prev, teamId: created.id, teamRole: 'leader' } : prev));
         // Attach existing personal cloud cases so teammates can see them once invited
         await attachUserCasesToTeam(user, created.id);
+        return created;
       } finally {
         setBusyAction(null);
       }
@@ -227,9 +264,99 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [user, profile, team, isLeader, members],
   );
 
+  const inviteByCodeWithAutoTeam = useCallback(
+    async (rawCode: string, optionalTeamName?: string) => {
+      if (!user || !profile) throw new Error('Bitte zuerst anmelden.');
+      if (team && !isLeader) {
+        throw new Error('Nur der Teamleader darf neue Mitglieder einladen.');
+      }
+      setBusyAction('invite');
+      try {
+        let targetTeam = team;
+        let createdTeam: TeamInfo | undefined;
+        let currentMembers = members;
+
+        if (!targetTeam) {
+          // Validate target code BEFORE auto-creating a team so typos never create empty teams
+          const targetEntry = await lookupUserByCode(rawCode);
+          if (!targetEntry || !targetEntry.uid) {
+            throw new Error(
+              'Kein Konto mit dieser Benutzer-ID gefunden. Erwartetes Format: AT-XXXX-XXXX.',
+            );
+          }
+          if (targetEntry.uid === user.uid || targetEntry.userCode === profile.userCode) {
+            throw new Error('Sie können sich nicht selbst einladen.');
+          }
+
+          const fallbackName = `Team ${profile.displayName || 'Bestattungshaus'}`.slice(0, 80);
+          const chosenName = (optionalTeamName ?? '').trim().length >= 2
+            ? (optionalTeamName ?? '').trim()
+            : fallbackName;
+
+          createdTeam = await createTeam(user, profile, chosenName);
+          targetTeam = createdTeam;
+          currentMembers = [
+            {
+              uid: user.uid,
+              userCode: profile.userCode,
+              displayName: profile.displayName,
+              role: 'leader',
+            },
+          ];
+          setTeam(createdTeam);
+          setMembers(currentMembers);
+          setProfile((prev) =>
+            prev ? { ...prev, teamId: createdTeam!.id, teamRole: 'leader' } : prev,
+          );
+          await attachUserCasesToTeam(user, createdTeam.id);
+        }
+
+        const invite = await inviteUserByCode(targetTeam, profile, rawCode, currentMembers);
+        return { invite, createdTeam };
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [user, profile, team, isLeader, members],
+  );
+
   const lookupCode = useCallback(async (rawCode: string) => {
     return lookupUserByCode(rawCode);
   }, []);
+
+  const lookupTeamCode = useCallback(async (rawTeamCode: string) => {
+    return lookupTeamByCode(rawTeamCode);
+  }, []);
+
+  const joinByTeamCode = useCallback(
+    async (rawTeamCode: string) => {
+      if (!user || !profile) throw new Error('Bitte zuerst anmelden.');
+      setBusyAction('join-team-code');
+      try {
+        const entry = await joinTeamByCode(user, profile, rawTeamCode);
+        setProfile((prev) => (prev ? { ...prev, teamId: entry.teamId, teamRole: 'member' } : prev));
+        await attachUserCasesToTeam(user, entry.teamId);
+        return entry;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [user, profile],
+  );
+
+  const regenerateTeamCode = useCallback(async () => {
+    if (!user || !team || !isLeader) {
+      throw new Error('Nur der Teamleader darf die Team-ID erneuern.');
+    }
+    setBusyAction('rotate-team-code');
+    try {
+      const nextCode = await rotateTeamCode(team, user.uid);
+      setTeam((prev) => (prev ? { ...prev, teamCode: nextCode } : prev));
+      return nextCode;
+    } finally {
+      setBusyAction(null);
+    }
+  }, [user, team, isLeader]);
 
   const cancelInvite = useCallback(async (inviteId: string) => {
     setBusyAction(`cancel-${inviteId}`);
@@ -269,7 +396,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!team || !isLeader) throw new Error('Nur der Teamleader kann das Team umbenennen.');
       setBusyAction('rename-team');
       try {
-        const updatedName = await renameTeam(team.id, nextName);
+        const updatedName = await renameTeam(team.id, nextName, team.teamCode);
         setTeam((prev) => (prev ? { ...prev, name: updatedName } : prev));
       } finally {
         setBusyAction(null);
@@ -296,7 +423,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!user || !team || !isLeader) throw new Error('Nur der Teamleader darf die Leitung übertragen.');
       setBusyAction(`transfer-${nextLeader.uid}`);
       try {
-        await transferTeamLeadership(team.id, user.uid, nextLeader);
+        await transferTeamLeadership(team.id, user.uid, nextLeader, team.teamCode);
       } finally {
         setBusyAction(null);
       }
@@ -328,7 +455,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const oldTeamId = team.id;
       await detachUserCasesFromTeam(user, oldTeamId);
-      await dissolveTeam(user, oldTeamId, members, outgoingInvites);
+      await dissolveTeam(user, oldTeamId, members, outgoingInvites, team.teamCode);
       setTeam(null);
       setMembers([]);
       setOutgoingInvites([]);
@@ -352,7 +479,11 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       busyAction,
       createNewTeam,
       inviteByCode,
+      inviteByCodeWithAutoTeam,
       lookupCode,
+      lookupTeamCode,
+      joinByTeamCode,
+      regenerateTeamCode,
       cancelInvite,
       acceptInvite,
       declineInvite,
@@ -375,7 +506,11 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       busyAction,
       createNewTeam,
       inviteByCode,
+      inviteByCodeWithAutoTeam,
       lookupCode,
+      lookupTeamCode,
+      joinByTeamCode,
+      regenerateTeamCode,
       cancelInvite,
       acceptInvite,
       declineInvite,

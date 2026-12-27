@@ -56,9 +56,19 @@ test('Firestore rules enforce User-ID PII isolation, Team Leader governance, and
     /getAfter\(\/databases\/\$\(database\)\/documents\/teamInvites\/\$\(teamId \+ '__' \+ memberUid\)\)\.data\.status == 'accepted'/,
   );
 
-  // Only Team Leader can issue invites, rename team, transfer leadership, or dissolve team
+  // Non-PII exact teamCode lookup: get-only, list forbidden
+  assert.match(rules, /function isValidTeamCode\(code\)/);
+  assert.match(rules, /match \/teamDirectory\/\{teamCode\}[\s\S]*allow get: if isVerified\(\) && isValidTeamCode\(teamCode\);/);
+  assert.match(rules, /match \/teamDirectory\/\{teamCode\}[\s\S]*allow list: if false;/);
+
+  // Join-by-Team-ID verifies active teamCode on both teams/{teamId} and teamDirectory/{teamCode}
+  assert.match(rules, /'joinedViaCode' in incoming\(\) &&\s*isValidTeamCode\(incoming\(\)\.joinedViaCode\)/);
+  assert.match(rules, /get\(\/databases\/\$\(database\)\/documents\/teamDirectory\/\$\(incoming\(\)\.joinedViaCode\)\)\.data\.teamId == teamId/);
+
+  // Only Team Leader can issue invites, rename team, rotate teamCode, transfer leadership, or dissolve team
   assert.match(rules, /isTeamLeader\(incoming\(\)\.teamId\)/);
   assert.match(rules, /existing\(\)\.leaderUid == request\.auth\.uid/);
+  assert.match(rules, /affectedKeys\(\)\.hasOnly\(\['teamCode', 'updatedAt'\]\)/);
 
   // Validation blueprints + ink-handprint template allowlist + timestamps + terminal lock
   assert.match(rules, /function isValidCaseRecord\(data\)/);

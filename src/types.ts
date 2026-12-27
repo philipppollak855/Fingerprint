@@ -31,9 +31,17 @@ export interface UserDirectoryEntry {
   displayName: string;
 }
 
+export interface TeamDirectoryEntry {
+  teamId: string;
+  teamCode: string;
+  teamName: string;
+  leaderUid: string;
+}
+
 export interface TeamInfo {
   id: string;
   name: string;
+  teamCode?: string; // Shareable Team-ID e.g. TM-7K3M-92QX
   leaderUid: string;
   leaderCode: string;
   leaderName: string;
@@ -46,6 +54,7 @@ export interface TeamMember {
   userCode: string;
   displayName: string;
   role: 'leader' | 'member';
+  joinedViaCode?: string;
   joinedAt?: string;
   updatedAt?: string;
 }
@@ -132,8 +141,10 @@ export interface FingerprintPhoto {
   exportTransparentPngDataUrl?: string;
   /** High-res vector SVG data URL for laser engraving, goldsmiths & print */
   exportSvgDataUrl?: string;
-  /** High-res realistic hand-taken ink-pad fingerprint JPG on neutral archival paper */
+  /** High-res realistic hand-taken ink-pad fingerprint JPG on neutral white ground */
   exportInkJpgDataUrl?: string;
+  /** AI-generated hand-stamped black ink-pad impression modeled after the reference image */
+  aiInkPrintDataUrl?: string;
   /** Memorial card PNG data URL (if memorial-card chosen) */
   exportCardPngDataUrl?: string;
   approvedForHandover?: boolean;
@@ -219,10 +230,10 @@ export const STYLE_TEMPLATES: TemplateConfig[] = [
   {
     id: 'ink-handprint',
     title: 'Tintenabdruck',
-    subtitle: 'Realistische Handabnahme auf neutralem Papiergrund',
-    outputHint: 'Wie per Hand mit Stempelkissen abgenommen – Bilddatei (JPG)',
+    subtitle: 'KI-Stempelabdruck nach Vorbild auf reinweißem Grund',
+    outputHint: 'KI-gestalteter Handabdruck mit feiner Körnung – Bilddatei (JPG/PNG)',
     instruction:
-      'Erstelle aus diesem Foto einen realistischen, wie per Hand mit schwarzem Stempelkissen auf neutralem, feinem Papier abgenommenen Fingerabdruck. Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien zu 100 % unverändert. Natürlicher Druckverlauf zur Mitte hin, authentische feine Tintenstruktur, völlig neutraler Papiergrund ohne Rahmen oder Schrift.',
+      'Erstelle per KI einen realistischen, tiefschwarzen Stempelabdruck wie per Hand nach dem hinterlegten Vorbild auf reinweißem neutralem Grund (#FFFFFF). Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien des Originals unverändert.',
   },
   {
     id: 'memorial-card',

@@ -6,10 +6,12 @@ import { DesktopSystemBrowserAuthPage } from './components/DesktopSystemBrowserA
 import { DeviceLoginGate } from './components/DeviceLoginGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { TeamManagementPage } from './components/TeamManagementPage';
 import { FirebaseAuthProvider } from './context/FirebaseAuthContext';
 import { TeamProvider } from './context/TeamContext';
 
-type AppRoute = 'home' | 'buero' | 'mobil';
+type BaseRoute = 'home' | 'buero' | 'mobil';
+type AppRoute = BaseRoute | 'team';
 
 const LOCKED_APP_TARGET = (() => {
   const raw = (import.meta.env.VITE_APP_TARGET as string | undefined)?.trim().toLowerCase();
@@ -18,12 +20,15 @@ const LOCKED_APP_TARGET = (() => {
 })();
 
 function readRouteFromLocation(): AppRoute {
-  if (LOCKED_APP_TARGET) return LOCKED_APP_TARGET;
-  if (typeof window === 'undefined') return 'home';
+  if (typeof window === 'undefined') return LOCKED_APP_TARGET ?? 'home';
   const pathname = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
   const params = new URLSearchParams(window.location.search);
   const queryApp = params.get('app')?.toLowerCase();
 
+  if (pathname === '/team' || pathname.startsWith('/team/') || queryApp === 'team') {
+    return 'team';
+  }
+  if (LOCKED_APP_TARGET) return LOCKED_APP_TARGET;
   if (pathname === '/buero' || pathname.startsWith('/buero/') || queryApp === 'buero') {
     return 'buero';
   }
@@ -35,6 +40,11 @@ function readRouteFromLocation(): AppRoute {
 
 function AppRouter() {
   const [route, setRoute] = useState<AppRoute>(() => readRouteFromLocation());
+  const [returnRoute, setReturnRoute] = useState<BaseRoute>(() => {
+    if (LOCKED_APP_TARGET) return LOCKED_APP_TARGET;
+    const initial = readRouteFromLocation();
+    return initial === 'team' ? 'home' : initial;
+  });
 
   useEffect(() => {
     if (LOCKED_APP_TARGET) return;
@@ -69,7 +79,9 @@ function AppRouter() {
   }, []);
 
   useEffect(() => {
-    if (route === 'buero') {
+    if (route === 'team') {
+      document.title = 'AbdruckAtelier – Teamverwaltung & Einladungen';
+    } else if (route === 'buero') {
       document.title = 'AbdruckAtelier – Büro-App (Desktop)';
     } else if (route === 'mobil') {
       document.title = 'AbdruckMobil – Außenteam-App (Smartphone)';
@@ -79,7 +91,28 @@ function AppRouter() {
   }, [route]);
 
   function navigate(next: AppRoute) {
-    if (LOCKED_APP_TARGET) return;
+    if (next === 'team') {
+      if (route !== 'team') {
+        setReturnRoute(LOCKED_APP_TARGET ?? route);
+      }
+      if (typeof window !== 'undefined' && window.location.pathname !== '/team') {
+        window.history.pushState({ appRoute: 'team' }, '', '/team');
+      }
+      setRoute('team');
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      return;
+    }
+
+    if (LOCKED_APP_TARGET) {
+      const targetPath = LOCKED_APP_TARGET === 'buero' ? '/buero' : '/mobil';
+      if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+        window.history.replaceState({ appRoute: LOCKED_APP_TARGET }, '', targetPath);
+      }
+      setRoute(LOCKED_APP_TARGET);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      return;
+    }
+
     const targetPath = next === 'buero' ? '/buero' : next === 'mobil' ? '/mobil' : '/';
     if (next === 'buero' || next === 'mobil') {
       // Replace the chooser URL in history so Back does not return to '/'
@@ -88,28 +121,62 @@ function AppRouter() {
     } else if (window.location.pathname !== targetPath) {
       window.history.replaceState({ appRoute: 'home' }, '', targetPath);
     }
+    setReturnRoute(next);
     setRoute(next);
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }
 
-  const activeTarget: AppRoute = LOCKED_APP_TARGET ?? route;
+  const [focusedOfficeCaseId, setFocusedOfficeCaseId] = useState<string | null>(null);
+
+  const openCaseInOffice = (caseId: string) => {
+    setFocusedOfficeCaseId(caseId);
+    navigate('buero');
+  };
+
+  const gateTarget: BaseRoute = LOCKED_APP_TARGET ?? (route === 'team' ? returnRoute : route);
 
   let content = (
     <AppSwitcherHome
       onOpenOffice={() => navigate('buero')}
       onOpenMobile={() => navigate('mobil')}
+      onOpenTeam={() => navigate('team')}
     />
   );
 
-  if (LOCKED_APP_TARGET === 'buero') {
-    content = <DesktopOfficeApp />;
+  if (route === 'team') {
+    const backLabel =
+      returnRoute === 'buero'
+        ? 'Zurück zum Büro'
+        : returnRoute === 'mobil'
+          ? 'Zurück zum Außenteam'
+          : 'Zurück zur Auswahl';
+    content = (
+      <TeamManagementPage
+        onBack={() => navigate(LOCKED_APP_TARGET ?? returnRoute)}
+        backLabel={backLabel}
+        onOpenOffice={LOCKED_APP_TARGET === 'mobil' ? undefined : () => navigate('buero')}
+        onOpenMobile={LOCKED_APP_TARGET === 'buero' ? undefined : () => navigate('mobil')}
+        onOpenCaseInOffice={LOCKED_APP_TARGET === 'mobil' ? undefined : openCaseInOffice}
+      />
+    );
+  } else if (LOCKED_APP_TARGET === 'buero') {
+    content = (
+      <DesktopOfficeApp
+        onOpenTeam={() => navigate('team')}
+        initialCaseId={focusedOfficeCaseId}
+        onInitialCaseHandled={() => setFocusedOfficeCaseId(null)}
+      />
+    );
   } else if (LOCKED_APP_TARGET === 'mobil') {
-    content = <MobileFieldApp />;
+    content = <MobileFieldApp onOpenTeam={() => navigate('team')} />;
   } else if (route === 'buero') {
     content = (
       <DesktopOfficeApp
         onOpenMobileApp={() => navigate('mobil')}
         onOpenHome={() => navigate('home')}
+        onOpenTeam={() => navigate('team')}
+        initialCaseId={focusedOfficeCaseId}
+        onInitialCaseHandled={() => setFocusedOfficeCaseId(null)}
       />
     );
   } else if (route === 'mobil') {
@@ -117,11 +184,12 @@ function AppRouter() {
       <MobileFieldApp
         onOpenDesktopApp={() => navigate('buero')}
         onOpenHome={() => navigate('home')}
+        onOpenTeam={() => navigate('team')}
       />
     );
   }
 
-  return <DeviceLoginGate appTarget={activeTarget}>{content}</DeviceLoginGate>;
+  return <DeviceLoginGate appTarget={gateTarget}>{content}</DeviceLoginGate>;
 }
 
 function readDesktopAuthSessionFromLocation(): string | null {
@@ -151,4 +219,3 @@ export default function App() {
     </ErrorBoundary>
   );
 }
-

@@ -21,8 +21,9 @@ export function DeviceLoginGate({ appTarget, children }: DeviceLoginGateProps) {
   } = useFirebaseAuth();
 
   const [offlineBypass, setOfflineBypass] = useState<boolean>(false);
-  const autostart =
-    typeof window !== 'undefined' && shouldAutoBypassGateFromSearch(window.location.search);
+  const [autostart] = useState<boolean>(
+    () => typeof window !== 'undefined' && shouldAutoBypassGateFromSearch(window.location.search),
+  );
 
   const gateState = resolveAuthGateState({
     authReady,
