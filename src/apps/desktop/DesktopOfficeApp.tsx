@@ -923,6 +923,10 @@ export function DesktopOfficeApp({
             setSettingsInitialTab('files');
             setSettingsOpen(true);
           }}
+          onOpenAiSettings={() => {
+            setSettingsInitialTab('ai');
+            setSettingsOpen(true);
+          }}
           onOpenRename={handleOpenRenameModal}
           onToggleArchive={handleToggleArchiveCase}
           onRequestDelete={() => {
@@ -1321,6 +1325,10 @@ export function DesktopOfficeApp({
               onUpdatePhoto={handleUpdatePhoto}
               onBackToSelect={() => setActiveStep(1)}
               onApproveAndContinue={handleApproveAndContinue}
+              onOpenAiSettings={() => {
+                setSettingsInitialTab('ai');
+                setSettingsOpen(true);
+              }}
             />
           ) : (
             <StepHandover

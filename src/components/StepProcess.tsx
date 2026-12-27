@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Contrast,
+  KeyRound,
   Loader2,
   RotateCcw,
   RotateCw,
@@ -63,7 +64,15 @@ interface StepProcessProps {
   onUpdatePhoto: (photoId: string, updater: (photo: FingerprintPhoto) => FingerprintPhoto) => void;
   onBackToSelect: () => void;
   onApproveAndContinue: () => void;
+  onOpenAiSettings?: () => void;
 }
+
+const KEY_ACTION_ERROR_CODES = new Set([
+  'NOT_CONFIGURED',
+  'KEY_INVALID',
+  'QUOTA_OR_BILLING',
+  'MODEL_UNAVAILABLE',
+]);
 
 function TemplateMiniPreview({ templateId }: { templateId: StyleTemplateId }) {
   if (templateId === 'classic-white') {
@@ -121,6 +130,7 @@ export function StepProcess({
   onUpdatePhoto,
   onBackToSelect,
   onApproveAndContinue,
+  onOpenAiSettings,
 }: StepProcessProps) {
   const selectedPhotos = caseItem.photos.filter((p) => p.selectedForProcessing);
   const workingPhotos = caseItem.photos.length > 0 ? caseItem.photos : selectedPhotos;
@@ -145,6 +155,8 @@ export function StepProcess({
   const [isInkAiRunning, setIsInkAiRunning] = useState(false);
   const [isLocalRunning, setIsLocalRunning] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [inkSuccessNotice, setInkSuccessNotice] = useState<string | null>(null);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
   const inkAiJobRef = useRef(0);
@@ -160,6 +172,8 @@ export function StepProcess({
         setSelectedTemplates(nextList);
         setSelectedTemplate(target.templateId ?? nextList[0] ?? 'classic-white');
         setErrorBanner(null);
+        setErrorCode(null);
+        setInkSuccessNotice(null);
       }
     }
   }, [caseItem.id, activePhotoId, initialPhotoId, workingPhotos]);
@@ -234,6 +248,8 @@ export function StepProcess({
   ) => {
     const inkJobId = ++inkAiJobRef.current;
     setErrorBanner(null);
+    setErrorCode(null);
+    setInkSuccessNotice(null);
     setIsInkAiRunning(true);
     try {
       const svgLinesPngDataUrl = await rasterizeSvgDataUrlToWhitePng(svgDataUrl, 1200);
@@ -247,6 +263,7 @@ export function StepProcess({
       if (inkJobId !== inkAiJobRef.current) return;
 
       if (!res.ok || !res.imageDataUrl) {
+        setErrorCode(res.code ?? null);
         setErrorBanner(
           res.message ||
             'Der KI-Tintenabdruck konnte gerade nicht aus den SVG-Linien erstellt werden. Bitte versuchen Sie es noch einmal.',
@@ -266,8 +283,10 @@ export function StepProcess({
           finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
         };
       });
+      setInkSuccessNotice('KI-Tintenabdruck wurde aus den SVG-Linien nach Ihrem Vorbild erstellt.');
     } catch {
       if (inkJobId === inkAiJobRef.current) {
+        setErrorCode('SVG_PREP_ERROR');
         setErrorBanner(
           'Die SVG-Linien konnten für den KI-Tintenabdruck nicht vorbereitet werden. Bitte versuchen Sie es erneut.',
         );
@@ -375,6 +394,8 @@ export function StepProcess({
   async function handleRunAiExtraction() {
     if (selectedTemplate === 'ink-handprint') {
       setErrorBanner(null);
+      setErrorCode(null);
+      setInkSuccessNotice(null);
       const nextTemplates = selectedTemplates.includes('ink-handprint')
         ? selectedTemplates
         : [...selectedTemplates, 'ink-handprint' as StyleTemplateId];
@@ -394,6 +415,7 @@ export function StepProcess({
       if (baseSvg) {
         await triggerAiInkGeneration(activePhoto, baseSvg, nextTemplates, 'ink-handprint');
       } else {
+        setErrorCode('SVG_MISSING');
         setErrorBanner(
           'Die SVG-Linien dieses Abdrucks konnten noch nicht erstellt werden. Bitte zuerst kurz freistellen.',
         );
@@ -402,6 +424,8 @@ export function StepProcess({
     }
 
     setErrorBanner(null);
+    setErrorCode(null);
+    setInkSuccessNotice(null);
     setIsAiRunning(true);
     try {
       const instruction = settings.templateInstructions[selectedTemplate];
@@ -412,6 +436,7 @@ export function StepProcess({
       });
 
       if (!result.ok || !result.fingertipMask) {
+        setErrorCode(result.code ?? null);
         setErrorBanner(
           result.message ||
             'Die automatische Finger-Erkennung ist gerade nicht verfügbar. Nutzen Sie direkt den „Direkt-Kontrast-Modus (ohne KI)“.',
@@ -451,6 +476,8 @@ export function StepProcess({
   async function handleRunLocalDirectMode(overrideTemplate?: StyleTemplateId) {
     const targetTemplate = overrideTemplate ?? selectedTemplate;
     setErrorBanner(null);
+    setErrorCode(null);
+    setInkSuccessNotice(null);
     setIsLocalRunning(true);
     try {
       await applyCanvasRendering(
@@ -1111,12 +1138,24 @@ export function StepProcess({
             {errorBanner && (
               <div
                 role="alert"
-                className="rounded-xl border border-[#E6C7BA] bg-[#FDF6F2] p-3 text-xs leading-relaxed text-[#7C3A24]"
+                data-testid="step-process-ai-error"
+                className="rounded-xl border border-[#E6C7BA] bg-[#FDF6F2] p-3 text-xs leading-relaxed text-[#7C3A24] space-y-2"
               >
                 <div className="flex items-start gap-2">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
                   <p>{errorBanner}</p>
                 </div>
+                {onOpenAiSettings && errorCode && KEY_ACTION_ERROR_CODES.has(errorCode) && (
+                  <button
+                    type="button"
+                    data-testid="open-ai-settings-from-error-btn"
+                    onClick={onOpenAiSettings}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4B4A2] bg-white px-3 py-1.5 text-xs font-semibold text-[#5E2816] transition-colors hover:bg-[#FAF0EA]"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>KI-Schlüssel einrichten</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1269,6 +1308,40 @@ export function StepProcess({
                   <span>
                     KI verwandelt die SVG-Linien in einen realistischen Tintenabdruck nach Ihrem Vorbild – einen Moment bitte…
                   </span>
+                </div>
+              )}
+              {!isInkAiRunning &&
+                inkSuccessNotice &&
+                selectedTemplate === 'ink-handprint' &&
+                activePhoto.aiInkPrintDataUrl && (
+                  <div
+                    role="status"
+                    data-testid="ink-ai-success-banner"
+                    className="flex items-center gap-2 rounded-xl border border-[#B8D8C4] bg-[#EEF7F1] px-3.5 py-2.5 text-xs font-medium text-[#1D4B34]"
+                  >
+                    <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{inkSuccessNotice}</span>
+                  </div>
+                )}
+              {!isInkAiRunning && errorBanner && selectedTemplate === 'ink-handprint' && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E6C7BA] bg-[#FDF6F2] px-3.5 py-2.5 text-xs text-[#7C3A24]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                    <span>{errorBanner}</span>
+                  </div>
+                  {onOpenAiSettings && errorCode && KEY_ACTION_ERROR_CODES.has(errorCode) && (
+                    <button
+                      type="button"
+                      onClick={onOpenAiSettings}
+                      className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#D4B4A2] bg-white px-3 py-1.5 text-xs font-semibold text-[#5E2816] hover:bg-[#FAF0EA]"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>KI-Schlüssel einrichten</span>
+                    </button>
+                  )}
                 </div>
               )}
               {activePhoto.aiQualityNote && (

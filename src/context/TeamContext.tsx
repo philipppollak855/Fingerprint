@@ -33,7 +33,13 @@ import {
 } from '../services/teamService';
 import {
   attachUserCasesToTeam,
+  deletePersonalGeminiApiKey,
+  deleteTeamGeminiApiKey,
   detachUserCasesFromTeam,
+  savePersonalGeminiApiKey,
+  saveTeamGeminiApiKey,
+  subscribePersonalGeminiApiKey,
+  subscribeTeamGeminiApiKey,
   type TeamSyncContext,
 } from '../services/firebaseSyncService';
 import {
@@ -43,6 +49,16 @@ import {
   TEAM_JOIN_GRACE_MS,
   type TeamJoinGraceState,
 } from '../utils/teamLogic';
+import {
+  normalizeGeminiApiKey,
+  resolveEffectiveGeminiApiKey,
+  type ActiveApiKeySource,
+} from '../utils/aiKeyLogic';
+import {
+  loadLocalPersonalApiKey,
+  saveLocalPersonalApiKey,
+  syncActiveAiKeyMemory,
+} from '../services/aiKeyStore';
 
 interface TeamContextValue {
   profile: UserProfile | null;
@@ -74,6 +90,13 @@ interface TeamContextValue {
   transferLeadership: (nextLeader: TeamMember) => Promise<void>;
   leaveCurrentTeam: () => Promise<void>;
   dissolveCurrentTeam: () => Promise<void>;
+  personalApiKey: string;
+  teamApiKey: string;
+  activeApiKeySource: ActiveApiKeySource;
+  savePersonalApiKey: (rawKey: string) => Promise<void>;
+  removePersonalApiKey: () => Promise<void>;
+  saveTeamApiKey: (rawKey: string) => Promise<void>;
+  removeTeamApiKey: () => Promise<void>;
 }
 
 const TeamContext = createContext<TeamContextValue | null>(null);
@@ -88,6 +111,8 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [incomingInvites, setIncomingInvites] = useState<TeamInvite[]>([]);
   const [outgoingInvites, setOutgoingInvites] = useState<TeamInvite[]>([]);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [personalApiKey, setPersonalApiKey] = useState<string>(() => loadLocalPersonalApiKey(null));
+  const [teamApiKey, setTeamApiKey] = useState<string>('');
 
   const reconcilingLossRef = useRef<string | null>(null);
   const recentTeamJoinRef = useRef<TeamJoinGraceState | null>(null);
@@ -271,6 +296,52 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!profileTeamId || !team || team.id !== profileTeamId) return undefined;
     return team.id;
   }, [profileTeamId, team]);
+
+  // 6. Live-sync personal Gemini API key (Firestore when signed in, local fallback when offline/unsigned)
+  useEffect(() => {
+    if (!user) {
+      setPersonalApiKey(loadLocalPersonalApiKey(null));
+      return;
+    }
+    const localCached = loadLocalPersonalApiKey(user.uid);
+    if (localCached) {
+      setPersonalApiKey(localCached);
+    }
+    return subscribePersonalGeminiApiKey(user.uid, (cloudKey) => {
+      setPersonalApiKey(cloudKey);
+      saveLocalPersonalApiKey(cloudKey, user.uid);
+    });
+  }, [user]);
+
+  // 7. Live-sync shared Team Gemini API key strictly while activeTeamId is valid (never stored in localStorage)
+  useEffect(() => {
+    if (!user || !activeTeamId) {
+      setTeamApiKey('');
+      return;
+    }
+    return subscribeTeamGeminiApiKey(activeTeamId, (cloudTeamKey) => {
+      setTeamApiKey(cloudTeamKey);
+    });
+  }, [user, activeTeamId]);
+
+  const resolvedApiKey = useMemo(
+    () =>
+      resolveEffectiveGeminiApiKey({
+        activeTeamId,
+        teamApiKey,
+        personalApiKey,
+      }),
+    [activeTeamId, teamApiKey, personalApiKey],
+  );
+
+  // Keep synchronous in-memory store updated for geminiService fetch calls
+  useEffect(() => {
+    syncActiveAiKeyMemory({
+      activeTeamId,
+      teamApiKey,
+      personalApiKey,
+    });
+  }, [activeTeamId, teamApiKey, personalApiKey]);
 
   const teamSyncContext = useMemo<TeamSyncContext | undefined>(() => {
     if (!profile) return undefined;
@@ -585,8 +656,10 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const oldTeamId = team.id;
       await detachUserCasesFromTeam(user, oldTeamId);
+      await deleteTeamGeminiApiKey(oldTeamId).catch(() => undefined);
       await dissolveTeam(user, oldTeamId, members, outgoingInvites, team.teamCode);
       setTeam(null);
+      setTeamApiKey('');
       setMembers([]);
       setOutgoingInvites([]);
       setProfile((prev) => (prev ? { ...prev, teamId: '', teamRole: 'none' } : prev));
@@ -594,6 +667,80 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setBusyAction(null);
     }
   }, [user, team, isLeader, members, outgoingInvites]);
+
+  const savePersonalApiKey = useCallback(
+    async (rawKey: string) => {
+      const clean = normalizeGeminiApiKey(rawKey);
+      if (!clean) {
+        throw new Error(
+          'Bitte geben Sie einen gültigen Gemini API-Schlüssel ein (ohne Leerzeichen, mind. 10 Zeichen).',
+        );
+      }
+      setBusyAction('save-personal-api-key');
+      try {
+        if (user) {
+          await savePersonalGeminiApiKey(user, clean);
+        }
+        saveLocalPersonalApiKey(clean, user?.uid ?? null);
+        setPersonalApiKey(clean);
+        syncActiveAiKeyMemory({ activeTeamId, teamApiKey, personalApiKey: clean });
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [user, activeTeamId, teamApiKey],
+  );
+
+  const removePersonalApiKey = useCallback(async () => {
+    setBusyAction('remove-personal-api-key');
+    try {
+      if (user) {
+        await deletePersonalGeminiApiKey(user);
+      }
+      saveLocalPersonalApiKey('', user?.uid ?? null);
+      setPersonalApiKey('');
+      syncActiveAiKeyMemory({ activeTeamId, teamApiKey, personalApiKey: '' });
+    } finally {
+      setBusyAction(null);
+    }
+  }, [user, activeTeamId, teamApiKey]);
+
+  const saveTeamApiKey = useCallback(
+    async (rawKey: string) => {
+      if (!user || !team || !isLeader) {
+        throw new Error('Nur der Teamleader darf den gemeinsamen Team-API-Schlüssel festlegen.');
+      }
+      const clean = normalizeGeminiApiKey(rawKey);
+      if (!clean) {
+        throw new Error(
+          'Bitte geben Sie einen gültigen Gemini API-Schlüssel ein (ohne Leerzeichen, mind. 10 Zeichen).',
+        );
+      }
+      setBusyAction('save-team-api-key');
+      try {
+        await saveTeamGeminiApiKey(team.id, user, clean);
+        setTeamApiKey(clean);
+        syncActiveAiKeyMemory({ activeTeamId: team.id, teamApiKey: clean, personalApiKey });
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [user, team, isLeader, personalApiKey],
+  );
+
+  const removeTeamApiKey = useCallback(async () => {
+    if (!user || !team || !isLeader) {
+      throw new Error('Nur der Teamleader darf den gemeinsamen Team-API-Schlüssel entfernen.');
+    }
+    setBusyAction('remove-team-api-key');
+    try {
+      await deleteTeamGeminiApiKey(team.id);
+      setTeamApiKey('');
+      syncActiveAiKeyMemory({ activeTeamId: team.id, teamApiKey: '', personalApiKey });
+    } finally {
+      setBusyAction(null);
+    }
+  }, [user, team, isLeader, personalApiKey]);
 
   const value = useMemo<TeamContextValue>(
     () => ({
@@ -623,6 +770,13 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       transferLeadership,
       leaveCurrentTeam,
       dissolveCurrentTeam,
+      personalApiKey,
+      teamApiKey,
+      activeApiKeySource: resolvedApiKey.source,
+      savePersonalApiKey,
+      removePersonalApiKey,
+      saveTeamApiKey,
+      removeTeamApiKey,
     }),
     [
       profile,
@@ -651,6 +805,13 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       transferLeadership,
       leaveCurrentTeam,
       dissolveCurrentTeam,
+      personalApiKey,
+      teamApiKey,
+      resolvedApiKey.source,
+      savePersonalApiKey,
+      removePersonalApiKey,
+      saveTeamApiKey,
+      removeTeamApiKey,
     ],
   );
 

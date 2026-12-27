@@ -693,6 +693,60 @@
         "updatedBy",
         "updatedAt"
       ]
+    },
+    "UserAiSecret": {
+      "title": "UserAiSecret",
+      "description": "Private user-supplied Gemini API key strictly isolated to the owning authenticated user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the key owner (immutable, equals userId).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "geminiApiKey": {
+          "type": "string",
+          "description": "User-supplied Gemini API key.",
+          "minLength": 10,
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9_\\-\\.]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every write."
+        }
+      },
+      "required": ["ownerId", "geminiApiKey", "updatedAt"]
+    },
+    "TeamAiSecret": {
+      "title": "TeamAiSecret",
+      "description": "Shared team Gemini API key readable strictly by active team members and writable exclusively by the Team Leader.",
+      "type": "object",
+      "properties": {
+        "geminiApiKey": {
+          "type": "string",
+          "description": "Team-supplied Gemini API key.",
+          "minLength": 10,
+          "maxLength": 200,
+          "pattern": "^[A-Za-z0-9_\\-\\.]+$"
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Firebase Auth UID of the Team Leader who saved the key.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every write."
+        }
+      },
+      "required": ["geminiApiKey", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -724,6 +778,10 @@
       "schema": { "$ref": "#/entities/OfficeAttachment" },
       "description": "Shared team Begleitdokumente scoped strictly to active team members."
     },
+    "/teams/{teamId}/secrets/{secretId}": {
+      "schema": { "$ref": "#/entities/TeamAiSecret" },
+      "description": "Shared team Gemini API key readable strictly by active team members and writable exclusively by the Team Leader."
+    },
     "/teamInvites/{inviteId}": {
       "schema": { "$ref": "#/entities/TeamInvite" },
       "description": "Leader-issued invitations by User-ID with deterministic ID `${teamId}__${targetUid}`."
@@ -743,6 +801,10 @@
     "/userSettings/{userId}/attachments/{attachmentId}": {
       "schema": { "$ref": "#/entities/OfficeAttachment" },
       "description": "Private per-user Begleitdokumente strictly isolated to owner."
+    },
+    "/userSettings/{userId}/secrets/{secretId}": {
+      "schema": { "$ref": "#/entities/UserAiSecret" },
+      "description": "Private per-user Gemini API key strictly isolated to owner."
     }
   }
 }

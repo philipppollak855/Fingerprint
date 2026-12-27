@@ -989,3 +989,122 @@ export async function saveCloudUserSettings(
     handleFirestoreError(error, OperationType.WRITE, targetPath);
   }
 }
+
+const AI_SECRET_DOC_ID = 'ai';
+
+export function subscribePersonalGeminiApiKey(
+  userId: string,
+  onUpdate: (apiKey: string) => void,
+): Unsubscribe {
+  const ref = doc(db, 'userSettings', userId, 'secrets', AI_SECRET_DOC_ID);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate('');
+        return;
+      }
+      const raw = snap.data()?.geminiApiKey;
+      onUpdate(typeof raw === 'string' ? raw.trim() : '');
+    },
+    () => {
+      // Keep current state on transient offline/permission errors
+    },
+  );
+}
+
+export async function savePersonalGeminiApiKey(user: User, geminiApiKey: string): Promise<void> {
+  const targetPath = `userSettings/${user.uid}/secrets/${AI_SECRET_DOC_ID}`;
+  const ref = doc(db, 'userSettings', user.uid, 'secrets', AI_SECRET_DOC_ID);
+  const cleanKey = geminiApiKey.trim();
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        geminiApiKey: cleanKey,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: user.uid,
+        geminiApiKey: cleanKey,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, targetPath);
+  }
+}
+
+export async function deletePersonalGeminiApiKey(user: User): Promise<void> {
+  const targetPath = `userSettings/${user.uid}/secrets/${AI_SECRET_DOC_ID}`;
+  const ref = doc(db, 'userSettings', user.uid, 'secrets', AI_SECRET_DOC_ID);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, targetPath);
+  }
+}
+
+export function subscribeTeamGeminiApiKey(
+  teamId: string,
+  onUpdate: (apiKey: string) => void,
+): Unsubscribe {
+  const cleanTeamId = sanitizeFirestoreId(teamId, 'team');
+  const ref = doc(db, 'teams', cleanTeamId, 'secrets', AI_SECRET_DOC_ID);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate('');
+        return;
+      }
+      const raw = snap.data()?.geminiApiKey;
+      onUpdate(typeof raw === 'string' ? raw.trim() : '');
+    },
+    () => {
+      onUpdate('');
+    },
+  );
+}
+
+export async function saveTeamGeminiApiKey(
+  teamId: string,
+  user: User,
+  geminiApiKey: string,
+): Promise<void> {
+  const cleanTeamId = sanitizeFirestoreId(teamId, 'team');
+  const targetPath = `teams/${cleanTeamId}/secrets/${AI_SECRET_DOC_ID}`;
+  const ref = doc(db, 'teams', cleanTeamId, 'secrets', AI_SECRET_DOC_ID);
+  const cleanKey = geminiApiKey.trim();
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        geminiApiKey: cleanKey,
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        geminiApiKey: cleanKey,
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, targetPath);
+  }
+}
+
+export async function deleteTeamGeminiApiKey(teamId: string): Promise<void> {
+  const cleanTeamId = sanitizeFirestoreId(teamId, 'team');
+  const targetPath = `teams/${cleanTeamId}/secrets/${AI_SECRET_DOC_ID}`;
+  const ref = doc(db, 'teams', cleanTeamId, 'secrets', AI_SECRET_DOC_ID);
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, targetPath);
+  }
+}
+

@@ -1,4 +1,8 @@
-import { GoogleGenAI } from '@google/genai';
+import {
+  classifyGeminiErrorToGerman,
+  createGeminiClient,
+  resolveServerGeminiKey,
+} from '../../server/geminiServer';
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
@@ -17,9 +21,9 @@ function clampNumber(val: unknown, min: number, max: number, fallback: number): 
 }
 
 /**
- * Netlify Functions v2 handler (free tier: 125,000 requests/month, €0).
- * Performs pure Gemini Vision fingertip-pad bounding ellipse detection so the
- * browser extracts 100% pixel-exact authentic ridges locally without hallucinations.
+ * Netlify Functions v2 handler.
+ * Performs pure Gemini Vision fingertip-pad bounding ellipse detection using the
+ * user/team BYOK Gemini API key (via X-Gemini-Api-Key header) or fallback env key.
  */
 export default async function handler(req: Request): Promise<Response> {
   if (req.method === 'OPTIONS') {
@@ -30,6 +34,18 @@ export default async function handler(req: Request): Promise<Response> {
     return jsonResponse(
       { code: 'METHOD_NOT_ALLOWED', message: 'Nur POST-Anfragen sind zulässig.' },
       405,
+    );
+  }
+
+  const resolvedKey = resolveServerGeminiKey(req.headers.get('x-gemini-api-key'));
+  if (!resolvedKey) {
+    return jsonResponse(
+      {
+        code: 'NOT_CONFIGURED',
+        message:
+          'Kein Gemini API-Schlüssel hinterlegt. Bitte tragen Sie Ihren persönlichen oder gemeinsamen Team-API-Schlüssel in den Büro-Einstellungen (Reiter „KI-Schlüssel“) oder in der Teamansicht ein.',
+      },
+      503,
     );
   }
 
@@ -63,18 +79,6 @@ export default async function handler(req: Request): Promise<Response> {
       );
     }
 
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) {
-      return jsonResponse(
-        {
-          code: 'NOT_CONFIGURED',
-          message:
-            'Die automatische Cloud-Fingererkennung ist auf diesem Server noch nicht aktiviert. Nutzen Sie einfach den „Direkt-Kontrast-Modus (ohne KI)“ – die Linien werden sofort 1:1 direkt im Browser freigestellt.',
-        },
-        503,
-      );
-    }
-
     const mimeType =
       dataUrlMatch[1].toLowerCase() === 'image/jpg'
         ? 'image/jpeg'
@@ -82,10 +86,7 @@ export default async function handler(req: Request): Promise<Response> {
     const base64Data = dataUrlMatch[2];
     const templateId = body.templateId || 'classic-white';
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+    const ai = createGeminiClient(resolvedKey.apiKey);
 
     const systemRule =
       'Du bist ein präzises forensisches Bildanalyse-Werkzeug für Fingerabdruck-Fotos. ' +
@@ -187,14 +188,14 @@ export default async function handler(req: Request): Promise<Response> {
           : 'Fingerkuppe erkannt – Linien 1:1 aus dem Originalfoto freigestellt.',
     });
   } catch (err) {
-    console.error('Netlify process-fingerprint error:', err);
+    const translated = classifyGeminiErrorToGerman(err, resolvedKey.source === 'client');
     return jsonResponse(
       {
-        code: 'AI_ERROR',
-        message:
-          'Die automatische Fingererkennung ist kurzzeitig nicht erreichbar. Verwenden Sie einfach den „Direkt-Kontrast-Modus (ohne KI)“.',
+        code: translated.code,
+        message: translated.message,
       },
-      502,
+      translated.status,
     );
   }
 }
+

@@ -5,16 +5,30 @@
 
 [functions]
   node_bundler = "esbuild"
+  included_files = ["server/assets/ink-style-reference.jpg"]
 
-# Route Gemini Vision fingertip-pad detection to the free Netlify Function
+# Route Gemini AI endpoints to Netlify Functions
 [[redirects]]
   from = "/api/process-fingerprint"
   to = "/.netlify/functions/process-fingerprint"
   status = 200
   force = true
 
-# SPA fallback so /buero and /mobil work directly on reload or bookmark
+[[redirects]]
+  from = "/api/generate-ink-print"
+  to = "/.netlify/functions/generate-ink-print"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/api/test-gemini-key"
+  to = "/.netlify/functions/test-gemini-key"
+  status = 200
+  force = true
+
+# SPA fallback so /buero, /mobil, and /team work directly on reload or bookmark
 [[redirects]]
   from = "/*"
   to = "/index.html"
   status = 200
+

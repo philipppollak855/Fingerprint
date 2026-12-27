@@ -5,6 +5,7 @@ import {
   FileText,
   FolderCog,
   FolderOpen,
+  KeyRound,
   Plus,
   RotateCcw,
   ShieldCheck,
@@ -17,8 +18,9 @@ import { DEFAULT_ARCHIVE_SYNTAX, STYLE_TEMPLATES } from '../types';
 import { formatArchivePreviewPath } from '../utils/caseLogic';
 import type { UseAppUpdaterResult } from '../hooks/useAppUpdater';
 import { AppUpdateSettingsCard } from './AppUpdateBanner';
+import { AiApiKeyCard } from './AiApiKeyCard';
 
-export type SettingsTab = 'files' | 'folders' | 'templates' | 'updates';
+export type SettingsTab = 'files' | 'folders' | 'templates' | 'ai' | 'updates';
 
 interface AdminSettingsModalProps {
   isOpen: boolean;
@@ -290,6 +292,22 @@ export function AdminSettingsModal({
             >
               <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
               <span>Stil-Vorlagen</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              data-testid="settings-tab-ai"
+              aria-selected={activeTab === 'ai'}
+              onClick={() => setActiveTab('ai')}
+              className={`inline-flex items-center gap-2 border-b-2 px-3 pb-3 text-sm font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'ai'
+                  ? 'border-[#4A6B5D] text-[#23221F]'
+                  : 'border-transparent text-[#6E6A61] hover:text-[#23221F]'
+              }`}
+            >
+              <KeyRound className="h-4 w-4" aria-hidden="true" />
+              <span>KI-Schlüssel</span>
             </button>
 
             {updater && (
@@ -587,7 +605,10 @@ export function AdminSettingsModal({
             </div>
           )}
 
-          {/* TAB 4: APP UPDATES */}
+          {/* TAB 4: PER-USER & TEAM GEMINI API KEY */}
+          {activeTab === 'ai' && <AiApiKeyCard mode="full" />}
+
+          {/* TAB 5: APP UPDATES */}
           {activeTab === 'updates' && updater && (
             <div className="space-y-4">
               <AppUpdateSettingsCard updater={updater} />

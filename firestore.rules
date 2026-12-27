@@ -30,6 +30,10 @@ service cloud.firestore {
       return code is string && code.size() == 12 && code.matches('^TM-[A-Z0-9]{4}-[A-Z0-9]{4}$');
     }
 
+    function isValidGeminiApiKey(key) {
+      return key is string && key.size() >= 10 && key.size() <= 200 && key.matches('^[A-Za-z0-9_\\-\\.]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -397,6 +401,23 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidUserAiSecret(data, userId) {
+      return data.keys().hasAll(['ownerId', 'geminiApiKey', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'geminiApiKey', 'updatedAt']) &&
+        data.ownerId == userId &&
+        isValidGeminiApiKey(data.geminiApiKey) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamAiSecret(data) {
+      return data.keys().hasAll(['geminiApiKey', 'updatedBy', 'updatedAt']) &&
+        data.keys().hasOnly(['geminiApiKey', 'updatedBy', 'updatedAt']) &&
+        isValidGeminiApiKey(data.geminiApiKey) &&
+        isValidId(data.updatedBy) &&
+        data.updatedBy == request.auth.uid &&
+        data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /test/connection (startup connectivity probe only)
     // -------------------------------------------------------------------------
@@ -712,6 +733,35 @@ service cloud.firestore {
           allow delete: if isVerified() && isValidId(teamId) && settingsId == 'office' && isValidId(attachmentId) && isTeamMember(teamId);
         }
       }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /teams/{teamId}/secrets/{secretId} (Team Leader managed API key)
+      // -----------------------------------------------------------------------
+      match /secrets/{secretId} {
+        allow get: if isVerified() && isValidId(teamId) && secretId == 'ai' && isTeamMember(teamId);
+        allow list: if false;
+
+        allow create: if isVerified() &&
+          isValidId(teamId) &&
+          secretId == 'ai' &&
+          isValidTeamAiSecret(incoming()) &&
+          incoming().updatedAt == request.time &&
+          isTeamLeader(teamId);
+
+        allow update: if isVerified() &&
+          isValidId(teamId) &&
+          secretId == 'ai' &&
+          isValidTeamAiSecret(incoming()) &&
+          incoming().updatedAt == request.time &&
+          isTeamLeader(teamId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'geminiApiKey',
+            'updatedBy',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(teamId) && secretId == 'ai' && isTeamLeader(teamId);
+      }
     }
 
     // -------------------------------------------------------------------------
@@ -844,6 +894,32 @@ service cloud.firestore {
           ]);
 
         allow delete: if isVerified() && isValidId(userId) && isValidId(attachmentId) && request.auth.uid == userId;
+      }
+
+      match /secrets/{secretId} {
+        allow get: if isVerified() && isValidId(userId) && secretId == 'ai' && request.auth.uid == userId;
+        allow list: if false;
+
+        allow create: if isVerified() &&
+          isValidId(userId) &&
+          secretId == 'ai' &&
+          request.auth.uid == userId &&
+          isValidUserAiSecret(incoming(), userId) &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerified() &&
+          isValidId(userId) &&
+          secretId == 'ai' &&
+          request.auth.uid == userId &&
+          isValidUserAiSecret(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'geminiApiKey',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(userId) && secretId == 'ai' && request.auth.uid == userId;
       }
     }
 

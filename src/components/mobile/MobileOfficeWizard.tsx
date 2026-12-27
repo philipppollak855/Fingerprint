@@ -12,6 +12,7 @@ import {
   Fingerprint,
   HardDrive,
   ImagePlus,
+  KeyRound,
   Loader2,
   LogIn,
   MoveHorizontal,
@@ -126,6 +127,7 @@ interface MobileOfficeWizardProps {
   }) => void;
   onOpenNewCase: () => void;
   onOpenSettings: () => void;
+  onOpenAiSettings?: () => void;
   onOpenRename: () => void;
   onToggleArchive: () => void;
   onRequestDelete: () => void;
@@ -135,6 +137,13 @@ interface MobileOfficeWizardProps {
   onOpenTeam?: () => void;
   teamBadgeCount?: number;
 }
+
+const MOBILE_KEY_ERROR_CODES = new Set([
+  'NOT_CONFIGURED',
+  'KEY_INVALID',
+  'QUOTA_OR_BILLING',
+  'MODEL_UNAVAILABLE',
+]);
 
 const MOBILE_STEPS: { id: MobileOfficeStep; label: string }[] = [
   { id: 0, label: '1. Fälle' },
@@ -176,6 +185,7 @@ export function MobileOfficeWizard({
   onMarkHandoverState,
   onOpenNewCase,
   onOpenSettings,
+  onOpenAiSettings,
   onOpenRename,
   onToggleArchive,
   onRequestDelete,
@@ -196,6 +206,7 @@ export function MobileOfficeWizard({
   const [cardTextSheetOpen, setCardTextSheetOpen] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [aiErrorCode, setAiErrorCode] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
@@ -385,6 +396,7 @@ export function MobileOfficeWizard({
     targetPreview: StyleTemplateId,
   ) {
     setAiError(null);
+    setAiErrorCode(null);
     setAiBusy(true);
     try {
       const svgLinesPngDataUrl = await rasterizeSvgDataUrlToWhitePng(svgDataUrl, 1200);
@@ -406,12 +418,14 @@ export function MobileOfficeWizard({
               : cur.finalPreviewDataUrl,
         }));
       } else {
+        setAiErrorCode(res.code ?? null);
         setAiError(
           res.message ||
             'Der KI-Tintenabdruck konnte aus den SVG-Linien nicht erstellt werden. Bitte erneut versuchen.',
         );
       }
     } catch {
+      setAiErrorCode('SVG_PREP_ERROR');
       setAiError(
         'Die SVG-Linien konnten für den KI-Tintenabdruck nicht vorbereitet werden. Bitte erneut versuchen.',
       );
@@ -620,6 +634,8 @@ export function MobileOfficeWizard({
 
   async function handleAiRefine() {
     if (!activeProcessPhoto) return;
+    setAiError(null);
+    setAiErrorCode(null);
     if (previewTemplate === 'ink-handprint') {
       const baseSvg =
         activeProcessPhoto.exportSvgDataUrl ||
@@ -640,6 +656,7 @@ export function MobileOfficeWizard({
           'ink-handprint',
         );
       } else {
+        setAiErrorCode('SVG_MISSING');
         setAiError('SVG-Linien sind noch nicht bereit. Bitte kurz warten und erneut tippen.');
       }
       return;
@@ -665,6 +682,12 @@ export function MobileOfficeWizard({
           'ai',
           res.fingertipMask,
           res.qualityNote,
+        );
+      } else {
+        setAiErrorCode(res.code ?? null);
+        setAiError(
+          res.message ||
+            'Die automatische Finger-Erkennung ist gerade nicht verfügbar. Bitte prüfen Sie Ihren KI-Schlüssel.',
         );
       }
     } finally {
@@ -1406,20 +1429,51 @@ export function MobileOfficeWizard({
                     className="h-full w-full object-contain"
                   />
                 )}
+                {aiBusy && (
+                  <div
+                    role="status"
+                    className="absolute inset-x-2 top-2 z-20 flex items-center gap-2 rounded-xl border border-[#C6D8CE] bg-[#EFF5F1]/95 px-2.5 py-1.5 text-[11px] font-medium text-[#1D3E30] shadow-xs"
+                  >
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#2F4F42]" aria-hidden="true" />
+                    <span>
+                      {previewTemplate === 'ink-handprint'
+                        ? 'KI erstellt Tintenabdruck aus SVG…'
+                        : 'KI analysiert Fingerkuppe…'}
+                    </span>
+                  </div>
+                )}
                 {aiError && (
                   <div
                     role="alert"
-                    className="absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-xl border border-[#E6C0B8] bg-[#FDF1EE]/95 px-2.5 py-1.5 text-[11px] font-medium text-[#8B3224] shadow-xs"
+                    className="absolute inset-x-2 bottom-2 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E6C0B8] bg-[#FDF1EE]/95 px-2.5 py-1.5 text-[11px] font-medium text-[#8B3224] shadow-xs"
                   >
-                    <span>{aiError}</span>
-                    <button
-                      type="button"
-                      onClick={() => setAiError(null)}
-                      aria-label="Hinweis schließen"
-                      className="shrink-0 opacity-70 hover:opacity-100"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                    <span className="min-w-0 flex-1">{aiError}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {onOpenAiSettings && aiErrorCode && MOBILE_KEY_ERROR_CODES.has(aiErrorCode) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAiError(null);
+                            onOpenAiSettings();
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#D4B4A2] bg-white px-2 py-1 text-[10px] font-semibold text-[#5E2816]"
+                        >
+                          <KeyRound className="h-3 w-3" aria-hidden="true" />
+                          <span>KI-Schlüssel</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAiError(null);
+                          setAiErrorCode(null);
+                        }}
+                        aria-label="Hinweis schließen"
+                        className="shrink-0 opacity-70 hover:opacity-100"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>

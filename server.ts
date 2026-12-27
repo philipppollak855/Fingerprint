@@ -2,7 +2,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
 import { loadPersistentEnv } from './server/envLoader';
 import {
   buildAllowedOrigins,
@@ -27,8 +26,13 @@ import {
   buildInkPrintInteractionInput,
   extractGeneratedImageFromInteraction,
   parseBase64ImageDataUrl,
-  type ParsedDataUrlImage,
 } from './server/inkPrintPrompt';
+import {
+  classifyGeminiErrorToGerman,
+  createGeminiClient,
+  loadInkStyleReferenceFromDisk,
+  resolveServerGeminiKey,
+} from './server/geminiServer';
 
 const currentDir =
   typeof __dirname !== 'undefined'
@@ -65,76 +69,6 @@ const allowedOrigins = buildAllowedOrigins({
 const store = createDiskStore(DATA_DIR);
 const desktopAuthBridge = createDesktopAuthBridge();
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
-function classifyErrorToGerman(error: unknown): {
-  status: number;
-  code: string;
-  message: string;
-} {
-  const raw = error instanceof Error ? error.message : String(error ?? '');
-  const lower = raw.toLowerCase();
-
-  if (
-    lower.includes('429') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota') ||
-    lower.includes('billing') ||
-    lower.includes('paid')
-  ) {
-    return {
-      status: 429,
-      code: 'QUOTA_OR_BILLING',
-      message:
-        'Die automatische Bildfreistellung über den Cloud-Dienst erfordert aktuell ein freigeschaltetes Abrechnungskonto. Sie können jederzeit den „Direkt-Kontrast-Modus (ohne KI)“ nutzen – das Ergebnis ist sofort und ohne Wartezeit verfügbar.',
-    };
-  }
-
-  if (
-    lower.includes('403') ||
-    lower.includes('permission_denied') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('unauthorized') ||
-    lower.includes('invalid api key')
-  ) {
-    return {
-      status: 403,
-      code: 'KEY_INVALID',
-      message:
-        'Der hinterlegte Zugangsschlüssel für die automatische Freistellung konnte nicht bestätigt werden. Bitte prüfen Sie die Einstellungen oder verwenden Sie direkt den „Direkt-Kontrast-Modus (ohne KI)“.',
-    };
-  }
-
-  if (lower.includes('timeout') || lower.includes('network') || lower.includes('fetch')) {
-    return {
-      status: 503,
-      code: 'NETWORK',
-      message:
-        'Die Verbindung zur automatischen Freistellung wurde kurz unterbrochen. Bitte versuchen Sie es gleich noch einmal oder nutzen Sie den sofortigen „Direkt-Kontrast-Modus (ohne KI)“.',
-    };
-  }
-
-  return {
-    status: 502,
-    code: 'PROCESSING_FAILED',
-    message:
-      'Die automatische Freistellung konnte dieses Bild gerade nicht verarbeiten. Nutzen Sie gerne direkt den „Direkt-Kontrast-Modus (ohne KI)“ für eine sofortige lokale Ausarbeitung.',
-  };
-}
-
 function corsMiddleware(req: Request, res: Response, next: NextFunction) {
   const origin = req.headers.origin;
   const requestHost =
@@ -146,7 +80,10 @@ function corsMiddleware(req: Request, res: Response, next: NextFunction) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Gemini-Api-Key',
+      );
       res.setHeader('Access-Control-Max-Age', '600');
     } else if (req.path.startsWith('/api/')) {
       res.status(403).json({
@@ -474,6 +411,7 @@ async function startServer() {
   // pad ellipse & optimal extraction contrast/brightness on the real photograph,
   // and the client extracts 100% authentic ridges pixel-for-pixel from the photo.
   app.post('/api/process-fingerprint', requireAiEndpointAuth, async (req, res) => {
+    const resolvedKey = resolveServerGeminiKey(req.header('x-gemini-api-key'));
     try {
       const body = req.body as {
         imageDataUrl?: string;
@@ -508,15 +446,16 @@ async function startServer() {
       const base64Data = dataUrlMatch[2];
       const templateId = body.templateId || 'classic-white';
 
-      const ai = getGeminiClient();
-      if (!ai) {
+      if (!resolvedKey) {
         res.status(503).json({
           code: 'NOT_CONFIGURED',
           message:
-            'Die automatische Cloud-Fingererkennung ist derzeit nicht aktiviert. Verwenden Sie einfach den „Direkt-Kontrast-Modus (ohne KI)“ – die Linien werden sofort 1:1 direkt auf diesem Computer freigestellt.',
+            'Es ist noch kein Gemini API-Schlüssel hinterlegt. Bitte tragen Sie Ihren persönlichen Schlüssel in den Büro-Einstellungen (Reiter „KI-Schlüssel“) oder den gemeinsamen Team-Schlüssel in der Teamansicht ein.',
         });
         return;
       }
+
+      const ai = createGeminiClient(resolvedKey.apiKey);
 
       const systemRule =
         'Du bist ein präzises forensisches Bildanalyse-Werkzeug für Fingerabdruck-Fotos. ' +
@@ -622,7 +561,7 @@ async function startServer() {
         source: 'ai-vision-1to1',
       });
     } catch (error) {
-      const translated = classifyErrorToGerman(error);
+      const translated = classifyGeminiErrorToGerman(error, resolvedKey?.source === 'client');
       res.status(translated.status).json({
         code: translated.code,
         message: translated.message,
@@ -633,32 +572,8 @@ async function startServer() {
   // ---------------------------------------------------------------------------
   // 4b. Gemini AI Realistic Hand-Stamped Ink-Pad Print (modeled on reference)
   // ---------------------------------------------------------------------------
-  let cachedInkStyleRef: ParsedDataUrlImage | null | undefined;
-  function loadInkStyleReference(): ParsedDataUrlImage | null {
-    if (cachedInkStyleRef !== undefined) return cachedInkStyleRef;
-    const candidates = [
-      path.resolve(currentDir, 'server/assets/ink-style-reference.jpg'),
-      path.resolve(currentDir, 'assets/ink-style-reference.jpg'),
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) {
-        try {
-          const buf = fs.readFileSync(candidate);
-          cachedInkStyleRef = {
-            mimeType: 'image/jpeg',
-            base64Data: buf.toString('base64'),
-          };
-          return cachedInkStyleRef;
-        } catch {
-          // try next candidate
-        }
-      }
-    }
-    cachedInkStyleRef = null;
-    return null;
-  }
-
   app.post('/api/generate-ink-print', requireAiEndpointAuth, async (req, res) => {
+    const resolvedKey = resolveServerGeminiKey(req.header('x-gemini-api-key'));
     try {
       const body = req.body as {
         svgLinesImageDataUrl?: string;
@@ -678,17 +593,17 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
-      if (!ai) {
+      if (!resolvedKey) {
         res.status(503).json({
           code: 'NOT_CONFIGURED',
           message:
-            'Die KI-Bildgestaltung ist auf diesem Gerät derzeit nicht aktiviert. Bitte prüfen Sie die Einstellungen.',
+            'Für die KI-Tintenabdruck-Erstellung fehlt noch ein Gemini API-Schlüssel. Bitte tragen Sie Ihren eigenen Schlüssel in den Büro-Einstellungen (Reiter „KI-Schlüssel“) oder als Teamleader in der Teamansicht ein.',
         });
         return;
       }
 
-      const styleReferenceImage = loadInkStyleReference();
+      const ai = createGeminiClient(resolvedKey.apiKey);
+      const styleReferenceImage = loadInkStyleReferenceFromDisk([currentDir, process.cwd()]);
       const inputBlocks = buildInkPrintInteractionInput({
         svgLinesImage,
         styleReferenceImage,
@@ -723,8 +638,47 @@ async function startServer() {
         source: 'ai-ink-handprint',
       });
     } catch (error) {
-      const translated = classifyErrorToGerman(error);
+      const translated = classifyGeminiErrorToGerman(error, resolvedKey?.source === 'client');
       res.status(translated.status).json({
+        code: translated.code,
+        message: translated.message,
+      });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4c. Live Gemini API Key Connection Check (per-user / per-team BYOK)
+  // ---------------------------------------------------------------------------
+  app.post('/api/test-gemini-key', requireAiEndpointAuth, async (req, res) => {
+    const resolvedKey = resolveServerGeminiKey(req.header('x-gemini-api-key'));
+    if (!resolvedKey) {
+      res.status(400).json({
+        ok: false,
+        code: 'NOT_CONFIGURED',
+        message: 'Bitte geben Sie zuerst einen gültigen Gemini API-Schlüssel ein.',
+      });
+      return;
+    }
+
+    try {
+      const ai = createGeminiClient(resolvedKey.apiKey);
+      await ai.interactions.create({
+        model: 'gemini-helium',
+        input: 'Antworte nur mit OK.',
+        generation_config: {
+          thinking_level: 'low',
+        },
+        store: false,
+      });
+      res.json({
+        ok: true,
+        source: resolvedKey.source,
+        message: 'Verbindung erfolgreich bestätigt. Ihr Gemini API-Schlüssel ist einsatzbereit.',
+      });
+    } catch (error) {
+      const translated = classifyGeminiErrorToGerman(error, resolvedKey.source === 'client', 'test');
+      res.status(translated.status).json({
+        ok: false,
         code: translated.code,
         message: translated.message,
       });

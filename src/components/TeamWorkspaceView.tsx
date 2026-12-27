@@ -46,6 +46,7 @@ import {
   formatTeamCaseStatus,
   type TeamCaseFilter,
 } from '../utils/teamWorkspaceLogic';
+import { AiApiKeyCard } from './AiApiKeyCard';
 
 type WorkspaceTab = 'cases' | 'members' | 'settings';
 
@@ -1162,9 +1163,12 @@ export const TeamWorkspaceView: React.FC<TeamWorkspaceViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: SETTINGS & PERSONAL ID */}
+      {/* TAB 3: SETTINGS, TEAM KI-SCHLÜSSEL & PERSONAL ID */}
       {activeTab === 'settings' && (
-        <div className={isWide ? 'grid grid-cols-1 gap-6 lg:grid-cols-12' : 'space-y-5'}>
+        <div className="space-y-6">
+          <AiApiKeyCard mode="team-only" />
+
+          <div className={isWide ? 'grid grid-cols-1 gap-6 lg:grid-cols-12' : 'space-y-5'}>
           {/* Personal User-ID */}
           <section
             data-testid="team-user-id-card"
@@ -1328,6 +1332,7 @@ export const TeamWorkspaceView: React.FC<TeamWorkspaceViewProps> = ({
               )}
             </div>
           </section>
+          </div>
         </div>
       )}
     </div>
