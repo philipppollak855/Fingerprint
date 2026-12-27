@@ -83,6 +83,18 @@ function TemplateMiniPreview({ templateId }: { templateId: StyleTemplateId }) {
       </div>
     );
   }
+  if (templateId === 'ink-handprint') {
+    return (
+      <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#D8D4CB] bg-[#F4F3F0]">
+        <svg viewBox="0 0 40 48" className="h-7 w-6 text-[#272A30]" fill="none">
+          <ellipse cx="20" cy="24" rx="13" ry="18" stroke="currentColor" strokeWidth="1.2" strokeOpacity="0.45" strokeDasharray="5 2.5" />
+          <ellipse cx="20" cy="24" rx="9.5" ry="13.5" stroke="currentColor" strokeWidth="1.5" strokeOpacity="0.78" strokeDasharray="9 1.5" />
+          <ellipse cx="20" cy="24" rx="5.5" ry="8.5" stroke="currentColor" strokeWidth="1.75" strokeOpacity="0.92" />
+          <path d="M20 19.5v9" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+        </svg>
+      </div>
+    );
+  }
   return (
     <div className="flex h-11 w-11 shrink-0 flex-col items-center justify-center rounded-xl border border-[#C7AD7F] bg-[#FAF6EC] p-1">
       <div className="flex h-full w-full flex-col items-center justify-between rounded-md border border-[#C7AD7F]/60 py-1">
@@ -188,6 +200,7 @@ export function StepProcess({
       fineTune,
       finalPreviewDataUrl: bundle.finalPreviewDataUrl,
       exportJpgDataUrl: bundle.exportJpgDataUrl,
+      exportInkJpgDataUrl: bundle.exportInkJpgDataUrl,
       exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
       exportSvgDataUrl: bundle.exportSvgDataUrl,
       exportCardPngDataUrl: bundle.exportCardPngDataUrl,
@@ -270,6 +283,7 @@ export function StepProcess({
           onUpdatePhoto(activePhoto.id, (cur) => ({
             ...cur,
             exportJpgDataUrl: bundle.exportJpgDataUrl,
+            ...(bundle.exportInkJpgDataUrl ? { exportInkJpgDataUrl: bundle.exportInkJpgDataUrl } : {}),
             exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
             exportSvgDataUrl: bundle.exportSvgDataUrl,
             ...(bundle.exportCardPngDataUrl ? { exportCardPngDataUrl: bundle.exportCardPngDataUrl } : {}),
@@ -531,7 +545,7 @@ export function StepProcess({
               >
                 {selectedTemplates.length === ALL_STYLE_TEMPLATE_IDS.length
                   ? 'Nur aktive'
-                  : 'Alle 3 wählen'}
+                  : `Alle ${ALL_STYLE_TEMPLATE_IDS.length} wählen`}
               </button>
             </div>
 

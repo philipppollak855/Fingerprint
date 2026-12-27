@@ -27,11 +27,14 @@ test('toggleTemplateSelection supports multi-select and keeps at least one templ
 
   sel = toggleTemplateSelection(sel, 'engraving-transparent');
   assert.equal(sel.length, 3);
+
+  sel = toggleTemplateSelection(sel, 'ink-handprint');
+  assert.equal(sel.length, 4);
   assert.deepEqual(new Set(sel), new Set(ALL_STYLE_TEMPLATE_IDS));
 
-  // Uncheck one while keeping the other two
+  // Uncheck one while keeping the other three
   sel = toggleTemplateSelection(sel, 'memorial-card');
-  assert.deepEqual(sel, ['classic-white', 'engraving-transparent']);
+  assert.deepEqual(sel, ['classic-white', 'engraving-transparent', 'ink-handprint']);
   assert.equal(resolvePreviewTemplate(sel, 'memorial-card', 'memorial-card'), 'classic-white');
 });
 
@@ -52,10 +55,11 @@ test('collectCaseExportFiles exports all selected templates or a custom subset f
         originalDataUrl: 'data:image/jpeg;base64,orig',
         selectedForProcessing: true,
         templateId: 'memorial-card',
-        selectedTemplates: ['classic-white', 'engraving-transparent', 'memorial-card'],
+        selectedTemplates: ['classic-white', 'engraving-transparent', 'ink-handprint', 'memorial-card'],
         fineTune: { ...DEFAULT_FINE_TUNE },
         finalPreviewDataUrl: 'data:image/png;base64,card',
         exportJpgDataUrl: 'data:image/jpeg;base64,jpg',
+        exportInkJpgDataUrl: 'data:image/jpeg;base64,ink',
         exportTransparentPngDataUrl: 'data:image/png;base64,png',
         exportCardPngDataUrl: 'data:image/png;base64,card',
       },
@@ -63,11 +67,12 @@ test('collectCaseExportFiles exports all selected templates or a custom subset f
   };
 
   const all = collectCaseExportFiles(demoCase);
-  assert.equal(all.finishedFiles.length, 3);
+  assert.equal(all.finishedFiles.length, 4);
   assert.deepEqual(
     all.finishedFiles.map((f) => f.templateId),
-    ['classic-white', 'engraving-transparent', 'memorial-card'],
+    ['classic-white', 'engraving-transparent', 'ink-handprint', 'memorial-card'],
   );
+  assert.ok(all.finishedFiles[2].filename.includes('Tintenabdruck'));
 
   // Filter down to only 2 chosen files
   const subsetIds = [all.finishedFiles[0].id, all.finishedFiles[2].id];
@@ -75,7 +80,7 @@ test('collectCaseExportFiles exports all selected templates or a custom subset f
   assert.equal(subset.finishedFiles.length, 2);
   assert.deepEqual(
     subset.finishedFiles.map((f) => f.templateId),
-    ['classic-white', 'memorial-card'],
+    ['classic-white', 'ink-handprint'],
   );
 
   // Optional original image toggle controls whether original photos are bundled into the export folder

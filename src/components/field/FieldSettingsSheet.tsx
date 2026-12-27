@@ -2,11 +2,13 @@ import { useEffect, useState } from 'react';
 import {
   Check,
   Cloud,
+  Copy,
   Loader2,
   LogIn,
   LogOut,
   Monitor,
   SlidersHorizontal,
+  Users,
   Wifi,
   X,
 } from 'lucide-react';
@@ -21,6 +23,10 @@ interface FieldSettingsSheetProps {
   cloudUserEmail?: string | null;
   cloudSigningIn?: boolean;
   cloudAuthError?: string | null;
+  userCode?: string | null;
+  teamName?: string | null;
+  pendingInviteCount?: number;
+  onOpenTeam?: () => void;
   onCloudSignIn?: () => void;
   onCloudSignOut?: () => void;
   onClose: () => void;
@@ -36,6 +42,10 @@ export function FieldSettingsSheet({
   cloudUserEmail,
   cloudSigningIn = false,
   cloudAuthError,
+  userCode,
+  teamName,
+  pendingInviteCount = 0,
+  onOpenTeam,
   onCloudSignIn,
   onCloudSignOut,
   onClose,
@@ -44,6 +54,7 @@ export function FieldSettingsSheet({
   onOpenHome,
 }: FieldSettingsSheetProps) {
   const [draft, setDraft] = useState<FieldSettings>(settings);
+  const [copiedId, setCopiedId] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -156,6 +167,71 @@ export function FieldSettingsSheet({
               </button>
             )}
           </div>
+
+          {/* 1b. Unique User-ID & Team */}
+          {onOpenTeam && (
+            <div className="space-y-3 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3 min-w-0">
+                  <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#EDF3F0] text-[#4A6B5D]">
+                    <Users className="h-4.5 w-4.5" aria-hidden="true" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-[#23221F]">
+                      Benutzer-ID &amp; Team
+                    </p>
+                    {userCode ? (
+                      <div className="mt-1 flex items-center gap-2">
+                        <span className="font-mono text-sm font-semibold tracking-wider text-[#23221F]">
+                          {userCode}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(userCode);
+                              setCopiedId(true);
+                              setTimeout(() => setCopiedId(false), 1800);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#D8D1C3] bg-white px-2 py-0.5 text-[11px] font-medium text-[#2D4A3E]"
+                        >
+                          {copiedId ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                          {copiedId ? 'Kopiert' : 'Kopieren'}
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="mt-0.5 text-xs text-[#6E6A61]">
+                        Wird nach Google-Anmeldung automatisch vergeben.
+                      </p>
+                    )}
+                    <p className="mt-1 text-xs text-[#6E6A61]">
+                      {teamName
+                        ? `Aktives Team: ${teamName}`
+                        : 'Einzelkonto – nur Sie sehen Ihre Daten.'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                data-testid="mobile-open-team-btn"
+                onClick={onOpenTeam}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#4A6B5D]/35 bg-white px-4 text-xs font-semibold text-[#2D4A3E] hover:bg-[#EDF3F0]"
+              >
+                <Users className="h-4 w-4" aria-hidden="true" />
+                <span>Team &amp; Einladungen verwalten</span>
+                {pendingInviteCount > 0 && (
+                  <span className="inline-flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#2D4A3E] px-1.5 text-[11px] font-semibold text-white">
+                    {pendingInviteCount}
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
 
           {/* 2. Auto-Sync on Wi-Fi/Network */}
           <div className="flex items-center justify-between gap-4 rounded-2xl border border-[#E7E2D7] bg-[#FAF8F4] p-4">

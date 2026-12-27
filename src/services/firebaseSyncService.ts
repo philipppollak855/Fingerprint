@@ -28,6 +28,13 @@ import type {
 } from '../types';
 import { DEFAULT_FINE_TUNE } from '../types';
 import type { FieldCase } from '../field/types';
+import { mergeOwnedAndTeamCases } from '../utils/teamLogic';
+
+export interface TeamSyncContext {
+  teamId?: string;
+  userCode?: string;
+  displayName?: string;
+}
 
 /**
  * Ensures every Firestore document ID strictly matches `^[a-zA-Z0-9_\-]+$` (1..128 chars)
@@ -42,12 +49,6 @@ export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'item'): strin
   return cleaned || `${fallbackPrefix}-${Date.now()}`;
 }
 
-const ADMIN_EMAIL = 'philipp.pollak855@gmail.com';
-
-function isAdminUser(user: User): boolean {
-  return (user.email ?? '').trim().toLowerCase() === ADMIN_EMAIL;
-}
-
 /**
  * Turns a raw Firebase / Firestore error (including JSON payloads from handleFirestoreError)
  * into a concise, understandable German explanation for the user.
@@ -57,7 +58,7 @@ export function formatCloudSyncError(err: unknown): string {
   const lower = raw.toLowerCase();
 
   if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
-    return 'Cloud-Zugriff abgelehnt – bitte kurz abmelden und neu mit Google anmelden.';
+    return 'Cloud-Zugriff abgelehnt – bitte Anmeldung oder Team-Berechtigung prüfen.';
   }
   if (lower.includes('quota') || lower.includes('resource-exhausted')) {
     return 'Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.';
@@ -164,6 +165,30 @@ function sanitizeMask(mask?: FingertipMaskRect): FingertipMaskRect | undefined {
   };
 }
 
+function mapDocToCaseItem(caseId: string, d: Record<string, unknown>, photos: FingerprintPhoto[]): CaseItem {
+  const statusVal = (d.status as CaseStatus) || 'neu';
+  const archiveSavedVal = typeof d.archiveSaved === 'boolean' ? d.archiveSaved : undefined;
+  return {
+    id: caseId,
+    ownerId: typeof d.ownerId === 'string' ? d.ownerId : undefined,
+    ownerCode: typeof d.ownerCode === 'string' && d.ownerCode ? d.ownerCode : undefined,
+    ownerName: typeof d.ownerName === 'string' && d.ownerName ? d.ownerName : undefined,
+    teamId: typeof d.teamId === 'string' && d.teamId ? d.teamId : undefined,
+    caseNumber: String(d.caseNumber || caseId),
+    firstName: String(d.firstName || ''),
+    lastName: String(d.lastName || 'Unbekannt'),
+    capturedAt: String(d.capturedAt || new Date().toISOString().slice(0, 10)),
+    status: statusVal,
+    photos,
+    usbSaved: typeof d.usbSaved === 'boolean' ? d.usbSaved : undefined,
+    archiveSaved: archiveSavedVal,
+    archived: statusVal === 'erledigt' && archiveSavedVal === true ? true : undefined,
+    handoverCompletedAt:
+      typeof d.handoverCompletedAt === 'string' ? d.handoverCompletedAt : undefined,
+    notes: typeof d.notes === 'string' ? d.notes : undefined,
+  };
+}
+
 /**
  * Uploads a field-captured case from AbdruckMobil directly to Firebase Firestore (24/7 cloud),
  * incrementally appending any newly captured fingers onto an existing case without losing
@@ -172,6 +197,7 @@ function sanitizeMask(mask?: FingertipMaskRect): FingertipMaskRect | undefined {
 export async function uploadFieldCaseToCloud(
   fieldCase: FieldCase,
   user: User,
+  teamContext?: TeamSyncContext,
 ): Promise<{ ok: boolean; caseId: string; uploadedPhotos: number; message: string }> {
   const caseDocId = sanitizeFirestoreId(fieldCase.caseId, 'case');
   const casePath = `cases/${caseDocId}`;
@@ -184,6 +210,7 @@ export async function uploadFieldCaseToCloud(
   const lastName = clampStr(fieldCase.lastName || 'Unbekannt', 80);
   const capturedAt = clampStr(fieldCase.createdAt.slice(0, 10), 20) || new Date().toISOString().slice(0, 10);
   const caseNumber = clampStr(fieldCase.caseId || caseDocId, 40);
+  const activeTeamId = teamContext?.teamId ? sanitizeFirestoreId(teamContext.teamId, 'team') : '';
 
   let existingCaseSnap;
   try {
@@ -193,21 +220,25 @@ export async function uploadFieldCaseToCloud(
   }
 
   // 1. Ensure parent case document exists first (required by Master Gate on photos subcollection).
-  // Initialize photoCount to 0 so the Office live listener waits until all photos are committed,
-  // then receives a fresh update once photoCount jumps to the actual uploaded count.
   if (!existingCaseSnap.exists()) {
+    const createPayload: Record<string, unknown> = {
+      ownerId: user.uid,
+      teamId: activeTeamId,
+      caseNumber,
+      firstName,
+      lastName,
+      capturedAt,
+      status: 'neu' as CaseStatus,
+      photoCount: 0,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (teamContext?.userCode) createPayload.ownerCode = clampStr(teamContext.userCode, 20);
+    if (teamContext?.displayName || user.displayName) {
+      createPayload.ownerName = clampStr(teamContext?.displayName || user.displayName || '', 80);
+    }
     try {
-      await setDoc(caseRef, {
-        ownerId: user.uid,
-        caseNumber,
-        firstName,
-        lastName,
-        capturedAt,
-        status: 'neu' as CaseStatus,
-        photoCount: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(caseRef, createPayload);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, casePath);
     }
@@ -220,7 +251,7 @@ export async function uploadFieldCaseToCloud(
     const photosSnap = await getDocs(
       query(
         collection(db, 'cases', caseDocId, 'photos'),
-        where('ownerId', '==', user.uid),
+        where('caseId', '==', caseDocId),
         limit(50),
       ),
     );
@@ -259,8 +290,7 @@ export async function uploadFieldCaseToCloud(
     }
   }
 
-  // 3. ALWAYS commit the final photoCount AFTER all photos are stored so Desktop's onSnapshot
-  // triggers reliably with every photo already readable in the subcollection.
+  // 3. Commit the final photoCount AFTER all photos are stored so Desktop's onSnapshot triggers cleanly.
   const currentStatus = (existingCaseSnap.data()?.status as CaseStatus | undefined) ?? 'neu';
   const prevPhotoCount =
     typeof existingCaseSnap.data()?.photoCount === 'number'
@@ -287,7 +317,9 @@ export async function uploadFieldCaseToCloud(
     uploadedPhotos,
     message:
       uploadedPhotos > 0
-        ? `Sicher in der Cloud gespeichert (${uploadedPhotos} neue ${uploadedPhotos === 1 ? 'Aufnahme' : 'Aufnahmen'}) – im Büro sofort verfügbar.`
+        ? activeTeamId
+          ? `Sicher im Team gespeichert (${uploadedPhotos} neue ${uploadedPhotos === 1 ? 'Aufnahme' : 'Aufnahmen'}) – für alle Teammitglieder sofort verfügbar.`
+          : `Sicher in Ihrer privaten Cloud gespeichert (${uploadedPhotos} neue ${uploadedPhotos === 1 ? 'Aufnahme' : 'Aufnahmen'}) – im Büro sofort verfügbar.`
         : 'Alle Aufnahmen sind bereits aktuell in der Cloud gespeichert.',
   };
 }
@@ -295,7 +327,11 @@ export async function uploadFieldCaseToCloud(
 /**
  * Persists a complete desktop CaseItem (newly created or imported on /buero) to Firestore.
  */
-export async function upsertDesktopCaseToCloud(caseItem: CaseItem, user: User): Promise<void> {
+export async function upsertDesktopCaseToCloud(
+  caseItem: CaseItem,
+  user: User,
+  teamContext?: TeamSyncContext,
+): Promise<void> {
   const caseDocId = sanitizeFirestoreId(caseItem.id || caseItem.caseNumber, 'case');
   const casePath = `cases/${caseDocId}`;
   const caseRef = doc(db, 'cases', caseDocId);
@@ -322,23 +358,29 @@ export async function upsertDesktopCaseToCloud(caseItem: CaseItem, user: User): 
   }
 
   if (!snap.exists()) {
+    const activeTeamId = teamContext?.teamId ? sanitizeFirestoreId(teamContext.teamId, 'team') : '';
+    const createPayload: Record<string, unknown> = {
+      ownerId: user.uid,
+      teamId: activeTeamId,
+      caseNumber: clampStr(caseItem.caseNumber || caseDocId, 40),
+      firstName: clampStr(caseItem.firstName, 80),
+      lastName: clampStr(caseItem.lastName || 'Unbekannt', 80),
+      capturedAt: clampStr(caseItem.capturedAt, 20) || new Date().toISOString().slice(0, 10),
+      ...baseFields,
+      createdAt: serverTimestamp(),
+    };
+    if (teamContext?.userCode) createPayload.ownerCode = clampStr(teamContext.userCode, 20);
+    if (teamContext?.displayName || user.displayName) {
+      createPayload.ownerName = clampStr(teamContext?.displayName || user.displayName || '', 80);
+    }
+
     try {
-      await setDoc(caseRef, {
-        ownerId: user.uid,
-        caseNumber: clampStr(caseItem.caseNumber || caseDocId, 40),
-        firstName: clampStr(caseItem.firstName, 80),
-        lastName: clampStr(caseItem.lastName || 'Unbekannt', 80),
-        capturedAt: clampStr(caseItem.capturedAt, 20) || new Date().toISOString().slice(0, 10),
-        ...baseFields,
-        createdAt: serverTimestamp(),
-      });
+      await setDoc(caseRef, createPayload);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, casePath);
     }
   }
 
-  // Upsert each photo's metadata FIRST so Firestore already holds the latest
-  // selectedForProcessing / template / fineTune values before the parent case doc updates.
   for (const photo of caseItem.photos) {
     await upsertPhotoToCloud(caseDocId, photo, user);
   }
@@ -414,11 +456,11 @@ export async function upsertPhotoToCloud(
 }
 
 export async function deleteCaseFromCloud(caseId: string, user: User): Promise<void> {
+  void user;
   const caseDocId = sanitizeFirestoreId(caseId, 'case');
   const casePath = `cases/${caseDocId}`;
   const caseRef = doc(db, 'cases', caseDocId);
 
-  // Check if the document exists in Cloud first (local demo cases might not exist in Firestore)
   try {
     const existingSnap = await getDoc(caseRef);
     if (!existingSnap.exists()) return;
@@ -428,13 +470,11 @@ export async function deleteCaseFromCloud(caseId: string, user: User): Promise<v
 
   const photosPath = `cases/${caseDocId}/photos`;
   try {
-    const photosQuery = isAdminUser(user)
-      ? query(collection(db, 'cases', caseDocId, 'photos'), limit(50))
-      : query(
-          collection(db, 'cases', caseDocId, 'photos'),
-          where('ownerId', '==', user.uid),
-          limit(50),
-        );
+    const photosQuery = query(
+      collection(db, 'cases', caseDocId, 'photos'),
+      where('caseId', '==', caseDocId),
+      limit(50),
+    );
     const photosSnap = await getDocs(photosQuery);
     for (const d of photosSnap.docs) {
       await deleteDoc(d.ref);
@@ -452,7 +492,7 @@ export async function deleteCaseFromCloud(caseId: string, user: User): Promise<v
 
 /**
  * Updates ONLY person name fields (firstName, lastName, updatedAt) on a cloud case,
- * matching firestore.rules Action 2 affectedKeys() contract.
+ * matching firestore.rules Action 3 affectedKeys() contract.
  */
 export async function renameCaseInCloud(
   caseId: string,
@@ -485,22 +525,71 @@ export async function renameCaseInCloud(
 }
 
 /**
+ * Attaches all personal cloud cases owned by `user` to `teamId` when the user creates or joins a team.
+ */
+export async function attachUserCasesToTeam(user: User, teamId: string): Promise<number> {
+  const cleanTeamId = sanitizeFirestoreId(teamId, 'team');
+  const q = query(collection(db, 'cases'), where('ownerId', '==', user.uid), limit(50));
+  const snap = await getDocs(q);
+  let updated = 0;
+  for (const d of snap.docs) {
+    const currentTeamId = typeof d.data().teamId === 'string' ? (d.data().teamId as string) : '';
+    if (currentTeamId === cleanTeamId) continue;
+    try {
+      await updateDoc(d.ref, {
+        teamId: cleanTeamId,
+        updatedAt: serverTimestamp(),
+      });
+      updated++;
+    } catch {
+      // Skip any doc that failed transiently
+    }
+  }
+  return updated;
+}
+
+/**
+ * Detaches all cloud cases owned by `user` from `teamId` back to private (`teamId: ''`)
+ * when leaving or dissolving a team.
+ */
+export async function detachUserCasesFromTeam(user: User, teamId?: string): Promise<number> {
+  const q = query(collection(db, 'cases'), where('ownerId', '==', user.uid), limit(50));
+  const snap = await getDocs(q);
+  let updated = 0;
+  for (const d of snap.docs) {
+    const currentTeamId = typeof d.data().teamId === 'string' ? (d.data().teamId as string) : '';
+    if (!currentTeamId) continue;
+    if (teamId && currentTeamId !== teamId) continue;
+    try {
+      await updateDoc(d.ref, {
+        teamId: '',
+        updatedAt: serverTimestamp(),
+      });
+      updated++;
+    } catch {
+      // Skip any doc that failed transiently
+    }
+  }
+  return updated;
+}
+
+/**
  * Fetches all photos belonging to one cloud case (bounded query).
+ * Uses `where('caseId', '==', caseDocId)` so teammates can load colleagues' photos cleanly.
  */
 export async function fetchCloudCasePhotos(
   caseId: string,
-  user: User,
+  user?: User,
 ): Promise<FingerprintPhoto[]> {
+  void user;
   const caseDocId = sanitizeFirestoreId(caseId, 'case');
   const photosPath = `cases/${caseDocId}/photos`;
   try {
-    const photosQuery = isAdminUser(user)
-      ? query(collection(db, 'cases', caseDocId, 'photos'), limit(30))
-      : query(
-          collection(db, 'cases', caseDocId, 'photos'),
-          where('ownerId', '==', user.uid),
-          limit(30),
-        );
+    const photosQuery = query(
+      collection(db, 'cases', caseDocId, 'photos'),
+      where('caseId', '==', caseDocId),
+      limit(30),
+    );
     const snap = await getDocs(photosQuery);
     const photos: FingerprintPhoto[] = [];
     snap.forEach((docSnap) => {
@@ -528,106 +617,104 @@ export async function fetchCloudCasePhotos(
 
 /**
  * One-shot Cloud refresh for manual "Prüfen" button in the Office app.
+ * Strictly loads ONLY own cases, plus team cases if the user is an active team member.
  */
-export async function fetchCloudCasesOnce(user: User): Promise<CaseItem[]> {
+export async function fetchCloudCasesOnce(
+  user: User,
+  activeTeamId?: string,
+): Promise<CaseItem[]> {
   const casesPath = 'cases';
   try {
-    const casesQuery = isAdminUser(user)
-      ? query(collection(db, casesPath), limit(50))
-      : query(collection(db, casesPath), where('ownerId', '==', user.uid), limit(50));
-    const snapshot = await getDocs(casesQuery);
-    const results: CaseItem[] = [];
-    for (const docSnap of snapshot.docs) {
-      const d = docSnap.data();
-      const caseId = docSnap.id;
-      const photos = await fetchCloudCasePhotos(caseId, user);
-      if (photos.length === 0) continue;
+    const ownSnap = await getDocs(
+      query(collection(db, casesPath), where('ownerId', '==', user.uid), limit(50)),
+    );
 
-      const statusVal = (d.status as CaseStatus) || 'neu';
-      const archiveSavedVal = typeof d.archiveSaved === 'boolean' ? d.archiveSaved : undefined;
-      results.push({
-        id: caseId,
-        caseNumber: String(d.caseNumber || caseId),
-        firstName: String(d.firstName || ''),
-        lastName: String(d.lastName || 'Unbekannt'),
-        capturedAt: String(d.capturedAt || new Date().toISOString().slice(0, 10)),
-        status: statusVal,
-        photos,
-        usbSaved: typeof d.usbSaved === 'boolean' ? d.usbSaved : undefined,
-        archiveSaved: archiveSavedVal,
-        archived: statusVal === 'erledigt' && archiveSavedVal === true ? true : undefined,
-        handoverCompletedAt:
-          typeof d.handoverCompletedAt === 'string' ? d.handoverCompletedAt : undefined,
-        notes: typeof d.notes === 'string' ? d.notes : undefined,
-      });
+    const ownCases: CaseItem[] = [];
+    for (const docSnap of ownSnap.docs) {
+      const photos = await fetchCloudCasePhotos(docSnap.id, user);
+      if (photos.length === 0) continue;
+      ownCases.push(mapDocToCaseItem(docSnap.id, docSnap.data() as Record<string, unknown>, photos));
     }
-    return results;
+
+    const teamCases: CaseItem[] = [];
+    if (activeTeamId) {
+      try {
+        const teamSnap = await getDocs(
+          query(collection(db, casesPath), where('teamId', '==', activeTeamId), limit(50)),
+        );
+        const ownIdSet = new Set(ownCases.map((c) => c.id));
+        for (const docSnap of teamSnap.docs) {
+          if (ownIdSet.has(docSnap.id)) continue;
+          const photos = await fetchCloudCasePhotos(docSnap.id, user);
+          if (photos.length === 0) continue;
+          teamCases.push(mapDocToCaseItem(docSnap.id, docSnap.data() as Record<string, unknown>, photos));
+        }
+      } catch (teamErr) {
+        console.warn('[CloudSync] Team-Fälle konnten nicht geladen werden:', teamErr);
+      }
+    }
+
+    return mergeOwnedAndTeamCases(ownCases, teamCases);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, casesPath);
   }
 }
 
 /**
- * Live-subscribes to the signed-in user's cloud cases (or all team cases for Admin, bounded to 50)
- * and fetches subcollection photos only when a case appears or its photoCount changes.
+ * Live-subscribes to the signed-in user's own cloud cases AND (if in a team) all team cases.
+ * Strictly isolated: without a team, ONLY `ownerId == user.uid` is queried.
  */
 export function subscribeCloudCases(
   user: User,
   onCasesUpdate: (cloudCases: CaseItem[]) => void,
   onSyncError?: (err: Error) => void,
+  activeTeamId?: string,
 ): Unsubscribe {
   const casesPath = 'cases';
-  const q = isAdminUser(user)
-    ? query(collection(db, casesPath), limit(50))
-    : query(
-        collection(db, casesPath),
-        where('ownerId', '==', user.uid),
-        limit(50),
-      );
-
-  // Cache hydrated photos per caseId+photoCount to keep Firestore reads minimal
   const photoCache = new Map<string, { count: number; photos: FingerprintPhoto[] }>();
+  let latestOwnCases: CaseItem[] = [];
+  let latestTeamCases: CaseItem[] = [];
 
-  return onSnapshot(
-    q,
+  const emitMerged = () => {
+    onCasesUpdate(mergeOwnedAndTeamCases(latestOwnCases, latestTeamCases));
+  };
+
+  const hydrateSnapshot = async (
+    docs: { id: string; data: () => Record<string, unknown> }[],
+  ): Promise<CaseItem[]> => {
+    const results: CaseItem[] = [];
+    for (const docSnap of docs) {
+      const d = docSnap.data();
+      const caseId = docSnap.id;
+      const expectedCount = typeof d.photoCount === 'number' ? d.photoCount : 0;
+      const cached = photoCache.get(caseId);
+
+      let photos: FingerprintPhoto[];
+      if (cached && cached.count === expectedCount && (expectedCount === 0 || cached.photos.length > 0)) {
+        photos = cached.photos;
+      } else {
+        photos = await fetchCloudCasePhotos(caseId, user);
+        photoCache.set(caseId, { count: expectedCount, photos });
+      }
+
+      if (photos.length === 0) continue;
+      results.push(mapDocToCaseItem(caseId, d, photos));
+    }
+    return results;
+  };
+
+  const ownQuery = query(
+    collection(db, casesPath),
+    where('ownerId', '==', user.uid),
+    limit(50),
+  );
+
+  const unsubOwn = onSnapshot(
+    ownQuery,
     async (snapshot) => {
       try {
-        const results: CaseItem[] = [];
-        for (const docSnap of snapshot.docs) {
-          const d = docSnap.data();
-          const caseId = docSnap.id;
-          const expectedCount = typeof d.photoCount === 'number' ? d.photoCount : 0;
-          const cached = photoCache.get(caseId);
-
-          let photos: FingerprintPhoto[];
-          if (cached && cached.count === expectedCount && (expectedCount === 0 || cached.photos.length > 0)) {
-            photos = cached.photos;
-          } else {
-            photos = await fetchCloudCasePhotos(caseId, user);
-            photoCache.set(caseId, { count: expectedCount, photos });
-          }
-
-          if (photos.length === 0) continue;
-
-          const statusVal = (d.status as CaseStatus) || 'neu';
-          const archiveSavedVal = typeof d.archiveSaved === 'boolean' ? d.archiveSaved : undefined;
-          results.push({
-            id: caseId,
-            caseNumber: String(d.caseNumber || caseId),
-            firstName: String(d.firstName || ''),
-            lastName: String(d.lastName || 'Unbekannt'),
-            capturedAt: String(d.capturedAt || new Date().toISOString().slice(0, 10)),
-            status: statusVal,
-            photos,
-            usbSaved: typeof d.usbSaved === 'boolean' ? d.usbSaved : undefined,
-            archiveSaved: archiveSavedVal,
-            archived: statusVal === 'erledigt' && archiveSavedVal === true ? true : undefined,
-            handoverCompletedAt:
-              typeof d.handoverCompletedAt === 'string' ? d.handoverCompletedAt : undefined,
-            notes: typeof d.notes === 'string' ? d.notes : undefined,
-          });
-        }
-        onCasesUpdate(results);
+        latestOwnCases = await hydrateSnapshot(snapshot.docs);
+        emitMerged();
       } catch (err) {
         onSyncError?.(err instanceof Error ? err : new Error(String(err)));
       }
@@ -640,9 +727,44 @@ export function subscribeCloudCases(
       }
     },
   );
+
+  let unsubTeam: Unsubscribe | null = null;
+  if (activeTeamId) {
+    const teamQuery = query(
+      collection(db, casesPath),
+      where('teamId', '==', activeTeamId),
+      limit(50),
+    );
+    unsubTeam = onSnapshot(
+      teamQuery,
+      async (snapshot) => {
+        try {
+          latestTeamCases = await hydrateSnapshot(snapshot.docs);
+          emitMerged();
+        } catch (err) {
+          onSyncError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      },
+      (error) => {
+        // If membership was just revoked, team query cleanly clears team cases instead of crashing own view
+        const msg = String(error?.message ?? '').toLowerCase();
+        if (msg.includes('permission') || msg.includes('insufficient')) {
+          latestTeamCases = [];
+          emitMerged();
+          return;
+        }
+        onSyncError?.(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  }
+
+  return () => {
+    unsubOwn();
+    unsubTeam?.();
+  };
 }
 
-const GLOBAL_SETTINGS_DOC_ID = 'office';
+const TEAM_SETTINGS_DOC_ID = 'office';
 const MAX_CLOUD_ATTACHMENT_DATA_URL_LEN = 740000;
 const MAX_CLOUD_ATTACHMENT_BYTES = 580000;
 
@@ -653,54 +775,71 @@ function sanitizeAttachmentDocId(rawId: string): string {
   return cleaned || `att_${Date.now()}`;
 }
 
+function mergeTemplateInstructions(
+  ti: Record<string, string> | undefined,
+  fallback: AdminSettings['templateInstructions'],
+): AdminSettings['templateInstructions'] {
+  return {
+    'classic-white': ti?.['classic-white'] ?? fallback['classic-white'],
+    'engraving-transparent': ti?.['engraving-transparent'] ?? fallback['engraving-transparent'],
+    'ink-handprint': ti?.['ink-handprint'] ?? fallback['ink-handprint'],
+    'memorial-card': ti?.['memorial-card'] ?? fallback['memorial-card'],
+  };
+}
+
+async function readAttachmentsFromCollection(
+  colRef: ReturnType<typeof collection>,
+): Promise<StandardAttachment[] | null> {
+  try {
+    const attSnap = await getDocs(query(colRef, limit(30)));
+    if (attSnap.empty) return [];
+    return attSnap.docs
+      .map((docSnap) => {
+        const ad = docSnap.data();
+        if (typeof ad.name !== 'string' || typeof ad.dataUrl !== 'string') return null;
+        return {
+          id: docSnap.id,
+          name: ad.name,
+          description: typeof ad.description === 'string' ? ad.description : '',
+          enabledByDefault: Boolean(ad.enabledByDefault),
+          mimeType: typeof ad.mimeType === 'string' ? ad.mimeType : 'application/octet-stream',
+          dataUrl: ad.dataUrl,
+          sizeBytes: typeof ad.sizeBytes === 'number' ? ad.sizeBytes : ad.dataUrl.length,
+        } satisfies StandardAttachment;
+      })
+      .filter((x): x is StandardAttachment => x !== null)
+      .sort((a, b) => a.name.localeCompare(b.name, 'de'));
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Loads globally synchronized office settings (Begleitdokumente + Archivpfad + Vorlagen)
- * from `/globalSettings/office` & `/globalSettings/office/attachments`.
- * Falls back to legacy `/userSettings/{uid}` on first migration if global doc does not exist yet.
+ * Loads isolated office settings:
+ * - When in a team: `/teams/{teamId}/settings/office` (+ `/attachments`)
+ * - When solo: strictly private `/userSettings/{uid}` (+ `/attachments`)
  */
 export async function loadCloudUserSettings(
   user: User,
   fallbackSettings: AdminSettings,
+  activeTeamId?: string,
 ): Promise<AdminSettings> {
-  const globalPath = `globalSettings/${GLOBAL_SETTINGS_DOC_ID}`;
+  const settingsRef = activeTeamId
+    ? doc(db, 'teams', activeTeamId, 'settings', TEAM_SETTINGS_DOC_ID)
+    : doc(db, 'userSettings', user.uid);
+  const attachmentsCol = activeTeamId
+    ? collection(db, 'teams', activeTeamId, 'settings', TEAM_SETTINGS_DOC_ID, 'attachments')
+    : collection(db, 'userSettings', user.uid, 'attachments');
+  const targetPath = activeTeamId
+    ? `teams/${activeTeamId}/settings/${TEAM_SETTINGS_DOC_ID}`
+    : `userSettings/${user.uid}`;
+
   try {
-    const globalRef = doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID);
-    const globalSnap = await getDoc(globalRef);
-
-    if (globalSnap.exists()) {
-      const d = globalSnap.data();
+    const snap = await getDoc(settingsRef);
+    if (snap.exists()) {
+      const d = snap.data();
       const ti = d.templateInstructions as Record<string, string> | undefined;
-
-      let cloudAttachments: StandardAttachment[] | null = null;
-      try {
-        const attSnap = await getDocs(
-          query(collection(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments'), limit(30)),
-        );
-        if (!attSnap.empty) {
-          cloudAttachments = attSnap.docs
-            .map((docSnap) => {
-              const ad = docSnap.data();
-              if (typeof ad.name !== 'string' || typeof ad.dataUrl !== 'string') return null;
-              return {
-                id: docSnap.id,
-                name: ad.name,
-                description: typeof ad.description === 'string' ? ad.description : '',
-                enabledByDefault: Boolean(ad.enabledByDefault),
-                mimeType: typeof ad.mimeType === 'string' ? ad.mimeType : 'application/octet-stream',
-                dataUrl: ad.dataUrl,
-                sizeBytes: typeof ad.sizeBytes === 'number' ? ad.sizeBytes : ad.dataUrl.length,
-              } satisfies StandardAttachment;
-            })
-            .filter((x): x is StandardAttachment => x !== null)
-            .sort((a, b) => a.name.localeCompare(b.name, 'de'));
-        } else {
-          // Empty collection on an already-initialized global doc means global attachments were explicitly cleared
-          cloudAttachments = [];
-        }
-      } catch {
-        cloudAttachments = null;
-      }
-
+      const cloudAttachments = await readAttachmentsFromCollection(attachmentsCol);
       return {
         ...fallbackSettings,
         archiveBasePath:
@@ -717,77 +856,93 @@ export async function loadCloudUserSettings(
             : fallbackSettings.usbFolderPrefix,
         standardAttachments:
           cloudAttachments !== null ? cloudAttachments : fallbackSettings.standardAttachments,
-        templateInstructions: {
-          'classic-white':
-            ti?.['classic-white'] ?? fallbackSettings.templateInstructions['classic-white'],
-          'engraving-transparent':
-            ti?.['engraving-transparent'] ??
-            fallbackSettings.templateInstructions['engraving-transparent'],
-          'memorial-card':
-            ti?.['memorial-card'] ?? fallbackSettings.templateInstructions['memorial-card'],
-        },
+        templateInstructions: mergeTemplateInstructions(ti, fallbackSettings.templateInstructions),
       };
     }
 
-    // One-time fallback to legacy per-user settings if global doc has not been initialized yet
-    const legacySnap = await getDoc(doc(db, 'userSettings', user.uid));
-    if (!legacySnap.exists()) return fallbackSettings;
-    const d = legacySnap.data();
-    const ti = d.templateInstructions as Record<string, string> | undefined;
-    return {
-      ...fallbackSettings,
-      archivePathSyntax:
-        typeof d.archivePathSyntax === 'string' && d.archivePathSyntax.trim()
-          ? d.archivePathSyntax
-          : fallbackSettings.archivePathSyntax,
-      usbFolderPrefix:
-        typeof d.usbFolderPrefix === 'string' && d.usbFolderPrefix.trim()
-          ? d.usbFolderPrefix
-          : fallbackSettings.usbFolderPrefix,
-      templateInstructions: {
-        'classic-white':
-          ti?.['classic-white'] ?? fallbackSettings.templateInstructions['classic-white'],
-        'engraving-transparent':
-          ti?.['engraving-transparent'] ??
-          fallbackSettings.templateInstructions['engraving-transparent'],
-        'memorial-card':
-          ti?.['memorial-card'] ?? fallbackSettings.templateInstructions['memorial-card'],
-      },
-    };
+    // If team settings don't exist yet, fall back cleanly to the user's own private settings
+    if (activeTeamId) {
+      const ownSnap = await getDoc(doc(db, 'userSettings', user.uid));
+      if (ownSnap.exists()) {
+        const d = ownSnap.data();
+        const ti = d.templateInstructions as Record<string, string> | undefined;
+        const ownAtts = await readAttachmentsFromCollection(
+          collection(db, 'userSettings', user.uid, 'attachments'),
+        );
+        return {
+          ...fallbackSettings,
+          archiveBasePath:
+            typeof d.archiveBasePath === 'string'
+              ? d.archiveBasePath
+              : fallbackSettings.archiveBasePath ?? '',
+          archivePathSyntax:
+            typeof d.archivePathSyntax === 'string' && d.archivePathSyntax.trim()
+              ? d.archivePathSyntax
+              : fallbackSettings.archivePathSyntax,
+          usbFolderPrefix:
+            typeof d.usbFolderPrefix === 'string' && d.usbFolderPrefix.trim()
+              ? d.usbFolderPrefix
+              : fallbackSettings.usbFolderPrefix,
+          standardAttachments: ownAtts !== null ? ownAtts : fallbackSettings.standardAttachments,
+          templateInstructions: mergeTemplateInstructions(ti, fallbackSettings.templateInstructions),
+        };
+      }
+    }
+
+    return fallbackSettings;
   } catch (error) {
-    handleFirestoreError(error, OperationType.GET, globalPath);
+    handleFirestoreError(error, OperationType.GET, targetPath);
   }
 }
 
 export async function saveCloudUserSettings(
   settings: AdminSettings,
   user: User,
+  activeTeamId?: string,
 ): Promise<void> {
-  const globalPath = `globalSettings/${GLOBAL_SETTINGS_DOC_ID}`;
-  const ref = doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID);
-  const payload = {
+  const isTeam = Boolean(activeTeamId);
+  const settingsRef = isTeam
+    ? doc(db, 'teams', activeTeamId!, 'settings', TEAM_SETTINGS_DOC_ID)
+    : doc(db, 'userSettings', user.uid);
+  const attachmentsCol = isTeam
+    ? collection(db, 'teams', activeTeamId!, 'settings', TEAM_SETTINGS_DOC_ID, 'attachments')
+    : collection(db, 'userSettings', user.uid, 'attachments');
+  const targetPath = isTeam
+    ? `teams/${activeTeamId}/settings/${TEAM_SETTINGS_DOC_ID}`
+    : `userSettings/${user.uid}`;
+
+  const instructionsPayload = {
+    'classic-white': clampStr(settings.templateInstructions['classic-white'], 1000),
+    'engraving-transparent': clampStr(settings.templateInstructions['engraving-transparent'], 1000),
+    'ink-handprint': clampStr(settings.templateInstructions['ink-handprint'], 1000),
+    'memorial-card': clampStr(settings.templateInstructions['memorial-card'], 1000),
+  };
+
+  const basePayload = {
     archiveBasePath: clampStr((settings.archiveBasePath || '').trim(), 260),
     archivePathSyntax: clampStr(settings.archivePathSyntax || '{JAHR}/{NACHNAME}_{VORNAME}_{DATUM}', 160),
     usbFolderPrefix: clampStr(settings.usbFolderPrefix || 'Fingerabdruck', 80),
-    templateInstructions: {
-      'classic-white': clampStr(settings.templateInstructions['classic-white'], 1000),
-      'engraving-transparent': clampStr(settings.templateInstructions['engraving-transparent'], 1000),
-      'memorial-card': clampStr(settings.templateInstructions['memorial-card'], 1000),
-    },
-    updatedBy: user.uid,
+    templateInstructions: instructionsPayload,
     updatedAt: serverTimestamp(),
   };
 
   try {
-    const existing = await getDoc(ref);
-    if (existing.exists()) {
-      await updateDoc(ref, payload);
+    const existing = await getDoc(settingsRef);
+    if (isTeam) {
+      const teamPayload = { ...basePayload, updatedBy: user.uid };
+      if (existing.exists()) {
+        await updateDoc(settingsRef, teamPayload);
+      } else {
+        await setDoc(settingsRef, teamPayload);
+      }
     } else {
-      await setDoc(ref, payload);
+      if (existing.exists()) {
+        await updateDoc(settingsRef, basePayload);
+      } else {
+        await setDoc(settingsRef, { ...basePayload, ownerId: user.uid });
+      }
     }
 
-    // Synchronize global Begleitdokumente subcollection (within Firestore per-doc size cap)
-    const attachmentsCol = collection(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments');
     const existingAttSnap = await getDocs(query(attachmentsCol, limit(40)));
     const existingIds = new Set(existingAttSnap.docs.map((d) => d.id));
     const desiredIds = new Set<string>();
@@ -798,7 +953,9 @@ export async function saveCloudUserSettings(
       }
       const docId = sanitizeAttachmentDocId(att.id);
       desiredIds.add(docId);
-      const attRef = doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments', docId);
+      const attRef = isTeam
+        ? doc(db, 'teams', activeTeamId!, 'settings', TEAM_SETTINGS_DOC_ID, 'attachments', docId)
+        : doc(db, 'userSettings', user.uid, 'attachments', docId);
       const safeSize = Math.min(
         MAX_CLOUD_ATTACHMENT_BYTES,
         Math.max(0, Math.round(att.sizeBytes || 0)),
@@ -822,10 +979,13 @@ export async function saveCloudUserSettings(
 
     for (const staleId of existingIds) {
       if (!desiredIds.has(staleId)) {
-        await deleteDoc(doc(db, 'globalSettings', GLOBAL_SETTINGS_DOC_ID, 'attachments', staleId));
+        const staleRef = isTeam
+          ? doc(db, 'teams', activeTeamId!, 'settings', TEAM_SETTINGS_DOC_ID, 'attachments', staleId)
+          : doc(db, 'userSettings', user.uid, 'attachments', staleId);
+        await deleteDoc(staleRef);
       }
     }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, globalPath);
+    handleFirestoreError(error, OperationType.WRITE, targetPath);
   }
 }

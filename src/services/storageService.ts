@@ -13,6 +13,7 @@ import {
   sanitizePathSegment,
 } from '../utils/caseLogic';
 import { getPhotoSelectedTemplates } from '../utils/templateSelection';
+import { buildUserScopedStorageKey } from '../utils/teamLogic';
 import { buildAuthHeaders } from './authTokenStore';
 
 /**
@@ -125,19 +126,24 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
   }
 }
 
-export async function loadPersistedCases(): Promise<CaseItem[] | null> {
-  return idbGet<CaseItem[]>(KEY_CASES);
+export async function loadPersistedCases(scopeUid?: string | null): Promise<CaseItem[] | null> {
+  return idbGet<CaseItem[]>(buildUserScopedStorageKey(KEY_CASES, scopeUid));
 }
 
-export async function savePersistedCases(cases: CaseItem[]): Promise<void> {
-  await idbSet(KEY_CASES, cases);
+export async function savePersistedCases(
+  cases: CaseItem[],
+  scopeUid?: string | null,
+): Promise<void> {
+  await idbSet(buildUserScopedStorageKey(KEY_CASES, scopeUid), cases);
 }
 
-export async function loadDeletedCaseIds(): Promise<string[]> {
-  const fromDb = await idbGet<string[]>(KEY_DELETED_IDS);
+export async function loadDeletedCaseIds(scopeUid?: string | null): Promise<string[]> {
+  const dbKey = buildUserScopedStorageKey(KEY_DELETED_IDS, scopeUid);
+  const lsKey = buildUserScopedStorageKey(LS_DELETED_IDS_BACKUP, scopeUid);
+  const fromDb = await idbGet<string[]>(dbKey);
   let fromLs: string[] = [];
   try {
-    const raw = localStorage.getItem(LS_DELETED_IDS_BACKUP);
+    const raw = localStorage.getItem(lsKey);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) fromLs = parsed.filter((x): x is string => typeof x === 'string');
@@ -149,21 +155,30 @@ export async function loadDeletedCaseIds(): Promise<string[]> {
   return Array.from(merged);
 }
 
-export async function saveDeletedCaseIds(ids: string[]): Promise<void> {
+export async function saveDeletedCaseIds(
+  ids: string[],
+  scopeUid?: string | null,
+): Promise<void> {
+  const dbKey = buildUserScopedStorageKey(KEY_DELETED_IDS, scopeUid);
+  const lsKey = buildUserScopedStorageKey(LS_DELETED_IDS_BACKUP, scopeUid);
   const unique = Array.from(new Set(ids.filter(Boolean))).slice(-500);
   try {
-    localStorage.setItem(LS_DELETED_IDS_BACKUP, JSON.stringify(unique));
+    localStorage.setItem(lsKey, JSON.stringify(unique));
   } catch {
     // ignore
   }
-  await idbSet(KEY_DELETED_IDS, unique);
+  await idbSet(dbKey, unique);
 }
 
-export async function loadPersistedAdminSettings(): Promise<AdminSettings | null> {
-  const fromDb = await idbGet<AdminSettings>(KEY_SETTINGS);
+export async function loadPersistedAdminSettings(
+  scopeUid?: string | null,
+): Promise<AdminSettings | null> {
+  const dbKey = buildUserScopedStorageKey(KEY_SETTINGS, scopeUid);
+  const lsKey = buildUserScopedStorageKey(LS_SETTINGS_BACKUP, scopeUid);
+  const fromDb = await idbGet<AdminSettings>(dbKey);
   if (fromDb) return fromDb;
   try {
-    const raw = localStorage.getItem(LS_SETTINGS_BACKUP);
+    const raw = localStorage.getItem(lsKey);
     if (raw) return JSON.parse(raw) as AdminSettings;
   } catch {
     // ignore
@@ -171,10 +186,15 @@ export async function loadPersistedAdminSettings(): Promise<AdminSettings | null
   return null;
 }
 
-export async function savePersistedAdminSettings(settings: AdminSettings): Promise<void> {
-  await idbSet(KEY_SETTINGS, settings);
+export async function savePersistedAdminSettings(
+  settings: AdminSettings,
+  scopeUid?: string | null,
+): Promise<void> {
+  const dbKey = buildUserScopedStorageKey(KEY_SETTINGS, scopeUid);
+  const lsKey = buildUserScopedStorageKey(LS_SETTINGS_BACKUP, scopeUid);
+  await idbSet(dbKey, settings);
   try {
-    localStorage.setItem(LS_SETTINGS_BACKUP, JSON.stringify(settings));
+    localStorage.setItem(lsKey, JSON.stringify(settings));
   } catch {
     // ignore quota error when large PDF attachments are stored in IndexedDB
   }
@@ -252,6 +272,7 @@ export function collectCaseExportFiles(
       !hasExplicitMulti || chosenTemplates.includes('classic-white');
     const includeEngraving =
       !hasExplicitMulti || chosenTemplates.includes('engraving-transparent');
+    const includeInk = chosenTemplates.includes('ink-handprint');
     const includeCard = chosenTemplates.includes('memorial-card');
 
     if (photo.exportJpgDataUrl && includeClassic) {
@@ -296,6 +317,22 @@ export function collectCaseExportFiles(
         ),
         dataUrl: photo.exportSvgDataUrl,
         description: `Verlustfreie Vektor-Datei (SVG) für Lasergravur, Goldschmied & Großdruck – ${photo.label}`,
+      });
+    }
+
+    if (photo.exportInkJpgDataUrl && includeInk) {
+      allFinished.push({
+        id: `${photo.id}::ink-handprint`,
+        photoId: photo.id,
+        photoLabel: photo.label,
+        templateId: 'ink-handprint',
+        templateTitle: 'Tintenabdruck (Handabnahme)',
+        filename: ensureUniqueFilename(
+          `${safeBase}_${fingerSeg}_Tintenabdruck.jpg`,
+          usedFinishedNames,
+        ),
+        dataUrl: photo.exportInkJpgDataUrl,
+        description: `Realistischer Tintenabdruck auf neutralem Grund (${photo.label})`,
       });
     }
 

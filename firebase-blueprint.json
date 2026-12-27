@@ -1,8 +1,285 @@
 {
   "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile containing the user's unique human-friendly ID (userCode), private email (PII), and current team membership pointer.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID (immutable, equals document ID).",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userCode": {
+          "type": "string",
+          "description": "Permanent unique human-friendly User ID in format AT-XXXX-XXXX.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown inside the user's team.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "description": "Private user email address (PII, readable only by owner).",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "teamId": {
+          "type": "string",
+          "description": "Active team ID, or empty string when working solo.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "teamRole": {
+          "type": "string",
+          "description": "Role inside the active team.",
+          "enum": ["none", "leader", "member"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every mutation."
+        }
+      },
+      "required": [
+        "uid",
+        "userCode",
+        "displayName",
+        "email",
+        "teamId",
+        "teamRole",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Non-PII lookup record keyed strictly by exact userCode (get-only, list forbidden) so Team Leaders can verify a colleague's name before sending an ID invite.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user owning this userCode.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userCode": {
+          "type": "string",
+          "description": "Exact unique userCode matching the document ID.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Non-PII display label for team invite confirmation.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on name update."
+        }
+      },
+      "required": ["uid", "userCode", "displayName", "createdAt", "updatedAt"]
+    },
+    "Team": {
+      "title": "Team",
+      "description": "Funeral-home team workspace managed by a designated Team Leader.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Human-readable team name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "leaderUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the current Team Leader.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "leaderCode": {
+          "type": "string",
+          "description": "Unique User ID (AT-XXXX-XXXX) of the current Team Leader.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "leaderName": {
+          "type": "string",
+          "description": "Display name of the current Team Leader.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on every team update."
+        }
+      },
+      "required": ["name", "leaderUid", "leaderCode", "leaderName", "createdAt", "updatedAt"]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Active team member document inside /teams/{teamId}/members/{memberUid}. Existence is the authoritative Master Gate for all team data.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID matching memberUid path variable.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userCode": {
+          "type": "string",
+          "description": "Unique User ID (AT-XXXX-XXXX) of this team member.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Member display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "description": "Team role.",
+          "enum": ["leader", "member"]
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set when joining (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on role change."
+        }
+      },
+      "required": ["uid", "userCode", "displayName", "role", "joinedAt", "updatedAt"]
+    },
+    "TeamInvite": {
+      "title": "TeamInvite",
+      "description": "Leader-issued invitation addressed to a user by unique User-ID. Deterministic ID `${teamId}__${targetUid}` allows atomic membership verification.",
+      "type": "object",
+      "properties": {
+        "teamId": {
+          "type": "string",
+          "description": "Target team document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamName": {
+          "type": "string",
+          "description": "Snapshot of team name shown to invitee.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "invitedByUid": {
+          "type": "string",
+          "description": "Team Leader UID who sent the invite.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "invitedByName": {
+          "type": "string",
+          "description": "Display name of the inviting Team Leader.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "invitedByCode": {
+          "type": "string",
+          "description": "User ID of the inviting Team Leader.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "targetUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the invited user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetCode": {
+          "type": "string",
+          "description": "Unique User ID of the invited user.",
+          "minLength": 12,
+          "maxLength": 12,
+          "pattern": "^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$"
+        },
+        "targetName": {
+          "type": "string",
+          "description": "Display name of the invited user.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "description": "Invitation lifecycle status.",
+          "enum": ["pending", "accepted", "declined", "cancelled"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set at creation (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on status change."
+        }
+      },
+      "required": [
+        "teamId",
+        "teamName",
+        "invitedByUid",
+        "invitedByName",
+        "invitedByCode",
+        "targetUid",
+        "targetCode",
+        "targetName",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "CaseRecord": {
       "title": "CaseRecord",
-      "description": "Compact metadata record for a funeral-home fingerprint case synchronized between AbdruckMobil and AbdruckAtelier.",
+      "description": "Compact metadata record for a funeral-home fingerprint case scoped strictly to ownerId (and optionally teamId for active team members).",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -11,6 +288,24 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "teamId": {
+          "type": "string",
+          "description": "Optional team ID when shared with the owner's active team (empty string when private).",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "ownerCode": {
+          "type": "string",
+          "description": "Optional User-ID of the staff member who captured the case.",
+          "minLength": 0,
+          "maxLength": 20
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Optional display name of the staff member who captured the case.",
+          "minLength": 0,
+          "maxLength": 80
         },
         "caseNumber": {
           "type": "string",
@@ -93,7 +388,7 @@
       "properties": {
         "ownerId": {
           "type": "string",
-          "description": "Firebase Auth UID of the owning staff member.",
+          "description": "Firebase Auth UID of the staff member who uploaded the photo.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -135,7 +430,7 @@
         "templateId": {
           "type": "string",
           "description": "Selected output style template.",
-          "enum": ["classic-white", "engraving-transparent", "memorial-card"]
+          "enum": ["classic-white", "engraving-transparent", "ink-handprint", "memorial-card"]
         },
         "processedMode": {
           "type": "string",
@@ -184,7 +479,7 @@
     },
     "UserOfficeSettings": {
       "title": "UserOfficeSettings",
-      "description": "Synchronized office workflow preferences per authenticated user.",
+      "description": "Private office workflow preferences (archive path, folder syntax, template instructions) strictly isolated to a single user.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -193,6 +488,12 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "archiveBasePath": {
+          "type": "string",
+          "description": "Optional archive base folder path.",
+          "minLength": 0,
+          "maxLength": 260
         },
         "archivePathSyntax": {
           "type": "string",
@@ -224,14 +525,14 @@
         "updatedAt"
       ]
     },
-    "GlobalOfficeSettings": {
-      "title": "GlobalOfficeSettings",
-      "description": "Shared global office settings (company archive base path, archive folder syntax, and template instructions) synchronized across all workstations.",
+    "TeamOfficeSettings": {
+      "title": "TeamOfficeSettings",
+      "description": "Shared office settings (archive path, folder syntax, template instructions) scoped strictly to active members of a team.",
       "type": "object",
       "properties": {
         "archiveBasePath": {
           "type": "string",
-          "description": "Global company archive root folder path (e.g. Z:\\Firmenarchiv\\Fingerabdruecke).",
+          "description": "Team company archive root folder path.",
           "minLength": 0,
           "maxLength": 260
         },
@@ -243,7 +544,7 @@
         },
         "usbFolderPrefix": {
           "type": "string",
-          "description": "Legacy prefix retained for compatibility.",
+          "description": "Prefix for USB stick export folders.",
           "minLength": 1,
           "maxLength": 80
         },
@@ -253,7 +554,7 @@
         },
         "updatedBy": {
           "type": "string",
-          "description": "Firebase Auth UID of the last staff member who updated global settings.",
+          "description": "Firebase Auth UID of the last team member who updated settings.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -261,7 +562,7 @@
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp updated on every global settings save."
+          "description": "Server timestamp updated on every save."
         }
       },
       "required": [
@@ -273,9 +574,9 @@
         "updatedAt"
       ]
     },
-    "GlobalOfficeAttachment": {
-      "title": "GlobalOfficeAttachment",
-      "description": "Globally configured Begleitdokument automatically included on customer USB handovers.",
+    "OfficeAttachment": {
+      "title": "OfficeAttachment",
+      "description": "Configured Begleitdokument included on customer USB handovers, scoped strictly to a user or a team.",
       "type": "object",
       "properties": {
         "name": {
@@ -292,7 +593,7 @@
         },
         "enabledByDefault": {
           "type": "boolean",
-          "description": "Whether this Begleitdokument is globally active for customer USB handovers."
+          "description": "Whether this Begleitdokument is active by default."
         },
         "mimeType": {
           "type": "string",
@@ -333,44 +634,52 @@
         "updatedBy",
         "updatedAt"
       ]
-    },
-    "AdminMarker": {
-      "title": "AdminMarker",
-      "description": "Server-managed admin allowlist marker document.",
-      "type": "object",
-      "properties": {
-        "role": {
-          "type": "string",
-          "enum": ["admin"]
-        }
-      },
-      "required": ["role"]
     }
   },
   "firestore": {
+    "/userProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private per-user profile (unique AT-XXXX-XXXX ID, PII email, active team pointer) readable/writable only by owner."
+    },
+    "/userDirectory/{userCode}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "Non-PII exact-ID lookup table (get-only, list forbidden) allowing Team Leaders to resolve a colleague's display name by User-ID."
+    },
+    "/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/Team" },
+      "description": "Team metadata managed by the Team Leader."
+    },
+    "/teams/{teamId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Authoritative team membership list enforcing instant Master Gate revocation."
+    },
+    "/teams/{teamId}/settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/TeamOfficeSettings" },
+      "description": "Shared office settings scoped strictly to active team members."
+    },
+    "/teams/{teamId}/settings/{settingsId}/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/OfficeAttachment" },
+      "description": "Shared team Begleitdokumente scoped strictly to active team members."
+    },
+    "/teamInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/TeamInvite" },
+      "description": "Leader-issued invitations by User-ID with deterministic ID `${teamId}__${targetUid}`."
+    },
     "/cases/{caseId}": {
       "schema": { "$ref": "#/entities/CaseRecord" },
-      "description": "Top-level case metadata documents scoped strictly to ownerId (or verified admin)."
+      "description": "Fingerprint cases strictly isolated to ownerId when solo, or shared with active members of teamId when part of a team."
     },
     "/cases/{caseId}/photos/{photoId}": {
       "schema": { "$ref": "#/entities/CasePhoto" },
-      "description": "Individual fingerprint photos and non-destructive extraction settings gated by parent case ownership."
+      "description": "Individual fingerprint photos gated by parent case ownership or active team membership."
     },
     "/userSettings/{userId}": {
       "schema": { "$ref": "#/entities/UserOfficeSettings" },
-      "description": "Legacy per-user office settings retained for backward compatibility."
+      "description": "Private per-user office settings strictly isolated to owner."
     },
-    "/globalSettings/{settingsId}": {
-      "schema": { "$ref": "#/entities/GlobalOfficeSettings" },
-      "description": "Global office settings (archive path & template instructions) shared across all authenticated workstations."
-    },
-    "/globalSettings/{settingsId}/attachments/{attachmentId}": {
-      "schema": { "$ref": "#/entities/GlobalOfficeAttachment" },
-      "description": "Global Begleitdokumente shared across all authenticated workstations for customer USB handovers."
-    },
-    "/admins/{uid}": {
-      "schema": { "$ref": "#/entities/AdminMarker" },
-      "description": "Read-only admin allowlist documents (never writable from client SDK)."
+    "/userSettings/{userId}/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/OfficeAttachment" },
+      "description": "Private per-user Begleitdokumente strictly isolated to owner."
     }
   }
 }

@@ -9,7 +9,63 @@ export type WorkflowStep = 1 | 2 | 3;
 export type StyleTemplateId =
   | 'classic-white'
   | 'engraving-transparent'
+  | 'ink-handprint'
   | 'memorial-card';
+
+export type TeamRole = 'none' | 'leader' | 'member';
+
+export interface UserProfile {
+  uid: string;
+  userCode: string; // e.g. AT-7K3M-92QX
+  displayName: string;
+  email: string;
+  teamId: string; // empty string when solo
+  teamRole: TeamRole;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface UserDirectoryEntry {
+  uid: string;
+  userCode: string;
+  displayName: string;
+}
+
+export interface TeamInfo {
+  id: string;
+  name: string;
+  leaderUid: string;
+  leaderCode: string;
+  leaderName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface TeamMember {
+  uid: string;
+  userCode: string;
+  displayName: string;
+  role: 'leader' | 'member';
+  joinedAt?: string;
+  updatedAt?: string;
+}
+
+export type TeamInviteStatus = 'pending' | 'accepted' | 'declined' | 'cancelled';
+
+export interface TeamInvite {
+  id: string;
+  teamId: string;
+  teamName: string;
+  invitedByUid: string;
+  invitedByName: string;
+  invitedByCode: string;
+  targetUid: string;
+  targetCode: string;
+  targetName: string;
+  status: TeamInviteStatus;
+  createdAt?: string;
+  updatedAt?: string;
+}
 
 export type ViewerMode = 'split' | 'overlay' | 'result';
 
@@ -76,6 +132,8 @@ export interface FingerprintPhoto {
   exportTransparentPngDataUrl?: string;
   /** High-res vector SVG data URL for laser engraving, goldsmiths & print */
   exportSvgDataUrl?: string;
+  /** High-res realistic hand-taken ink-pad fingerprint JPG on neutral archival paper */
+  exportInkJpgDataUrl?: string;
   /** Memorial card PNG data URL (if memorial-card chosen) */
   exportCardPngDataUrl?: string;
   approvedForHandover?: boolean;
@@ -94,6 +152,11 @@ export interface CaseItem {
   archiveSaved?: boolean;
   archived?: boolean;
   notes?: string;
+  /** Cloud ownership & optional team sharing metadata */
+  ownerId?: string;
+  ownerCode?: string;
+  ownerName?: string;
+  teamId?: string;
 }
 
 export interface StandardAttachment {
@@ -152,6 +215,14 @@ export const STYLE_TEMPLATES: TemplateConfig[] = [
     outputHint: 'Ideal für Goldschmiede, Anhänger und Lasergravur',
     instruction:
       'Stelle die Papillarlinien dieses Fingerabdrucks als hochkontrastige, tiefschwarze Linien vollständig ohne Hintergrund frei (für Schmuck- und Lasergravur). Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien zu 100 % unverändert. Entferne ausschließlich Hintergrund, Hauttöne, Schatten und Verunreinigungen. Erfinde keine neuen Linien.',
+  },
+  {
+    id: 'ink-handprint',
+    title: 'Tintenabdruck',
+    subtitle: 'Realistische Handabnahme auf neutralem Papiergrund',
+    outputHint: 'Wie per Hand mit Stempelkissen abgenommen – Bilddatei (JPG)',
+    instruction:
+      'Erstelle aus diesem Foto einen realistischen, wie per Hand mit schwarzem Stempelkissen auf neutralem, feinem Papier abgenommenen Fingerabdruck. Bewahre die exakte Anatomie, jeden Wirbel, jede Gabelung und den exakten Verlauf aller Papillarlinien zu 100 % unverändert. Natürlicher Druckverlauf zur Mitte hin, authentische feine Tintenstruktur, völlig neutraler Papiergrund ohne Rahmen oder Schrift.',
   },
   {
     id: 'memorial-card',

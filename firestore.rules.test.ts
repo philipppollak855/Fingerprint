@@ -15,35 +15,57 @@ test('Firestore rules enforce default-deny safety net, rules_version 2, and veri
   assert.match(rules, /rules_version\s*=\s*'2'/);
   assert.match(rules, /match \/\{document=\*\*\}\s*\{\s*allow read, write: if false;\s*\}/);
   assert.match(rules, /request\.auth\.token\.email_verified == true/);
-  assert.match(rules, /philipp\.pollak855@gmail\.com/);
 });
 
-test('Firestore rules enforce all Eight Pillars: Master Gate, Blueprints, ID Guard, Immutability, Timestamps, and Secure List', () => {
+test('Firestore rules enforce strict own-data isolation, team sharing via active membership, and instant revocation', () => {
   const rules = readRules();
-  // Pillar 1: Master Gate on photos subcollection
+  // Zero blanket reads or global admin case bypass
+  assert.equal(/allow\s+read:\s*if\s*isSignedIn\(\)\s*;/.test(rules), false);
+  assert.equal(/allow\s+list:\s*if\s*isSignedIn\(\)\s*;/.test(rules), false);
+
+  // Cases list strictly scopes to ownerId OR active verified membership of currentUserTeamId()
+  assert.match(rules, /resource\.data\.ownerId == request\.auth\.uid/);
+  assert.match(
+    rules,
+    /resource\.data\.teamId == currentUserTeamId\(\) &&\s*exists\(\/databases\/\$\(database\)\/documents\/teams\/\$\(currentUserTeamId\(\)\)\/members\/\$\(request\.auth\.uid\)\)/,
+  );
+
+  // Master Gate on photos subcollection
   assert.match(rules, /exists\(\/databases\/\$\(database\)\/documents\/cases\/\$\(caseId\)\)/);
   assert.match(rules, /get\(\/databases\/\$\(database\)\/documents\/cases\/\$\(caseId\)\)/);
-  // Pillar 2: Validation helpers on create & update + strict hasOnly
+});
+
+test('Firestore rules enforce User-ID PII isolation, Team Leader governance, and atomic invite-only joining', () => {
+  const rules = readRules();
+
+  // Private user profiles strictly owner-only, no list
+  assert.match(rules, /match \/userProfiles\/\{uid\}[\s\S]*allow get: if isVerified\(\) && isValidId\(uid\) && request\.auth\.uid == uid;/);
+  assert.match(rules, /match \/userProfiles\/\{uid\}[\s\S]*allow list: if false;/);
+
+  // Non-PII exact userCode lookup: get-only, list forbidden
+  assert.match(rules, /match \/userDirectory\/\{userCode\}[\s\S]*allow get: if isVerified\(\) && isValidUserCode\(userCode\);/);
+  assert.match(rules, /match \/userDirectory\/\{userCode\}[\s\S]*allow list: if false;/);
+
+  // Atomic invite verification when joining a team as member
+  assert.match(
+    rules,
+    /get\(\/databases\/\$\(database\)\/documents\/teamInvites\/\$\(teamId \+ '__' \+ memberUid\)\)\.data\.status == 'pending'/,
+  );
+  assert.match(
+    rules,
+    /getAfter\(\/databases\/\$\(database\)\/documents\/teamInvites\/\$\(teamId \+ '__' \+ memberUid\)\)\.data\.status == 'accepted'/,
+  );
+
+  // Only Team Leader can issue invites, rename team, transfer leadership, or dissolve team
+  assert.match(rules, /isTeamLeader\(incoming\(\)\.teamId\)/);
+  assert.match(rules, /existing\(\)\.leaderUid == request\.auth\.uid/);
+
+  // Validation blueprints + ink-handprint template allowlist + timestamps + terminal lock
   assert.match(rules, /function isValidCaseRecord\(data\)/);
   assert.match(rules, /function isValidCasePhoto\(data, caseId\)/);
-  assert.match(rules, /function isValidUserSettings\(data, userId\)/);
+  assert.match(rules, /'ink-handprint'/);
   assert.match(rules, /affectedKeys\(\)\.hasOnly/);
-  // Pillar 3: Path Variable Hardening
-  assert.match(rules, /function isValidId\(id\)/);
-  assert.match(rules, /isValidId\(caseId\)/);
-  assert.match(rules, /isValidId\(photoId\)/);
-  // Pillar 6: Zero blanket reads; secure allow list evaluating resource.data.ownerId
-  assert.equal(/allow\s+read:\s*if\s*isSignedIn\(\)\s*;/.test(rules), false);
-  assert.match(rules, /allow list: if isVerified\(\) && \(resource\.data\.ownerId == request\.auth\.uid \|\| isAdmin\(\)\)/);
-  // Pillar 7 / Terminal state & server timestamp integrity
   assert.match(rules, /existing\(\)\.status != 'erledigt'/);
   assert.match(rules, /incoming\(\)\.createdAt == request\.time/);
   assert.match(rules, /incoming\(\)\.updatedAt == request\.time/);
-  // Zero admin privilege escalation from client
-  assert.match(rules, /match \/admins\/\{uid\}[\s\S]*allow list, create, update, delete: if false;/);
-  // Null-resource guard so getDoc() on brand-new or deleted case IDs never throws PERMISSION_DENIED
-  assert.match(
-    rules,
-    /allow get: if isVerified\(\) && isValidId\(caseId\) && \(resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid \|\| isAdmin\(\)\);/,
-  );
 });

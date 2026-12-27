@@ -179,13 +179,12 @@ export function AdminSettingsModal({
   }
 
   function handleResetInstructions() {
+    const defaults = Object.fromEntries(
+      STYLE_TEMPLATES.map((tpl) => [tpl.id, tpl.instruction]),
+    ) as Record<StyleTemplateId, string>;
     setDraft((prev) => ({
       ...prev,
-      templateInstructions: {
-        'classic-white': STYLE_TEMPLATES[0].instruction,
-        'engraving-transparent': STYLE_TEMPLATES[1].instruction,
-        'memorial-card': STYLE_TEMPLATES[2].instruction,
-      },
+      templateInstructions: defaults,
     }));
   }
 
@@ -219,11 +218,11 @@ export function AdminSettingsModal({
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <h2 id="admin-settings-title" className="text-lg font-semibold text-[#23221F]">
-                Globale Einstellungen
+                Büro-Einstellungen
               </h2>
               <span className="inline-flex items-center gap-1 rounded-md border border-[#C6E0CE] bg-[#EDF6F0] px-2 py-0.5 text-[11px] font-medium text-[#285A3A]">
                 <Cloud className="h-3 w-3" aria-hidden="true" />
-                Global synchronisiert
+                Konto / Team synchronisiert
               </span>
               <span className="inline-flex items-center gap-1 rounded-md border border-[#E4D9C4] bg-[#F7F2E7] px-2 py-0.5 text-[11px] font-medium text-[#7A5D2E]">
                 <ShieldCheck className="h-3 w-3" aria-hidden="true" />
@@ -231,8 +230,8 @@ export function AdminSettingsModal({
               </span>
             </div>
             <p className="text-xs text-[#78746B]">
-              Begleitdokumente und Firmenarchiv-Pfad werden hier einmalig global für alle Fälle und
-              Arbeitsplätze festgelegt.
+              Begleitdokumente, Archivpfad und Vorlagen gelten privat für Ihr Konto – oder gemeinsam
+              für Ihr aktives Team.
             </p>
           </div>
           <button
@@ -546,7 +545,7 @@ export function AdminSettingsModal({
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div>
                   <h3 className="text-sm font-semibold text-[#23221F]">
-                    Hinterlegte Freistellungs-Anweisungen der 3 Stil-Vorlagen
+                    Hinterlegte Freistellungs-Anweisungen der {STYLE_TEMPLATES.length} Stil-Vorlagen
                   </h3>
                   <p className="text-xs text-[#78746B]">
                     Für das Büroteam bleiben diese Anweisungen unsichtbar – es wählt nur die

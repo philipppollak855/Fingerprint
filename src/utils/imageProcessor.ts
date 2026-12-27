@@ -18,6 +18,7 @@ import {
   type CachedRidgeField,
   type FingertipMask,
 } from './fingerprintExtractor';
+import { renderRealisticInkPrintCanvas } from './inkPrintRenderer';
 import { vectorizeRidgeFieldToSvg } from './svgVectorizer';
 
 export interface ProcessedOutputBundle {
@@ -29,6 +30,8 @@ export interface ProcessedOutputBundle {
   exportTransparentPngDataUrl: string;
   /** True infinitely scalable vector SVG for goldsmiths, laser engraving & print */
   exportSvgDataUrl: string;
+  /** High-resolution (2400px+) realistic hand-taken stamp-pad ink JPG on neutral archival paper */
+  exportInkJpgDataUrl?: string;
   /** Print-ready 2160x2880 Memorial card PNG (populated when memorial-card template is active) */
   exportCardPngDataUrl?: string;
   /** Crimson-tinted transparent ridge layer for 1:1 authenticity overlay */
@@ -506,6 +509,9 @@ export async function processFingerprintOutputs(params: {
   const needsMemorialCard =
     templateId === 'memorial-card' ||
     (Array.isArray(selectedTemplates) && selectedTemplates.includes('memorial-card'));
+  const needsInkHandprint =
+    templateId === 'ink-handprint' ||
+    (Array.isArray(selectedTemplates) && selectedTemplates.includes('ink-handprint'));
 
   if (needsMemorialCard && typeof document !== 'undefined' && document.fonts?.ready) {
     try {
@@ -554,7 +560,19 @@ export async function processFingerprintOutputs(params: {
   const redOverlayCanvas = renderSolidCanvas(width, height, nativeAlpha, [214, 32, 44], null);
   const redOverlayDataUrl = redOverlayCanvas.toDataURL('image/png');
 
-  // 5. Optional Print-Ready 2160×2880 Memorial Card PNG (using high-res 2400px transparent fingerprint)
+  // 5. Optional Realistic Hand-Taken Ink Pad JPG on neutral archival paper
+  let exportInkJpgDataUrl: string | undefined;
+  if (needsInkHandprint) {
+    const inkCanvas = renderRealisticInkPrintCanvas(
+      highRes.width,
+      highRes.height,
+      highRes.alpha,
+      137,
+    );
+    exportInkJpgDataUrl = inkCanvas.toDataURL('image/jpeg', 0.97);
+  }
+
+  // 6. Optional Print-Ready 2160×2880 Memorial Card PNG (using high-res 2400px transparent fingerprint)
   let exportCardPngDataUrl: string | undefined;
   if (needsMemorialCard) {
     const softCharcoalTransparent = renderSolidCanvas(
@@ -573,10 +591,12 @@ export async function processFingerprintOutputs(params: {
     exportCardPngDataUrl = cardCanvas.toDataURL('image/png');
   }
 
-  // 6. Active preview matching the currently focused template
+  // 7. Active preview matching the currently focused template
   let finalPreviewDataUrl = exportJpgDataUrl;
   if (templateId === 'engraving-transparent') {
     finalPreviewDataUrl = exportTransparentPngDataUrl;
+  } else if (templateId === 'ink-handprint' && exportInkJpgDataUrl) {
+    finalPreviewDataUrl = exportInkJpgDataUrl;
   } else if (templateId === 'memorial-card' && exportCardPngDataUrl) {
     finalPreviewDataUrl = exportCardPngDataUrl;
   }
@@ -586,6 +606,7 @@ export async function processFingerprintOutputs(params: {
     exportJpgDataUrl,
     exportTransparentPngDataUrl,
     exportSvgDataUrl,
+    exportInkJpgDataUrl,
     exportCardPngDataUrl,
     redOverlayDataUrl,
     usedMask: field.mask,

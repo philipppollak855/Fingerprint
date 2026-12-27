@@ -285,10 +285,15 @@ export function createDefaultStandardAttachments(): StandardAttachment[] {
 }
 
 export function createDefaultAdminSettings(): AdminSettings {
+  const byId = Object.fromEntries(STYLE_TEMPLATES.map((t) => [t.id, t.instruction])) as Record<
+    StyleTemplateId,
+    string
+  >;
   const templateInstructions: Record<StyleTemplateId, string> = {
-    'classic-white': STYLE_TEMPLATES[0].instruction,
-    'engraving-transparent': STYLE_TEMPLATES[1].instruction,
-    'memorial-card': STYLE_TEMPLATES[2].instruction,
+    'classic-white': byId['classic-white'],
+    'engraving-transparent': byId['engraving-transparent'],
+    'ink-handprint': byId['ink-handprint'],
+    'memorial-card': byId['memorial-card'],
   };
 
   return {

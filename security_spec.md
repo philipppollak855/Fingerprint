@@ -1,24 +1,23 @@
-# Security Specification (Phase 0 — Payload-First Security TDD)
+# Security Specification — AbdruckAtelier / AbdruckMobil (Multi-User & Team Isolation)
 
-## 1. Data Invariants
-1. **Default Deny & Verified Identity**: Unauthenticated users and unverified email accounts (`email_verified != true`) are denied all read/write access to all collections.
-2. **Strict Ownership Isolation (PII Protection)**: Case records (`/cases/{caseId}`), fingerprint photos (`/cases/{caseId}/photos/{photoId}`), and settings (`/userSettings/{userId}`) contain sensitive personal & biometric data. Only the owning verified user (`ownerId == request.auth.uid`) or verified bootstrapped admin (`philipp.pollak855@gmail.com` or `/admins/{uid}`) may read or mutate them.
-3. **Master Gate on Subcollections**: A `/cases/{caseId}/photos/{photoId}` document can NEVER be read, created, updated, or deleted unless its parent `/cases/{caseId}` document exists and belongs to the requesting user (or verified admin).
-4. **Immutable Fields & Temporal Integrity**: `ownerId`, `caseId`, and `createdAt` are strictly immutable after creation. `createdAt` (on create) and `updatedAt` (on create & update) MUST equal `request.time`.
-5. **Terminal State Protection**: Once a case reaches `status == 'erledigt'`, non-admin updates cannot reopen or mutate workflow fields (admin override permitted for corrections).
-6. **Strict Schema & Volumetric Caps**: Every string has explicit `.size()` bounds; every document enforces `keys().hasAll(...) && keys().hasOnly(...)` on create and `affectedKeys().hasOnly(...)` + `isValid[Entity](incoming())` on update; document IDs match `^[a-zA-Z0-9_\-]+$` (`<= 128` chars).
-7. **Zero Client Privilege Escalation**: `/admins/{uid}` is completely non-writable from client SDKs (`allow write: if false`).
+## 1. Core Data Invariants
+1. **Strict Own-Data Isolation**: Every authenticated user sees ONLY their own cases (`ownerId == request.auth.uid`) and private settings (`/userSettings/{uid}`), unless they belong to a Team.
+2. **Unique User-ID & PII Separation**: Each user owns one permanent `userCode` (`AT-XXXX-XXXX`). Private profile & email live in `/userProfiles/{uid}` (strictly owner-only). Exact-ID lookup for invites uses `/userDirectory/{userCode}` (`get` only, `list` forbidden, zero PII).
+3. **Leader-Issued Invites Only**: Only a Team Leader (`teams/{teamId}.leaderUid == request.auth.uid`) can create or cancel invites at deterministic ID `/teamInvites/${teamId}__${targetUid}`.
+4. **No Self-Joining Without Invite**: Creating `/teams/{teamId}/members/{uid}` as `'member'` requires a real `'pending'` invite at `/teamInvites/${teamId}__${uid}` transitioning atomically to `'accepted'`.
+5. **Instant Revocation (Master Gate)**: Access to team cases, team case photos, team members, and team settings requires active existence of `/teams/{teamId}/members/{request.auth.uid}`. Removing a member revokes all team access immediately.
+6. **Team Leader Governance**: Only the Team Leader can rename the team, send/cancel invites, remove members, transfer leadership to an existing member, or dissolve the team.
 
-## 2. The "Dirty Dozen" Adversarial Payloads (All MUST Return PERMISSION_DENIED)
-1. **Unauthenticated Case Read**: `GET /cases/case-1` with `auth: null` -> DENIED.
-2. **Unverified Email Admin Spoof**: `GET /cases/case-1` with `{ uid: 'evil', email: 'philipp.pollak855@gmail.com', email_verified: false }` -> DENIED.
-3. **Cross-Tenant Case List Scraping**: `LIST /cases` without matching `ownerId == request.auth.uid` as non-admin -> DENIED.
-4. **Identity Spoofing on Create**: `CREATE /cases/case-2` with `ownerId: 'victim-uid'` while signed in as `'attacker-uid'` -> DENIED.
-5. **Ghost / Shadow Field Injection**: `CREATE /cases/case-3` including extra field `isAdmin: true` -> DENIED (`keys().hasOnly(...)`).
-6. **ID Poisoning Attack**: `CREATE /cases/<200-char-invalid-id!@#>` -> DENIED (`isValidId`).
-7. **Client-Forged Timestamp**: `CREATE /cases/case-4` with `createdAt: Timestamp(2020-01-01)` != `request.time` -> DENIED.
-8. **Orphaned Photo Creation**: `CREATE /cases/nonexistent/photos/p1` when parent `/cases/nonexistent` does not exist -> DENIED (`exists` + `get` Master Gate).
-9. **Cross-Owner Photo Hijack**: `CREATE /cases/victim-case/photos/p1` as `'attacker-uid'` -> DENIED (parent `ownerId != request.auth.uid`).
-10. **Terminal State Bypass**: `UPDATE /cases/done-case` changing `status` from `'erledigt'` to `'neu'` as non-admin -> DENIED.
-11. **Value Poisoning on Allowed Update Field**: `UPDATE /cases/case-1` setting `notes` to a `boolean` or >500-char string -> DENIED (`isValidCaseRecord(incoming())`).
-12. **Admin Escalation Write**: `CREATE /admins/attacker-uid` with `{ role: 'admin' }` -> DENIED (`allow write: if false`).
+## 2. The Dirty Dozen Adversarial Payloads (Must Return PERMISSION_DENIED)
+1. **Cross-User Case Read**: User B executes `get` or `list` on User A's private `/cases/{caseId}` -> DENIED.
+2. **Unfiltered Case List Scrape**: User A queries `/cases` without `where('ownerId', '==', uid)` or `where('teamId', '==', myTeamId)` -> DENIED by `allow list`.
+3. **PII Leak Attempt**: User B reads `/userProfiles/{uidA}` -> DENIED (`request.auth.uid == uid`).
+4. **Directory Scraping**: User B runs `list` on `/userDirectory` -> DENIED (`allow list: if false`).
+5. **UserCode Hijack**: User B overwrites or steals User A's `/userDirectory/AT-AAAA-BBBB` -> DENIED (`allow update` checks `existing().uid == request.auth.uid`).
+6. **Uninvited Team Join**: User C writes `/teams/{teamA}/members/{uidC}` without a leader-issued pending invite -> DENIED.
+7. **Self-Promotion to Leader**: Regular member updates own `/teams/{teamA}/members/{uidB}` setting `role: 'leader'` -> DENIED (`parentTeam().data.leaderUid == request.auth.uid`).
+8. **Member Removing Teammate**: Regular member deletes `/teams/{teamA}/members/{uidC}` -> DENIED (only Leader or self-leave).
+9. **Member Sending Invite**: Regular member creates `/teamInvites/{teamA}__{uidD}` -> DENIED (`isTeamLeader(incoming().teamId)`).
+10. **Revoked Member Reading Team Case**: Removed ex-member queries `/cases` with old `teamId` -> DENIED (`exists(.../teams/{teamId}/members/{uid})` is false).
+11. **Shadow Field Injection**: Any write to `/cases`, `/teams`, `/teamInvites`, `/userProfiles` containing extra key `isAdmin: true` -> DENIED (`hasOnly()` + `affectedKeys().hasOnly()`).
+12. **Unverified Email / Timestamp Spoofing**: Request with `email_verified == false` or forged `createdAt != request.time` -> DENIED.

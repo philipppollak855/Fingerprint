@@ -12,6 +12,7 @@ import {
   RefreshCw,
   Smartphone,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -62,6 +63,8 @@ import {
   upsertDesktopCaseToCloud,
 } from '../../services/firebaseSyncService';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
+import { useTeam } from '../../context/TeamContext';
+import { canUserDeleteCase } from '../../utils/teamLogic';
 import { buildAuthHeaders } from '../../services/authTokenStore';
 import { CaseSidebar, StatusBadge } from '../../components/CaseSidebar';
 import { StepSelect } from '../../components/StepSelect';
@@ -69,6 +72,7 @@ import { StepProcess } from '../../components/StepProcess';
 import { StepHandover } from '../../components/StepHandover';
 import { NewCaseModal } from '../../components/NewCaseModal';
 import { AdminSettingsModal, type SettingsTab } from '../../components/AdminSettingsModal';
+import { TeamManagementModal } from '../../components/TeamManagementModal';
 import { MobileOfficeWizard } from '../../components/mobile/MobileOfficeWizard';
 import { PWAInstallButton } from '../../components/PWAInstallButton';
 import { AppUpdateBanner } from '../../components/AppUpdateBanner';
@@ -100,6 +104,15 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     clearAuthError,
   } = useFirebaseAuth();
 
+  const {
+    profile: teamProfile,
+    team: activeTeam,
+    isLeader: isTeamLeader,
+    activeTeamId,
+    teamSyncContext,
+    incomingInvites,
+  } = useTeam();
+
   const updater = useAppUpdater('buero');
   const [hydrated, setHydrated] = useState(false);
   const [cases, setCases] = useState<CaseItem[]>([]);
@@ -126,6 +139,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
   const [newCaseOpen, setNewCaseOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [teamModalOpen, setTeamModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('files');
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameFirst, setRenameFirst] = useState('');
@@ -135,6 +149,12 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
   const [syncChecking, setSyncChecking] = useState(false);
   const [incomingBanner, setIncomingBanner] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
+
+  const storageScopeUid = user?.uid ?? undefined;
+  const storageScopeUidRef = useRef<string | undefined>(storageScopeUid);
+  storageScopeUidRef.current = storageScopeUid;
+  const teamSyncContextRef = useRef(teamSyncContext);
+  teamSyncContextRef.current = teamSyncContext;
 
   const mainScrollRef = useRef<HTMLDivElement>(null);
   const casesRef = useRef<CaseItem[]>([]);
@@ -294,13 +314,23 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     [],
   );
 
-  // Hydrate persisted desktop cases & admin settings (shared office server + local IndexedDB)
+  // Hydrate persisted desktop cases & admin settings strictly scoped to the active account
   const hydrateWorkspace = useCallback(async () => {
+    if (!authReady) return;
+    const scopeUid = user?.uid ?? undefined;
+
+    // Reset transient sync refs cleanly whenever the signed-in account changes
+    knownCloudIdsRef.current = new Set();
+    dirtyCloudCaseIdsRef.current = new Set();
+    inFlightCloudCaseIdsRef.current = new Set();
+    locallyEditedPhotoIdsRef.current = new Set();
+    pendingCloudDeletesRef.current = new Map();
+
     const [storedCases, storedSettings, sharedWorkspace, deletedIds] = await Promise.all([
-      loadPersistedCases(),
-      loadPersistedAdminSettings(),
-      fetchSharedOfficeWorkspace(),
-      loadDeletedCaseIds(),
+      loadPersistedCases(scopeUid),
+      loadPersistedAdminSettings(scopeUid),
+      scopeUid ? Promise.resolve({ cases: null, settings: null, authRequired: false }) : fetchSharedOfficeWorkspace(),
+      loadDeletedCaseIds(scopeUid),
     ]);
 
     deletedIdsRef.current = new Set(deletedIds);
@@ -309,7 +339,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       setAuthRequired(true);
     }
 
-    // Start with a clean empty case list on fresh installs (no demo/test entries)
+    // Signed-in accounts load strictly from their own scoped local cache + Firestore (zero cross-user leakage)
     const rawBaseCases =
       sharedWorkspace.cases !== null
         ? sharedWorkspace.cases
@@ -325,8 +355,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       sharedWorkspace.settings ?? storedSettings ?? createDefaultAdminSettings();
 
     await Promise.all([
-      savePersistedCases(baseCases),
-      savePersistedAdminSettings(baseSettings),
+      savePersistedCases(baseCases, scopeUid),
+      savePersistedAdminSettings(baseSettings, scopeUid),
     ]);
 
     casesRef.current = baseCases;
@@ -337,9 +367,10 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     );
     setHydrated(true);
 
-    // Check for newly synced field team cases (use latest casesRef so Cloud cases arriving at startup are never clobbered)
-    await pullSyncedFieldCases(undefined, false);
-  }, [pullSyncedFieldCases]);
+    if (!scopeUid) {
+      await pullSyncedFieldCases(undefined, false);
+    }
+  }, [authReady, user?.uid, pullSyncedFieldCases]);
 
   useEffect(() => {
     void hydrateWorkspace();
@@ -399,12 +430,12 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
       if (result.deletedIdsChanged) {
         deletedIdsRef.current = result.cleanedDeletedIds;
-        void saveDeletedCaseIds(Array.from(result.cleanedDeletedIds));
+        void saveDeletedCaseIds(Array.from(result.cleanedDeletedIds), storageScopeUidRef.current);
       }
 
       casesRef.current = result.nextCases;
       setCases(result.nextCases);
-      void savePersistedCases(result.nextCases);
+      void savePersistedCases(result.nextCases, storageScopeUidRef.current);
 
       const visibility = resolvePostSyncVisibility({
         nextCases: result.nextCases,
@@ -460,13 +491,13 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
     [],
   );
 
-  // Live Firebase Cloud Sync when signed in with Google (works 24/7 without local server)
+  // Live Firebase Cloud Sync when signed in with Google (strictly own cases + active team cases)
   useEffect(() => {
     if (!hydrated || !authReady || !user) return;
     setAuthRequired(false);
 
     let active = true;
-    void loadCloudUserSettings(user, settings)
+    void loadCloudUserSettings(user, settings, activeTeamId)
       .then((cloudSettings) => {
         if (!active) return;
         settingsDirtyForCloudRef.current = false;
@@ -486,6 +517,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         if (!active) return;
         setIncomingBanner(formatCloudSyncError(err));
       },
+      activeTeamId,
     );
 
     return () => {
@@ -493,14 +525,14 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hydrated, authReady, user, applyCloudCasesSnapshot]);
+  }, [hydrated, authReady, user, activeTeamId, applyCloudCasesSnapshot]);
 
-  // Persist desktop cases locally, sync to shared office server, and debounce-sync dirty cases to Firebase Cloud
+  // Persist desktop cases locally (per-user scoped), sync to local server only when offline/solo, and sync dirty cases to Cloud
   useEffect(() => {
     if (!hydrated) return;
-    void savePersistedCases(cases);
+    void savePersistedCases(cases, storageScopeUid);
 
-    const localTimer = !authRequired
+    const localTimer = !authRequired && !user
       ? window.setTimeout(() => {
           void pushSharedOfficeCases(cases);
         }, 550)
@@ -516,7 +548,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
               if (target) {
                 inFlightCloudCaseIdsRef.current.add(cid);
                 lastLocalCloudWriteAtRef.current.set(cid, Date.now());
-                void upsertDesktopCaseToCloud(target, user)
+                void upsertDesktopCaseToCloud(target, user, teamSyncContextRef.current)
                   .catch(() => {
                     // Re-queue on transient failure
                     dirtyCloudCaseIdsRef.current.add(cid);
@@ -534,14 +566,14 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       if (localTimer !== null) window.clearTimeout(localTimer);
       if (cloudTimer !== null) window.clearTimeout(cloudTimer);
     };
-  }, [cases, hydrated, authRequired, user]);
+  }, [cases, hydrated, authRequired, user, storageScopeUid]);
 
-  // Persist admin settings locally, sync to shared office server, and debounce-sync to Firebase Cloud
+  // Persist admin settings locally (per-user scoped) and debounce-sync to private/team Cloud settings
   useEffect(() => {
     if (!hydrated) return;
-    void savePersistedAdminSettings(settings);
+    void savePersistedAdminSettings(settings, storageScopeUid);
 
-    const localTimer = !authRequired
+    const localTimer = !authRequired && !user
       ? window.setTimeout(() => {
           void pushSharedOfficeSettings(settings);
         }, 350)
@@ -551,7 +583,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       user && settingsDirtyForCloudRef.current
         ? window.setTimeout(() => {
             settingsDirtyForCloudRef.current = false;
-            void saveCloudUserSettings(settings, user).catch(() => {
+            void saveCloudUserSettings(settings, user, activeTeamId).catch(() => {
               settingsDirtyForCloudRef.current = true;
             });
           }, 1200)
@@ -561,7 +593,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
       if (localTimer !== null) window.clearTimeout(localTimer);
       if (cloudTimer !== null) window.clearTimeout(cloudTimer);
     };
-  }, [settings, hydrated, authRequired, user]);
+  }, [settings, hydrated, authRequired, user, storageScopeUid, activeTeamId]);
 
   // Scroll workspace cleanly to top on step or case change
   useEffect(() => {
@@ -809,15 +841,15 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
 
       // Persist locally first (fast IndexedDB/localStorage), then close dialog immediately
       await Promise.all([
-        saveDeletedCaseIds(Array.from(deletedIdsRef.current)),
-        savePersistedCases(remaining),
+        saveDeletedCaseIds(Array.from(deletedIdsRef.current), storageScopeUidRef.current),
+        savePersistedCases(remaining, storageScopeUidRef.current),
       ]);
 
       setDeleteConfirmCase(null);
       setIncomingBanner(`Fall „${formatDisplayName(target)}“ wurde dauerhaft gelöscht.`);
 
       // Propagate deletion to Cloud & local server in background so offline/slow networks never freeze the UI
-      if (!authRequired) {
+      if (!authRequired && !user) {
         void pushSharedOfficeCases(remaining).catch(() => {});
       }
       if (user) {
@@ -881,7 +913,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
             if (user) {
               setSyncChecking(true);
               try {
-                const freshCloudCases = await fetchCloudCasesOnce(user);
+                const freshCloudCases = await fetchCloudCasesOnce(user, activeTeamId);
                 applyCloudCasesSnapshot(freshCloudCases, true);
               } catch (err) {
                 setIncomingBanner(formatCloudSyncError(err));
@@ -894,6 +926,8 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           }}
           onCloudSignIn={() => void signInWithGoogle()}
           onOpenMobileApp={onOpenMobileApp}
+          onOpenTeam={() => setTeamModalOpen(true)}
+          teamBadgeCount={incomingInvites.length}
         />
       ) : (
         <div className="flex h-screen flex-row overflow-hidden">
@@ -915,19 +949,21 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
           setSettingsInitialTab('files');
           setSettingsOpen(true);
         }}
+        currentUserId={user?.uid}
       />
 
       {/* Right Main Workspace */}
       <div ref={mainScrollRef} className="flex flex-1 flex-col lg:overflow-y-auto">
         {/* Top Case Header + 3-Step Stepper */}
         <header className="sticky top-0 z-20 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md">
-          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-5 py-3 xl:flex-nowrap">
-            <div className="min-w-0 flex-1">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 py-2.5 2xl:flex-nowrap">
+            <div className="min-w-[260px] flex-1">
               {selectedCase ? (
-                <div className="flex flex-wrap items-center gap-2 xl:flex-nowrap">
+                <div className="flex flex-wrap items-center gap-2">
                   <h2
                     data-testid="selected-case-name"
-                    className="truncate text-[17px] font-semibold text-[#23221F]"
+                    className="min-w-0 max-w-[260px] truncate text-[17px] font-semibold text-[#23221F]"
+                    title={formatDisplayName(selectedCase)}
                   >
                     {formatDisplayName(selectedCase)}
                   </h2>
@@ -951,7 +987,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                       onClick={handleOpenRenameModal}
                       title="Namen ändern"
                       aria-label="Namen ändern"
-                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs font-medium text-[#4D4A43] transition-colors hover:border-[#E2DCD0] hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
+                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-1.5 py-1 text-xs font-medium text-[#4D4A43] transition-colors hover:border-[#E2DCD0] hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
                     >
                       <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Name</span>
@@ -962,7 +998,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                       onClick={handleToggleArchiveCase}
                       title={selectedCase.archived ? 'Aus Archiv holen' : 'Fall archivieren'}
                       aria-label={selectedCase.archived ? 'Aus Archiv holen' : 'Fall archivieren'}
-                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs font-medium text-[#4D4A43] transition-colors hover:border-[#E2DCD0] hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
+                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-1.5 py-1 text-xs font-medium text-[#4D4A43] transition-colors hover:border-[#E2DCD0] hover:bg-[#F3EFE7] hover:text-[#23221F] whitespace-nowrap"
                     >
                       {selectedCase.archived ? (
                         <>
@@ -976,17 +1012,26 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                         </>
                       )}
                     </button>
-                    <button
-                      type="button"
-                      data-testid="delete-case-btn"
-                      onClick={() => setDeleteConfirmCase(selectedCase)}
-                      title="Fall dauerhaft löschen"
-                      aria-label="Fall löschen"
-                      className="inline-flex items-center gap-1 rounded-lg border border-transparent px-2 py-1 text-xs font-medium text-[#9A3434] transition-colors hover:border-[#EBCACA] hover:bg-[#FDF0F0] hover:text-[#7F1D1D] whitespace-nowrap"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Löschen</span>
-                    </button>
+                    {(!user ||
+                      canUserDeleteCase({
+                        caseOwnerId: selectedCase.ownerId,
+                        caseTeamId: selectedCase.teamId,
+                        currentUid: user.uid,
+                        currentTeamId: activeTeamId ?? null,
+                        currentTeamRole: isTeamLeader ? 'leader' : activeTeamId ? 'member' : 'none',
+                      })) && (
+                      <button
+                        type="button"
+                        data-testid="delete-case-btn"
+                        onClick={() => setDeleteConfirmCase(selectedCase)}
+                        title="Fall dauerhaft löschen"
+                        aria-label="Fall löschen"
+                        className="inline-flex items-center gap-1 rounded-lg border border-transparent px-1.5 py-1 text-xs font-medium text-[#9A3434] transition-colors hover:border-[#EBCACA] hover:bg-[#FDF0F0] hover:text-[#7F1D1D] whitespace-nowrap"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Löschen</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -1017,7 +1062,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                   data-testid="office-cloud-login-btn"
                   disabled={isSigningIn}
                   onClick={() => void signInWithGoogle()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#4A6B5D] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#3B574B] disabled:opacity-60 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#4A6B5D] px-2.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#3B574B] disabled:opacity-60 whitespace-nowrap"
                   title="Mit Google anmelden für automatische Cloud-Synchronisation (24/7)"
                 >
                   {isSigningIn ? (
@@ -1025,9 +1070,38 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                   ) : (
                     <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  <span>{isSigningIn ? 'Anmeldung…' : 'Mit Google anmelden'}</span>
+                  <span>{isSigningIn ? 'Anmeldung…' : 'Anmelden'}</span>
                 </button>
               )}
+
+              {/* Team & Unique User-ID Management Button */}
+              <button
+                type="button"
+                data-testid="office-team-btn"
+                onClick={() => setTeamModalOpen(true)}
+                className="relative inline-flex items-center gap-1.5 rounded-xl border border-[#DFD9CC] bg-[#FAF8F4] px-2.5 py-1.5 text-xs font-medium text-[#2F3D36] transition-colors hover:bg-[#EFEBE2] whitespace-nowrap"
+                title={
+                  activeTeam
+                    ? `Team „${activeTeam.name}“ & Benutzer-ID verwalten`
+                    : teamProfile?.userCode
+                      ? `Ihre Benutzer-ID: ${teamProfile.userCode} – Team verwalten`
+                      : 'Benutzer-ID & Teamverwaltung öffnen'
+                }
+              >
+                <Users className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
+                <span className="max-w-[130px] truncate">
+                  {activeTeam
+                    ? activeTeam.name
+                    : teamProfile?.userCode
+                      ? teamProfile.userCode
+                      : 'Team & ID'}
+                </span>
+                {incomingInvites.length > 0 && (
+                  <span className="ml-0.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-[#2D4A3E] px-1 text-[10px] font-semibold text-white">
+                    {incomingInvites.length}
+                  </span>
+                )}
+              </button>
 
               <button
                 type="button"
@@ -1036,7 +1110,7 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
                   if (user) {
                     setSyncChecking(true);
                     try {
-                      const freshCloudCases = await fetchCloudCasesOnce(user);
+                      const freshCloudCases = await fetchCloudCasesOnce(user, activeTeamId);
                       applyCloudCasesSnapshot(freshCloudCases, true);
                     } catch (err) {
                       setIncomingBanner(formatCloudSyncError(err));
@@ -1262,6 +1336,11 @@ export function DesktopOfficeApp({ onOpenMobileApp, onOpenHome }: DesktopOfficeA
         updater={updater}
         onSave={handleSaveAdminSettings}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <TeamManagementModal
+        isOpen={teamModalOpen}
+        onClose={() => setTeamModalOpen(false)}
       />
 
       {/* Rename Case Modal */}

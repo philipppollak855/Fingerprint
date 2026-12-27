@@ -29,6 +29,7 @@ import {
   Trash2,
   Type,
   Usb,
+  Users,
   X,
 } from 'lucide-react';
 import type {
@@ -125,6 +126,8 @@ interface MobileOfficeWizardProps {
   onCheckSync: () => void;
   onCloudSignIn: () => void;
   onOpenMobileApp?: () => void;
+  onOpenTeam?: () => void;
+  teamBadgeCount?: number;
 }
 
 const MOBILE_STEPS: { id: MobileOfficeStep; label: string }[] = [
@@ -173,6 +176,8 @@ export function MobileOfficeWizard({
   onCheckSync,
   onCloudSignIn,
   onOpenMobileApp,
+  onOpenTeam,
+  teamBadgeCount = 0,
 }: MobileOfficeWizardProps) {
   const [step, setStep] = useState<MobileOfficeStep>(selectedCase ? 0 : 0);
   const [casePage, setCasePage] = useState(0);
@@ -354,6 +359,7 @@ export function MobileOfficeWizard({
         cardText: effectiveCardText,
         finalPreviewDataUrl: bundle.finalPreviewDataUrl,
         exportJpgDataUrl: bundle.exportJpgDataUrl,
+        exportInkJpgDataUrl: bundle.exportInkJpgDataUrl,
         exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
         exportSvgDataUrl: bundle.exportSvgDataUrl,
         exportCardPngDataUrl: bundle.exportCardPngDataUrl,
@@ -731,6 +737,22 @@ export function MobileOfficeWizard({
 
           <PWAInstallButton compact />
 
+          {onOpenTeam && (
+            <button
+              type="button"
+              onClick={onOpenTeam}
+              aria-label="Benutzer-ID und Teamverwaltung"
+              className="relative flex h-9 w-9 items-center justify-center rounded-lg text-[#355A4B] hover:bg-[#EDF3F0]"
+            >
+              <Users className="h-4 w-4" aria-hidden="true" />
+              {teamBadgeCount > 0 && (
+                <span className="absolute top-1 right-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full bg-[#2D4A3E] px-1 text-[9px] font-bold text-white">
+                  {teamBadgeCount}
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onOpenSettings}
@@ -1092,10 +1114,12 @@ export function MobileOfficeWizard({
             )}
 
             {/* Multi-select template bar */}
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
               {STYLE_TEMPLATES.map((tpl) => {
                 const checked = selectedTemplates.includes(tpl.id);
                 const activePrev = previewTemplate === tpl.id;
+                const compactLabel =
+                  tpl.id === 'ink-handprint' ? 'Tinte' : getTemplateShortLabel(tpl.id);
                 return (
                   <button
                     key={tpl.id}
@@ -1104,7 +1128,7 @@ export function MobileOfficeWizard({
                     aria-checked={checked}
                     data-testid={`mobile-tpl-${tpl.id}`}
                     onClick={() => void handleToggleTemplate(tpl.id)}
-                    className={`flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border px-1.5 text-[11px] font-semibold transition-all whitespace-nowrap ${
+                    className={`flex h-9 flex-1 items-center justify-center gap-1 rounded-xl border px-1 text-[11px] font-semibold transition-all whitespace-nowrap ${
                       checked
                         ? activePrev
                           ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white'
@@ -1113,7 +1137,7 @@ export function MobileOfficeWizard({
                     }`}
                   >
                     {checked && <Check className="h-3 w-3 shrink-0 stroke-[2.5]" aria-hidden="true" />}
-                    <span className="truncate">{getTemplateShortLabel(tpl.id)}</span>
+                    <span className="truncate">{compactLabel}</span>
                   </button>
                 );
               })}
@@ -1121,7 +1145,7 @@ export function MobileOfficeWizard({
                 type="button"
                 data-testid="mobile-tpl-all"
                 onClick={() => void handleSelectAllTemplates()}
-                className="h-9 shrink-0 rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-2.5 text-[11px] font-semibold text-[#2E5040] whitespace-nowrap"
+                className="h-9 shrink-0 rounded-xl border border-[#D8D1C3] bg-[#FAF8F4] px-2 text-[11px] font-semibold text-[#2E5040] whitespace-nowrap"
               >
                 Alle
               </button>

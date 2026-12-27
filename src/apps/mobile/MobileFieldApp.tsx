@@ -22,6 +22,7 @@ import {
   uploadFieldCaseToCloud,
 } from '../../services/firebaseSyncService';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
+import { useTeam } from '../../context/TeamContext';
 import { VaultHome } from '../../components/field/VaultHome';
 import { NameEntryView } from '../../components/field/NameEntryView';
 import {
@@ -31,6 +32,7 @@ import {
 import { CaptureReviewView } from '../../components/field/CaptureReviewView';
 import { CaseDetailView } from '../../components/field/CaseDetailView';
 import { FieldSettingsSheet } from '../../components/field/FieldSettingsSheet';
+import { TeamManagementModal } from '../../components/TeamManagementModal';
 import { AppUpdateBanner } from '../../components/AppUpdateBanner';
 import { useAppUpdater } from '../../hooks/useAppUpdater';
 import {
@@ -77,6 +79,7 @@ function buildNextCaseId(existing: FieldCase[]): string {
 export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppProps) {
   const { user, isSigningIn, authError, signInWithGoogle, signOutUser } =
     useFirebaseAuth();
+  const { profile: teamProfile, team: activeTeam, teamSyncContext, incomingInvites } = useTeam();
 
   const updater = useAppUpdater('mobil');
   const [hydrated, setHydrated] = useState(false);
@@ -85,6 +88,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
 
   const [screen, setScreen] = useState<AppScreen>('vault');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [teamModalOpen, setTeamModalOpen] = useState(false);
 
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
   const [draftPerson, setDraftPerson] = useState<ParsedFieldName | null>(null);
@@ -100,9 +104,11 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
   const casesRef = useRef<FieldCase[]>(cases);
   const settingsRef = useRef<FieldSettings>(settings);
   const userRef = useRef(user);
+  const teamSyncContextRef = useRef(teamSyncContext);
   casesRef.current = cases;
   settingsRef.current = settings;
   userRef.current = user;
+  teamSyncContextRef.current = teamSyncContext;
 
   // Hydrate vault & settings from IndexedDB on startup
   useEffect(() => {
@@ -282,7 +288,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
 
       try {
         setSyncProgressMap((prev) => ({ ...prev, [caseId]: 55 }));
-        const cloudRes = await uploadFieldCaseToCloud(target, cloudUser);
+        const cloudRes = await uploadFieldCaseToCloud(target, cloudUser, teamSyncContextRef.current);
         setSyncProgressMap((prev) => ({ ...prev, [caseId]: 100 }));
         const syncedAt = new Date().toISOString();
         setCases((prev) =>
@@ -730,12 +736,24 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome }: MobileFieldAppP
         cloudUserEmail={user?.email ?? null}
         cloudSigningIn={isSigningIn}
         cloudAuthError={authError}
+        userCode={teamProfile?.userCode ?? null}
+        teamName={activeTeam?.name ?? null}
+        pendingInviteCount={incomingInvites.length}
+        onOpenTeam={() => {
+          setSettingsOpen(false);
+          setTeamModalOpen(true);
+        }}
         onCloudSignIn={() => void handleSignInAndSendCase()}
         onCloudSignOut={() => void signOutUser()}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
         onOpenDesktopApp={onOpenDesktopApp}
         onOpenHome={onOpenHome}
+      />
+
+      <TeamManagementModal
+        isOpen={teamModalOpen}
+        onClose={() => setTeamModalOpen(false)}
       />
 
       {exitBackHintVisible && (

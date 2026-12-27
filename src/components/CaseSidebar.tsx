@@ -29,6 +29,7 @@ interface CaseSidebarProps {
   onSortChange: (order: SortOrder) => void;
   onOpenNewCase: () => void;
   onOpenSettings: () => void;
+  currentUserId?: string;
 }
 
 const FILTER_TABS: { id: CaseFilterTab; label: string }[] = [
@@ -77,6 +78,7 @@ export function CaseSidebar({
   onSortChange,
   onOpenNewCase,
   onOpenSettings,
+  currentUserId,
 }: CaseSidebarProps) {
   return (
     <aside
@@ -241,6 +243,14 @@ export function CaseSidebar({
                   <span className="truncate text-xs text-[#78746B] tabular-nums">
                     {item.caseNumber} · {formatGermanDate(item.capturedAt)}
                   </span>
+                  {item.ownerId && currentUserId && item.ownerId !== currentUserId && (
+                    <span
+                      title={`Erstellt von ${item.ownerName || item.ownerCode || 'Teammitglied'}`}
+                      className="shrink-0 truncate max-w-[100px] rounded bg-[#EEF3F0] px-1.5 py-0.5 text-[10px] font-medium text-[#2E5242]"
+                    >
+                      {item.ownerName || item.ownerCode || 'Team'}
+                    </span>
+                  )}
                 </div>
                 <div className="mt-2 flex items-center justify-between gap-2">
                   {item.archived ? (

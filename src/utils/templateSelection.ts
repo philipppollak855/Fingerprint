@@ -56,5 +56,6 @@ export function resolvePreviewTemplate(
 export function getTemplateShortLabel(id: StyleTemplateId): string {
   if (id === 'classic-white') return 'Klassisch';
   if (id === 'engraving-transparent') return 'Gravur PNG';
+  if (id === 'ink-handprint') return 'Tintenabdruck';
   return 'Karte';
 }

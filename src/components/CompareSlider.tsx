@@ -181,7 +181,7 @@ export function CompareSlider({
             Originalfoto
           </span>
           <span className="pointer-events-none absolute top-3 right-3 rounded-md bg-[#4A6B5D]/90 px-2.5 py-1 text-xs font-medium text-white backdrop-blur-xs">
-            Freigestellt
+            {templateId === 'ink-handprint' ? 'Tintenabdruck' : 'Freigestellt'}
           </span>
 
           <div
@@ -372,9 +372,11 @@ export function CompareSlider({
           {viewerMode === 'result' &&
             (isTransparentPreview
               ? 'Saubere Vorschau auf Weiß – die Export-PNG wird vollständig transparent gespeichert'
-              : templateId === 'memorial-card'
-                ? 'Druckfertige Ansicht der edlen Erinnerungskarte'
-                : 'Fertige Druck- und Übergabeansicht')}
+              : templateId === 'ink-handprint'
+                ? 'Realistischer Tintenabdruck auf neutralem Papier – wie klassisch per Hand abgenommen'
+                : templateId === 'memorial-card'
+                  ? 'Druckfertige Ansicht der edlen Erinnerungskarte'
+                  : 'Fertige Druck- und Übergabeansicht')}
         </p>
       </div>
 

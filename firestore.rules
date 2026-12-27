@@ -22,6 +22,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidUserCode(code) {
+      return code is string && code.size() == 12 && code.matches('^AT-[A-Z0-9]{4}-[A-Z0-9]{4}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -30,16 +34,145 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'philipp.pollak855@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+    function currentUserTeamId() {
+      return exists(/databases/$(database)/documents/userProfiles/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/userProfiles/$(request.auth.uid)).data.teamId
+        : '';
+    }
+
+    function isTeamMember(teamId) {
+      return isValidId(teamId) &&
+        exists(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid));
+    }
+
+    function isTeamLeader(teamId) {
+      return isValidId(teamId) &&
+        exists(/databases/$(database)/documents/teams/$(teamId)) &&
+        get(/databases/$(database)/documents/teams/$(teamId)).data.leaderUid == request.auth.uid;
+    }
+
+    function canAccessCaseData(data) {
+      return data.ownerId == request.auth.uid ||
+        (
+          'teamId' in data &&
+          data.teamId is string &&
+          data.teamId.size() > 0 &&
+          isTeamMember(data.teamId)
+        );
     }
 
     // -------------------------------------------------------------------------
     // Phase 3: Validation Blueprints (Anti-Update-Gap & Volumetric Caps)
     // -------------------------------------------------------------------------
+    function isValidUserProfile(data, uid) {
+      return data.keys().hasAll([
+          'uid',
+          'userCode',
+          'displayName',
+          'email',
+          'teamId',
+          'teamRole',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'userCode',
+          'displayName',
+          'email',
+          'teamId',
+          'teamRole',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid == uid &&
+        isValidUserCode(data.userCode) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() <= 160 &&
+        data.teamId is string && data.teamId.size() <= 128 &&
+        (data.teamId.size() == 0 || isValidId(data.teamId)) &&
+        data.teamRole in ['none', 'leader', 'member'] &&
+        ((data.teamId.size() == 0 && data.teamRole == 'none') || (data.teamId.size() > 0 && data.teamRole in ['leader', 'member'])) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserDirectoryEntry(data, userCode) {
+      return data.keys().hasAll(['uid', 'userCode', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'userCode', 'displayName', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.userCode == userCode &&
+        isValidUserCode(data.userCode) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeam(data) {
+      return data.keys().hasAll(['name', 'leaderUid', 'leaderCode', 'leaderName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'leaderUid', 'leaderCode', 'leaderName', 'createdAt', 'updatedAt']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        isValidId(data.leaderUid) &&
+        isValidUserCode(data.leaderCode) &&
+        data.leaderName is string && data.leaderName.size() >= 1 && data.leaderName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamMember(data, memberUid) {
+      return data.keys().hasAll(['uid', 'userCode', 'displayName', 'role', 'joinedAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'userCode', 'displayName', 'role', 'joinedAt', 'updatedAt']) &&
+        data.uid == memberUid &&
+        isValidId(data.uid) &&
+        isValidUserCode(data.userCode) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.role in ['leader', 'member'] &&
+        data.joinedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTeamInvite(data, inviteId) {
+      return data.keys().hasAll([
+          'teamId',
+          'teamName',
+          'invitedByUid',
+          'invitedByName',
+          'invitedByCode',
+          'targetUid',
+          'targetCode',
+          'targetName',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'teamId',
+          'teamName',
+          'invitedByUid',
+          'invitedByName',
+          'invitedByCode',
+          'targetUid',
+          'targetCode',
+          'targetName',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.teamId) &&
+        data.teamName is string && data.teamName.size() >= 1 && data.teamName.size() <= 80 &&
+        isValidId(data.invitedByUid) &&
+        data.invitedByName is string && data.invitedByName.size() >= 1 && data.invitedByName.size() <= 80 &&
+        isValidUserCode(data.invitedByCode) &&
+        isValidId(data.targetUid) &&
+        data.targetUid != data.invitedByUid &&
+        isValidUserCode(data.targetCode) &&
+        data.targetName is string && data.targetName.size() >= 1 && data.targetName.size() <= 80 &&
+        inviteId == (data.teamId + '__' + data.targetUid) &&
+        data.status in ['pending', 'accepted', 'declined', 'cancelled'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidFineTune(ft) {
       return ft is map &&
         ft.keys().hasAll(['contrast', 'brightness', 'edgeSoftness']) &&
@@ -74,6 +207,9 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'ownerId',
+          'teamId',
+          'ownerCode',
+          'ownerName',
           'caseNumber',
           'firstName',
           'lastName',
@@ -88,6 +224,9 @@ service cloud.firestore {
           'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
+        (!('teamId' in data) || (data.teamId is string && data.teamId.size() <= 128 && (data.teamId.size() == 0 || isValidId(data.teamId)))) &&
+        (!('ownerCode' in data) || (data.ownerCode is string && data.ownerCode.size() <= 20)) &&
+        (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 80)) &&
         data.caseNumber is string && data.caseNumber.size() >= 1 && data.caseNumber.size() <= 40 &&
         data.firstName is string && data.firstName.size() <= 80 &&
         data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 80 &&
@@ -138,7 +277,7 @@ service cloud.firestore {
         data.quality in ['Sehr scharf', 'Gut geeignet', 'Prüfen empfohlen'] &&
         data.selectedForProcessing is bool &&
         data.originalDataUrl is string && data.originalDataUrl.size() >= 20 && data.originalDataUrl.size() <= 750000 &&
-        (!('templateId' in data) || data.templateId in ['classic-white', 'engraving-transparent', 'memorial-card']) &&
+        (!('templateId' in data) || data.templateId in ['classic-white', 'engraving-transparent', 'ink-handprint', 'memorial-card']) &&
         (!('processedMode' in data) || data.processedMode in ['ai', 'local']) &&
         (!('fineTune' in data) || isValidFineTune(data.fineTune)) &&
         (!('fingertipMask' in data) || isValidFingertipMask(data.fingertipMask)) &&
@@ -151,9 +290,10 @@ service cloud.firestore {
     function isValidTemplateInstructions(ti) {
       return ti is map &&
         ti.keys().hasAll(['classic-white', 'engraving-transparent', 'memorial-card']) &&
-        ti.keys().hasOnly(['classic-white', 'engraving-transparent', 'memorial-card']) &&
+        ti.keys().hasOnly(['classic-white', 'engraving-transparent', 'ink-handprint', 'memorial-card']) &&
         ti['classic-white'] is string && ti['classic-white'].size() <= 1000 &&
         ti['engraving-transparent'] is string && ti['engraving-transparent'].size() <= 1000 &&
+        (!('ink-handprint' in ti) || (ti['ink-handprint'] is string && ti['ink-handprint'].size() <= 1000)) &&
         ti['memorial-card'] is string && ti['memorial-card'].size() <= 1000;
     }
 
@@ -167,19 +307,21 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'ownerId',
+          'archiveBasePath',
           'archivePathSyntax',
           'usbFolderPrefix',
           'templateInstructions',
           'updatedAt'
         ]) &&
         data.ownerId == userId &&
+        (!('archiveBasePath' in data) || (data.archiveBasePath is string && data.archiveBasePath.size() <= 260)) &&
         data.archivePathSyntax is string && data.archivePathSyntax.size() >= 1 && data.archivePathSyntax.size() <= 160 &&
         data.usbFolderPrefix is string && data.usbFolderPrefix.size() >= 1 && data.usbFolderPrefix.size() <= 80 &&
         isValidTemplateInstructions(data.templateInstructions) &&
         data.updatedAt is timestamp;
     }
 
-    function isValidGlobalSettings(data) {
+    function isValidTeamSettings(data) {
       return data.keys().hasAll([
           'archiveBasePath',
           'archivePathSyntax',
@@ -205,7 +347,7 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
-    function isValidGlobalAttachment(data) {
+    function isValidOfficeAttachment(data) {
       return data.keys().hasAll([
           'name',
           'description',
@@ -246,81 +388,371 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Collection: /admins/{uid} (read own marker only; never client-writable)
+    // Collection: /userProfiles/{uid} (PII strictly isolated to owner)
     // -------------------------------------------------------------------------
-    match /admins/{uid} {
+    match /userProfiles/{uid} {
       allow get: if isVerified() && isValidId(uid) && request.auth.uid == uid;
-      allow list, create, update, delete: if false;
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().teamId == '' &&
+        incoming().teamRole == 'none' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(uid) &&
+        request.auth.uid == uid &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().userCode == existing().userCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Update display name / email
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']) ||
+          // Action 2: Sync team pointer when leaving/clearing team
+          (
+            incoming().teamId == '' &&
+            incoming().teamRole == 'none' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['teamId', 'teamRole', 'updatedAt'])
+          ) ||
+          // Action 3: Sync team pointer to a team where user IS (or atomically becomes) a real member
+          (
+            incoming().teamId.size() > 0 &&
+            existsAfter(/databases/$(database)/documents/teams/$(incoming().teamId)/members/$(uid)) &&
+            getAfter(/databases/$(database)/documents/teams/$(incoming().teamId)/members/$(uid)).data.role == incoming().teamRole &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['teamId', 'teamRole', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
     }
 
     // -------------------------------------------------------------------------
-    // Collection: /userSettings/{userId} (strict PII & owner isolation)
+    // Collection: /userDirectory/{userCode} (Non-PII exact-ID lookup only)
+    // -------------------------------------------------------------------------
+    match /userDirectory/{userCode} {
+      allow get: if isVerified() && isValidUserCode(userCode);
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidUserCode(userCode) &&
+        isValidUserDirectoryEntry(incoming(), userCode) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidUserCode(userCode) &&
+        isValidUserDirectoryEntry(incoming(), userCode) &&
+        existing().uid == request.auth.uid &&
+        incoming().uid == existing().uid &&
+        incoming().userCode == existing().userCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /teams/{teamId} (Team Leader governed workspace)
+    // -------------------------------------------------------------------------
+    match /teams/{teamId} {
+      allow get: if isVerified() && isValidId(teamId) && (resource == null || isTeamMember(teamId));
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidId(teamId) &&
+        isValidTeam(incoming()) &&
+        incoming().leaderUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(teamId) &&
+        isValidTeam(incoming()) &&
+        existing().leaderUid == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Team Leader renames the team
+          (
+            incoming().leaderUid == existing().leaderUid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          ) ||
+          // Action 2: Team Leader transfers leadership to an existing team member
+          (
+            exists(/databases/$(database)/documents/teams/$(teamId)/members/$(incoming().leaderUid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['leaderUid', 'leaderCode', 'leaderName', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(teamId) && existing().leaderUid == request.auth.uid;
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /teams/{teamId}/members/{memberUid} (Master Gate)
+      // -----------------------------------------------------------------------
+      match /members/{memberUid} {
+        function parentTeamExistsAfter() {
+          return existsAfter(/databases/$(database)/documents/teams/$(teamId));
+        }
+
+        function parentTeamData() {
+          return get(/databases/$(database)/documents/teams/$(teamId)).data;
+        }
+
+        allow get: if isVerified() && isValidId(teamId) && isValidId(memberUid) &&
+          (isTeamMember(teamId) || request.auth.uid == memberUid);
+
+        allow list: if isVerified() && isValidId(teamId) && isTeamMember(teamId);
+
+        allow create: if isVerified() &&
+          isValidId(teamId) &&
+          isValidId(memberUid) &&
+          isValidTeamMember(incoming(), memberUid) &&
+          incoming().joinedAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            // Action 1: Team creator registers themselves as leader in the creation batch
+            (
+              memberUid == request.auth.uid &&
+              incoming().role == 'leader' &&
+              parentTeamExistsAfter() &&
+              getAfter(/databases/$(database)/documents/teams/$(teamId)).data.leaderUid == request.auth.uid
+            ) ||
+            // Action 2: Invited user accepts a genuine pending leader-issued invite atomically
+            (
+              memberUid == request.auth.uid &&
+              incoming().role == 'member' &&
+              exists(/databases/$(database)/documents/teams/$(teamId)) &&
+              exists(/databases/$(database)/documents/teamInvites/$(teamId + '__' + memberUid)) &&
+              get(/databases/$(database)/documents/teamInvites/$(teamId + '__' + memberUid)).data.status == 'pending' &&
+              getAfter(/databases/$(database)/documents/teamInvites/$(teamId + '__' + memberUid)).data.status == 'accepted'
+            )
+          );
+
+        allow update: if isVerified() &&
+          isValidId(teamId) &&
+          isValidId(memberUid) &&
+          isValidTeamMember(incoming(), memberUid) &&
+          incoming().uid == existing().uid &&
+          incoming().userCode == existing().userCode &&
+          incoming().joinedAt == existing().joinedAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/teams/$(teamId)) &&
+          (
+            // Action 1: Team Leader promotes/demotes role during leadership transfer
+            (
+              parentTeamData().leaderUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+            ) ||
+            // Action 2: Member updates own display name
+            (
+              memberUid == request.auth.uid &&
+              incoming().role == existing().role &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(teamId) &&
+          isValidId(memberUid) &&
+          (
+            // Team Leader removes a member or dissolves team
+            (exists(/databases/$(database)/documents/teams/$(teamId)) && parentTeamData().leaderUid == request.auth.uid) ||
+            // Regular member leaves team voluntarily
+            (memberUid == request.auth.uid && existing().role == 'member')
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /teams/{teamId}/settings/{settingsId} (Team-only Office Settings)
+      // -----------------------------------------------------------------------
+      match /settings/{settingsId} {
+        allow get: if isVerified() && isValidId(teamId) && settingsId == 'office' && isTeamMember(teamId);
+        allow list: if false;
+
+        allow create: if isVerified() &&
+          isValidId(teamId) &&
+          settingsId == 'office' &&
+          isTeamMember(teamId) &&
+          isValidTeamSettings(incoming()) &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerified() &&
+          isValidId(teamId) &&
+          settingsId == 'office' &&
+          isTeamMember(teamId) &&
+          isValidTeamSettings(incoming()) &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'archiveBasePath',
+            'archivePathSyntax',
+            'usbFolderPrefix',
+            'templateInstructions',
+            'updatedBy',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerified() && isValidId(teamId) && settingsId == 'office' && isTeamLeader(teamId);
+
+        match /attachments/{attachmentId} {
+          allow get: if isVerified() && isValidId(teamId) && settingsId == 'office' && isValidId(attachmentId) && isTeamMember(teamId);
+          allow list: if isVerified() && isValidId(teamId) && settingsId == 'office' && isTeamMember(teamId);
+
+          allow create: if isVerified() &&
+            isValidId(teamId) &&
+            settingsId == 'office' &&
+            isValidId(attachmentId) &&
+            isTeamMember(teamId) &&
+            isValidOfficeAttachment(incoming()) &&
+            incoming().updatedAt == request.time;
+
+          allow update: if isVerified() &&
+            isValidId(teamId) &&
+            settingsId == 'office' &&
+            isValidId(attachmentId) &&
+            isTeamMember(teamId) &&
+            isValidOfficeAttachment(incoming()) &&
+            incoming().updatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'description',
+              'enabledByDefault',
+              'mimeType',
+              'dataUrl',
+              'sizeBytes',
+              'updatedBy',
+              'updatedAt'
+            ]);
+
+          allow delete: if isVerified() && isValidId(teamId) && settingsId == 'office' && isValidId(attachmentId) && isTeamMember(teamId);
+        }
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /teamInvites/{inviteId} (Deterministic `${teamId}__${targetUid}`)
+    // -------------------------------------------------------------------------
+    match /teamInvites/{inviteId} {
+      allow get: if isVerified() && isValidId(inviteId) && (
+        resource == null ||
+        existing().targetUid == request.auth.uid ||
+        existing().invitedByUid == request.auth.uid ||
+        isTeamLeader(existing().teamId)
+      );
+
+      allow list: if isVerified() && (
+        resource.data.targetUid == request.auth.uid ||
+        resource.data.invitedByUid == request.auth.uid
+      );
+
+      allow create: if isVerified() &&
+        isValidId(inviteId) &&
+        isValidTeamInvite(incoming(), inviteId) &&
+        incoming().invitedByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isTeamLeader(incoming().teamId) &&
+        exists(/databases/$(database)/documents/userDirectory/$(incoming().targetCode));
+
+      allow update: if isVerified() &&
+        isValidId(inviteId) &&
+        isValidTeamInvite(incoming(), inviteId) &&
+        incoming().teamId == existing().teamId &&
+        incoming().targetUid == existing().targetUid &&
+        incoming().targetCode == existing().targetCode &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Invited user accepts or declines a pending invite
+          (
+            existing().targetUid == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status in ['accepted', 'declined'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Action 2: Team Leader cancels a pending invite
+          (
+            isTeamLeader(existing().teamId) &&
+            existing().status == 'pending' &&
+            incoming().status == 'cancelled' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Action 3: Team Leader re-issues an invite to a user whose previous invite closed
+          (
+            isTeamLeader(existing().teamId) &&
+            existing().status in ['declined', 'cancelled', 'accepted'] &&
+            incoming().status == 'pending' &&
+            incoming().invitedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'teamName',
+              'invitedByUid',
+              'invitedByName',
+              'invitedByCode',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified() && isValidId(inviteId) && (
+        isTeamLeader(existing().teamId) ||
+        existing().targetUid == request.auth.uid
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /userSettings/{userId} (Strictly private solo settings)
     // -------------------------------------------------------------------------
     match /userSettings/{userId} {
-      allow get: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow get: if isVerified() && isValidId(userId) && request.auth.uid == userId;
       allow list: if false;
+
       allow create: if isVerified() &&
         isValidId(userId) &&
         request.auth.uid == userId &&
         isValidUserSettings(incoming(), userId) &&
         incoming().updatedAt == request.time;
+
       allow update: if isVerified() &&
         isValidId(userId) &&
+        request.auth.uid == userId &&
         isValidUserSettings(incoming(), userId) &&
         incoming().ownerId == existing().ownerId &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'archivePathSyntax',
-          'usbFolderPrefix',
-          'templateInstructions',
-          'updatedAt'
-        ]) &&
-        (request.auth.uid == userId || isAdmin());
-      allow delete: if isVerified() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
-    }
-
-    // -------------------------------------------------------------------------
-    // Collection: /globalSettings/{settingsId} (Global Begleitdokumente & Archivpfad)
-    // -------------------------------------------------------------------------
-    match /globalSettings/{settingsId} {
-      allow get: if isVerified() && settingsId == 'office';
-      allow list: if false;
-      allow create: if isVerified() &&
-        settingsId == 'office' &&
-        isValidGlobalSettings(incoming()) &&
-        incoming().updatedAt == request.time;
-      allow update: if isVerified() &&
-        settingsId == 'office' &&
-        isValidGlobalSettings(incoming()) &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'archiveBasePath',
           'archivePathSyntax',
           'usbFolderPrefix',
           'templateInstructions',
-          'updatedBy',
           'updatedAt'
         ]);
-      allow delete: if false;
+
+      allow delete: if isVerified() && isValidId(userId) && request.auth.uid == userId;
 
       match /attachments/{attachmentId} {
-        function parentGlobalExists() {
-          return exists(/databases/$(database)/documents/globalSettings/$(settingsId));
-        }
+        allow get: if isVerified() && isValidId(userId) && isValidId(attachmentId) && request.auth.uid == userId;
+        allow list: if isVerified() && isValidId(userId) && request.auth.uid == userId;
 
-        allow get: if isVerified() && settingsId == 'office' && isValidId(attachmentId) && parentGlobalExists();
-        allow list: if isVerified() && settingsId == 'office' && parentGlobalExists();
         allow create: if isVerified() &&
-          settingsId == 'office' &&
+          isValidId(userId) &&
           isValidId(attachmentId) &&
-          parentGlobalExists() &&
-          isValidGlobalAttachment(incoming()) &&
+          request.auth.uid == userId &&
+          isValidOfficeAttachment(incoming()) &&
           incoming().updatedAt == request.time;
+
         allow update: if isVerified() &&
-          settingsId == 'office' &&
+          isValidId(userId) &&
           isValidId(attachmentId) &&
-          parentGlobalExists() &&
-          isValidGlobalAttachment(incoming()) &&
+          request.auth.uid == userId &&
+          isValidOfficeAttachment(incoming()) &&
           incoming().updatedAt == request.time &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'name',
@@ -332,21 +764,34 @@ service cloud.firestore {
             'updatedBy',
             'updatedAt'
           ]);
-        allow delete: if isVerified() && settingsId == 'office' && isValidId(attachmentId) && parentGlobalExists();
+
+        allow delete: if isVerified() && isValidId(userId) && isValidId(attachmentId) && request.auth.uid == userId;
       }
     }
 
     // -------------------------------------------------------------------------
-    // Collection: /cases/{caseId}
+    // Collection: /cases/{caseId} (Strict Own-Data + Active Team Member Scope)
     // -------------------------------------------------------------------------
     match /cases/{caseId} {
-      allow get: if isVerified() && isValidId(caseId) && (resource == null || existing().ownerId == request.auth.uid || isAdmin());
-      allow list: if isVerified() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow get: if isVerified() && isValidId(caseId) && (
+        resource == null || canAccessCaseData(existing())
+      );
+
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        (
+          resource.data.teamId is string &&
+          resource.data.teamId.size() > 0 &&
+          resource.data.teamId == currentUserTeamId() &&
+          exists(/databases/$(database)/documents/teams/$(currentUserTeamId())/members/$(request.auth.uid))
+        )
+      );
 
       allow create: if isVerified() &&
         isValidId(caseId) &&
         isValidCaseRecord(incoming()) &&
         incoming().ownerId == request.auth.uid &&
+        (!('teamId' in incoming()) || incoming().teamId.size() == 0 || isTeamMember(incoming().teamId)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
 
@@ -356,34 +801,44 @@ service cloud.firestore {
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
+        canAccessCaseData(existing()) &&
         (
-          isAdmin() ||
+          // Action 1: Owner attaches or detaches own case to/from their active team
           (
             existing().ownerId == request.auth.uid &&
+            (!('teamId' in incoming()) || incoming().teamId.size() == 0 || isTeamMember(incoming().teamId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['teamId', 'updatedAt'])
+          ) ||
+          // Action 2: Owner or active team member updates workflow status / handover state
+          (
             existing().status != 'erledigt' &&
-            (
-              // Action 1: Update workflow status, photoCount, or handover completion
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'status',
-                'photoCount',
-                'usbSaved',
-                'archiveSaved',
-                'handoverCompletedAt',
-                'notes',
-                'updatedAt'
-              ]) ||
-              // Action 2: Correct person name or metadata
-              incoming().diff(existing()).affectedKeys().hasOnly([
-                'firstName',
-                'lastName',
-                'notes',
-                'updatedAt'
-              ])
-            )
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'photoCount',
+              'usbSaved',
+              'archiveSaved',
+              'handoverCompletedAt',
+              'notes',
+              'updatedAt'
+            ])
+          ) ||
+          // Action 3: Owner or active team member corrects person name or notes
+          (
+            existing().status != 'erledigt' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'firstName',
+              'lastName',
+              'notes',
+              'updatedAt'
+            ])
           )
         );
 
-      allow delete: if isVerified() && isValidId(caseId) && (resource == null || existing().ownerId == request.auth.uid || isAdmin());
+      allow delete: if isVerified() && isValidId(caseId) && (
+        resource == null ||
+        existing().ownerId == request.auth.uid ||
+        ('teamId' in existing() && existing().teamId is string && existing().teamId.size() > 0 && isTeamLeader(existing().teamId))
+      );
 
       // -----------------------------------------------------------------------
       // Subcollection: /cases/{caseId}/photos/{photoId} (Master Gate Enforced)
@@ -393,15 +848,16 @@ service cloud.firestore {
           return get(/databases/$(database)/documents/cases/$(caseId));
         }
 
-        function parentExistsAndOwned() {
+        function parentExistsAndAccessible() {
           return exists(/databases/$(database)/documents/cases/$(caseId)) &&
-            (parentCase().data.ownerId == request.auth.uid || isAdmin());
+            canAccessCaseData(parentCase().data);
         }
 
-        allow get: if isVerified() && isValidId(caseId) && isValidId(photoId) && parentExistsAndOwned();
+        allow get: if isVerified() && isValidId(caseId) && isValidId(photoId) && parentExistsAndAccessible();
+
         allow list: if isVerified() && isValidId(caseId) &&
-          (resource.data.ownerId == request.auth.uid || isAdmin()) &&
-          parentExistsAndOwned();
+          resource.data.caseId == caseId &&
+          parentExistsAndAccessible();
 
         allow create: if isVerified() &&
           isValidId(caseId) &&
@@ -410,7 +866,7 @@ service cloud.firestore {
           incoming().ownerId == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          parentExistsAndOwned();
+          parentExistsAndAccessible();
 
         allow update: if isVerified() &&
           isValidId(caseId) &&
@@ -420,34 +876,28 @@ service cloud.firestore {
           incoming().caseId == existing().caseId &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          parentExistsAndOwned() &&
+          parentExistsAndAccessible() &&
           (
-            isAdmin() ||
-            (
-              existing().ownerId == request.auth.uid &&
-              (
-                // Action 1: Selection / approval / non-destructive extraction parameters
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'selectedForProcessing',
-                  'templateId',
-                  'processedMode',
-                  'fineTune',
-                  'fingertipMask',
-                  'aiQualityNote',
-                  'approvedForHandover',
-                  'updatedAt'
-                ]) ||
-                // Action 2: Update finger label or quality assessment
-                incoming().diff(existing()).affectedKeys().hasOnly([
-                  'label',
-                  'quality',
-                  'updatedAt'
-                ])
-              )
-            )
+            // Action 1: Selection / approval / non-destructive extraction parameters
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'selectedForProcessing',
+              'templateId',
+              'processedMode',
+              'fineTune',
+              'fingertipMask',
+              'aiQualityNote',
+              'approvedForHandover',
+              'updatedAt'
+            ]) ||
+            // Action 2: Update finger label or quality assessment
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'label',
+              'quality',
+              'updatedAt'
+            ])
           );
 
-        allow delete: if isVerified() && isValidId(caseId) && isValidId(photoId) && parentExistsAndOwned();
+        allow delete: if isVerified() && isValidId(caseId) && isValidId(photoId) && parentExistsAndAccessible();
       }
     }
   }
