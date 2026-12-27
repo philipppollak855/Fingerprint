@@ -83,12 +83,11 @@ export interface AiInkHandprintResult {
 
 /**
  * Calls the server-side Gemini image generation endpoint (`gemini-nano-banana-3`)
- * to render an authentic hand-stamped black ink-pad fingerprint modeled after
- * the user's reference style while preserving the person's exact papillary ridges.
+ * to render an authentic hand-stamped black ink-pad fingerprint from the clean
+ * rasterized SVG ridge lines modeled after the user's reference style.
  */
 export async function requestAiInkHandprint(params: {
-  extractedImageDataUrl: string;
-  originalImageDataUrl?: string;
+  svgLinesImageDataUrl: string;
   customInstruction?: string;
 }): Promise<AiInkHandprintResult> {
   try {
@@ -98,8 +97,7 @@ export async function requestAiInkHandprint(params: {
         'Content-Type': 'application/json',
       }),
       body: JSON.stringify({
-        extractedImageDataUrl: params.extractedImageDataUrl,
-        originalImageDataUrl: params.originalImageDataUrl,
+        svgLinesImageDataUrl: params.svgLinesImageDataUrl,
         customInstruction: params.customInstruction,
       }),
     });

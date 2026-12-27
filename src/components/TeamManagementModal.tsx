@@ -36,7 +36,11 @@ export const TeamManagementModal: React.FC<TeamManagementModalProps> = ({
       aria-modal="true"
       aria-label={team ? `Teamansicht ${team.name}` : 'Benutzer-ID und Teamverwaltung'}
     >
-      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[#E2DDD4] bg-[#F6F4EE] shadow-2xl">
+      <div
+        className={`flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-[#E2DDD4] bg-[#F6F4EE] shadow-2xl transition-all ${
+          team ? 'max-w-5xl' : 'max-w-3xl'
+        }`}
+      >
         <div className="flex items-start justify-between gap-4 border-b border-[#E6E2D8] bg-white px-6 py-4">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#2F4F42]/10 text-[#2F4F42]">

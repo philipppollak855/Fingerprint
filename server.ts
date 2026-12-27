@@ -661,19 +661,19 @@ async function startServer() {
   app.post('/api/generate-ink-print', requireAiEndpointAuth, async (req, res) => {
     try {
       const body = req.body as {
+        svgLinesImageDataUrl?: string;
         extractedImageDataUrl?: string;
-        originalImageDataUrl?: string;
         customInstruction?: string;
       };
 
-      const extractedImage = parseBase64ImageDataUrl(body?.extractedImageDataUrl);
-      const originalImage = parseBase64ImageDataUrl(body?.originalImageDataUrl);
-      const primarySubject = extractedImage ?? originalImage;
+      const svgLinesImage =
+        parseBase64ImageDataUrl(body?.svgLinesImageDataUrl) ??
+        parseBase64ImageDataUrl(body?.extractedImageDataUrl);
 
-      if (!primarySubject) {
+      if (!svgLinesImage) {
         res.status(400).json({
           code: 'INVALID_IMAGE',
-          message: 'Es wurde kein gültiges Fingerabdruck-Bild für den KI-Tintenabdruck übermittelt.',
+          message: 'Es wurden keine gültigen SVG-Abdrucklinien für den KI-Tintenabdruck übermittelt.',
         });
         return;
       }
@@ -690,8 +690,7 @@ async function startServer() {
 
       const styleReferenceImage = loadInkStyleReference();
       const inputBlocks = buildInkPrintInteractionInput({
-        extractedImage: primarySubject,
-        originalImage: extractedImage && originalImage ? originalImage : null,
+        svgLinesImage,
         styleReferenceImage,
         customInstruction:
           typeof body?.customInstruction === 'string' ? body.customInstruction : undefined,

@@ -34,6 +34,7 @@ import {
   isValidUserCode,
   normalizeTeamCode,
   normalizeUserCode,
+  shouldTreatSnapshotAsMembershipLoss,
 } from '../utils/teamLogic';
 import { sanitizeFirestoreId } from './firebaseSyncService';
 
@@ -897,7 +898,9 @@ export function subscribeOutgoingTeamInvites(
 
 /**
  * Live-subscribes to a team document + its members subcollection.
- * Also reports when the user's membership was revoked or the team was dissolved.
+ * Ignores initial empty local-cache snapshots (`fromCache: true`) and double-checks
+ * with a direct server `getDoc` before ever reporting membership loss so a newly
+ * created or joined team is NEVER wiped by a Firestore cache/propagation race.
  */
 export function subscribeTeamDetails(
   teamId: string,
@@ -906,21 +909,71 @@ export function subscribeTeamDetails(
   onMembersUpdate: (members: TeamMember[]) => void,
   onMembershipLost: () => void,
 ): Unsubscribe {
+  let active = true;
+  let verifyingLoss = false;
+  let reportedLoss = false;
+
+  const verifyMembershipLossBeforeReporting = async () => {
+    if (!active || verifyingLoss || reportedLoss) return;
+    verifyingLoss = true;
+    try {
+      // Check own membership document directly first (allowed by rules even if team query raced)
+      const memberSnap = await getDoc(doc(db, 'teams', teamId, 'members', currentUid));
+      if (!active) return;
+
+      if (memberSnap.exists()) {
+        // User IS still a member! Hydrate team doc directly instead of falsely revoking.
+        const teamSnap = await getDoc(doc(db, 'teams', teamId));
+        if (!active) return;
+        if (teamSnap.exists()) {
+          onTeamUpdate(parseTeamInfo(teamSnap.id, teamSnap.data() as Record<string, unknown>));
+          return;
+        }
+      }
+
+      // Confirmed absent on server: genuine removal or team dissolution
+      reportedLoss = true;
+      onTeamUpdate(null);
+      onMembersUpdate([]);
+      onMembershipLost();
+    } catch (err) {
+      if (!active) return;
+      const msg = String((err as { message?: string })?.message ?? '').toLowerCase();
+      if (msg.includes('permission') || msg.includes('insufficient')) {
+        reportedLoss = true;
+        onTeamUpdate(null);
+        onMembersUpdate([]);
+        onMembershipLost();
+      }
+      // Transient offline / network errors are ignored so team state stays intact
+    } finally {
+      verifyingLoss = false;
+    }
+  };
+
   const unsubTeam = onSnapshot(
     doc(db, 'teams', teamId),
     (snap) => {
+      if (!active) return;
       if (!snap.exists()) {
-        onTeamUpdate(null);
-        onMembershipLost();
+        if (
+          shouldTreatSnapshotAsMembershipLoss({
+            fromCache: snap.metadata.fromCache,
+            hasPendingWrites: snap.metadata.hasPendingWrites,
+            isPresent: false,
+          })
+        ) {
+          void verifyMembershipLossBeforeReporting();
+        }
         return;
       }
       onTeamUpdate(parseTeamInfo(snap.id, snap.data() as Record<string, unknown>));
     },
     (error) => {
+      if (!active) return;
       const msg = String(error?.message ?? '').toLowerCase();
       if (msg.includes('permission') || msg.includes('insufficient')) {
-        onTeamUpdate(null);
-        onMembershipLost();
+        void verifyMembershipLossBeforeReporting();
       }
     },
   );
@@ -928,6 +981,7 @@ export function subscribeTeamDetails(
   const unsubMembers = onSnapshot(
     query(collection(db, 'teams', teamId, 'members'), limit(50)),
     (snap) => {
+      if (!active) return;
       const members = snap.docs
         .map((d) => parseTeamMember(d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => {
@@ -936,22 +990,30 @@ export function subscribeTeamDetails(
         });
       const stillMember = members.some((m) => m.uid === currentUid);
       if (!stillMember) {
-        onMembersUpdate([]);
-        onMembershipLost();
+        if (
+          shouldTreatSnapshotAsMembershipLoss({
+            fromCache: snap.metadata.fromCache,
+            hasPendingWrites: snap.metadata.hasPendingWrites,
+            isPresent: false,
+          })
+        ) {
+          void verifyMembershipLossBeforeReporting();
+        }
         return;
       }
       onMembersUpdate(members);
     },
     (error) => {
+      if (!active) return;
       const msg = String(error?.message ?? '').toLowerCase();
       if (msg.includes('permission') || msg.includes('insufficient')) {
-        onMembersUpdate([]);
-        onMembershipLost();
+        void verifyMembershipLossBeforeReporting();
       }
     },
   );
 
   return () => {
+    active = false;
     unsubTeam();
     unsubMembers();
   };

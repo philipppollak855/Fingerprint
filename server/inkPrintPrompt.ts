@@ -4,8 +4,9 @@ export interface ParsedDataUrlImage {
 }
 
 export interface InkPrintPromptInputParams {
-  extractedImage: ParsedDataUrlImage;
-  originalImage?: ParsedDataUrlImage | null;
+  /** Clean black-on-white rasterized SVG vector ridge lines of the person's fingerprint (Image 1) */
+  svgLinesImage: ParsedDataUrlImage;
+  /** User's hand-stamped ink reference photo (Image 2 — ink texture & style reference ONLY) */
   styleReferenceImage?: ParsedDataUrlImage | null;
   customInstruction?: string;
 }
@@ -55,8 +56,11 @@ export function parseBase64ImageDataUrl(raw: unknown): ParsedDataUrlImage | null
 
 /**
  * Builds the multimodal input array for `gemini-nano-banana-3` via `ai.interactions.create`.
- * Keeps the subject person's exact papillary ridge geometry from Image 1 while matching the
- * authentic hand-stamped black stamp-pad ink look of the bundled style reference image.
+ * Sends ONLY:
+ *  - Image 1: Clean black-on-white SVG vector ridge lines of the actual person's fingerprint
+ *  - Image 2: The user's authentic hand-stamped ink-pad reference image (texture/style ONLY)
+ * Never includes the raw skin photograph so the output strictly follows the SVG vector geometry
+ * while matching the user's exact hand-stamped black stamp-pad ink aesthetic.
  */
 export function buildInkPrintInteractionInput(
   params: InkPrintPromptInputParams,
@@ -64,21 +68,10 @@ export function buildInkPrintInteractionInput(
   const blocks: InteractionContentBlock[] = [
     {
       type: 'image',
-      data: params.extractedImage.base64Data,
-      mime_type: params.extractedImage.mimeType,
+      data: params.svgLinesImage.base64Data,
+      mime_type: params.svgLinesImage.mimeType,
     },
   ];
-
-  let refIndex = 2;
-  const hasOriginal = Boolean(params.originalImage?.base64Data);
-  if (params.originalImage?.base64Data) {
-    blocks.push({
-      type: 'image',
-      data: params.originalImage.base64Data,
-      mime_type: params.originalImage.mimeType,
-    });
-    refIndex = 3;
-  }
 
   const hasStyleRef = Boolean(params.styleReferenceImage?.base64Data);
   if (params.styleReferenceImage?.base64Data) {
@@ -92,27 +85,22 @@ export function buildInkPrintInteractionInput(
   const extraNote = (params.customInstruction || '').trim().slice(0, 600);
 
   const promptLines = [
-    'Create a single ultra-authentic, high-contrast black hand-stamped ink-pad fingerprint impression on a pure solid flat white (#FFFFFF) neutral background.',
+    'Transform the clean black vector SVG fingerprint lines in Image 1 into a single ultra-authentic, high-contrast black hand-stamped ink-pad fingerprint impression on a pure solid flat white (#FFFFFF) background.',
     '',
-    'STRICT ANATOMICAL FIDELITY (MOST IMPORTANT):',
-    '- Image 1 is the EXACT papillary ridge pattern of the real person. Preserve the EXACT ridge flow, whorl/loop/arch center, ridge spacing, bifurcations, orientation, and oval fingertip proportions from Image 1.',
-    ...(hasOriginal
-      ? [
-          '- Image 2 is the original macro fingertip photograph for natural outer fingertip contour and skin contact reference only. Remove all skin color, flesh tones, and photo background completely.',
-        ]
-      : []),
+    'ROLE OF EACH INPUT IMAGE (STRICT — DO NOT VIOLATE):',
+    '- Image 1 is the EXACT SVG vector line blueprint of the real person\'s fingerprint. You MUST trace and preserve EVERY ridge path, whorl/loop/arch core, ridge spacing, bifurcation, curve direction, and outer oval fingertip silhouette from Image 1 with 1:1 anatomical fidelity. Do NOT invent a new pattern and do NOT alter the fingerprint shape.',
     ...(hasStyleRef
       ? [
-          `- Image ${refIndex} is the INK TEXTURE & STYLE REFERENCE ONLY. Match the EXACT visual printing look of Image ${refIndex} — DO NOT copy the fingerprint pattern or whorl shape from Image ${refIndex}.`,
+          '- Image 2 is the INK MATERIAL & STAMPING TEXTURE REFERENCE ONLY. Match the exact visual ink-pad printing texture, black ink roughness, sweat-pore micro-dots, and dry edge stippling of Image 2 — NEVER copy the fingerprint pattern, whorl, or outline from Image 2.',
         ]
       : []),
     '',
-    'EXACT HAND-STAMPED INK STYLE TO MATCH:',
-    '- Strictly monochromatic deep matte black stamp-pad ink (#050505 to #181818) stamped by hand onto pure solid crisp white (#FFFFFF).',
-    '- Organic rough, slightly granular black ink edges along every ridge, with tiny natural irregular white sweat-pore dots and micro-breaks along the ink ridges, exactly as when a real human fingertip is pressed onto an ink pad and rolled onto bright white card stock.',
-    '- Subtle natural hand-pressure variation: firm rich black ink in the center contact area, tapering naturally near the curved top, sides, and bottom rim into slightly thinner, drier ridges and crisp tiny black ink specks/stipples on pure white (never soft blurry gray fog).',
-    '- Pure solid #FFFFFF white background everywhere outside the ink ridges — ZERO paper texture tint, ZERO beige/yellow cast, ZERO gray vignette, ZERO drop shadows, ZERO frames, ZERO borders, ZERO text, ZERO watermarks, and ZERO extra objects.',
-    '- Centered vertical portrait composition with generous clean pure-white margin around the entire fingerprint impression.',
+    'EXACT HAND-STAMPED INK STYLE TO APPLY TO ALL OF IMAGE 1\'S SVG LINES (CENTER TO EDGE):',
+    '- Do NOT leave smooth, crisp, or digitally uniform black vector edges anywhere — not even in the center! Transform EVERY SINGLE ridge line across the entire fingerprint (center whorl/loop, middle zone, and outer rim) from smooth vector strokes into heavily textured, tactile hand-stamped black stamp-pad ink (#050505 to #181818) matching Image 2.',
+    '- Add pronounced rough, jagged, organic ink-pad grain along BOTH edges of every black ridge line, plus abundant tiny irregular white sweat-pore pinholes, microscopic white breaks, and uneven ink pooling INSIDE every dark ridge band (just like Image 2, where every ridge is visibly mottled with tiny white pores and granular ink texture).',
+    '- Apply authentic hand-stamped pressure variation across the whole print: rich saturated granular black ink with distinct white sweat pores through the main contact area, slightly lighter dry-ink stippling in micro-patches across the interior, and crisp dry-ink stippled breakup along the outer oval rim onto pure white (never blurry gray airbrush or soft fog).',
+    '- 100% pure solid flat #FFFFFF white background everywhere outside the black ink marks — ZERO paper tint, ZERO beige/yellow color cast, ZERO gray vignette, ZERO drop shadows, ZERO borders, ZERO text, ZERO watermarks, and ZERO extra elements.',
+    '- Keep the fingerprint centered in vertical 3:4 portrait framing with generous clean pure-white margin around all sides.',
     ...(extraNote ? ['', `Additional user preference: ${extraNote}`] : []),
   ];
 

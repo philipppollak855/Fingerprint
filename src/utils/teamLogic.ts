@@ -182,3 +182,57 @@ export function buildUserScopedStorageKey(baseKey: string, uid?: string | null):
   const cleanUid = (uid ?? '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
   return cleanUid ? `${baseKey}__u_${cleanUid}` : baseKey;
 }
+
+/**
+ * Grace window (ms) right after creating or joining a team during which stale
+ * cached Firestore snapshots (`teamId: ""` or empty `members` cache) must never
+ * wipe the newly established team state.
+ */
+export const TEAM_JOIN_GRACE_MS = 15_000;
+
+export interface TeamJoinGraceState {
+  teamId: string;
+  untilMs: number;
+}
+
+export function isWithinTeamJoinGraceWindow(
+  grace: TeamJoinGraceState | null | undefined,
+  teamId: string,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!grace || !teamId) return false;
+  return grace.teamId === teamId && nowMs < grace.untilMs;
+}
+
+/**
+ * Prevents a stale cached `userProfiles/{uid}` snapshot with `teamId: ""` from
+ * overwriting an active optimistic `teamId` immediately after creating/joining a team.
+ */
+export function shouldIgnoreStaleEmptyProfileTeamId(params: {
+  nextTeamId: string;
+  recentJoin: TeamJoinGraceState | null | undefined;
+  nowMs?: number;
+}): boolean {
+  const { nextTeamId, recentJoin, nowMs = Date.now() } = params;
+  if (nextTeamId) return false;
+  if (!recentJoin) return false;
+  return nowMs < recentJoin.untilMs;
+}
+
+/**
+ * Determines whether a Firestore `onSnapshot` emission indicating missing team/member
+ * data is authoritative enough to start a membership-loss verification check.
+ * Initial local cache snapshots (`fromCache: true`) and pending local writes MUST NEVER
+ * revoke a user's team membership.
+ */
+export function shouldTreatSnapshotAsMembershipLoss(params: {
+  fromCache: boolean;
+  hasPendingWrites?: boolean;
+  isPresent: boolean;
+}): boolean {
+  if (params.isPresent) return false;
+  if (params.fromCache) return false;
+  if (params.hasPendingWrites) return false;
+  return true;
+}
+

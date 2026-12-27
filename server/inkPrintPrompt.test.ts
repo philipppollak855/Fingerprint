@@ -18,38 +18,39 @@ test('parseBase64ImageDataUrl parses valid PNG and JPEG data URLs and rejects in
   assert.equal(parseBase64ImageDataUrl(''), null);
 });
 
-test('buildInkPrintInteractionInput includes extracted ridge image, optional original, style reference, and strict fidelity prompt', () => {
+test('buildInkPrintInteractionInput sends ONLY Image 1 (SVG vector lines) + Image 2 (style reference) and strict SVG fidelity prompt', () => {
   const parts = buildInkPrintInteractionInput({
-    extractedImage: { mimeType: 'image/png', base64Data: 'U1VCSkVDVA==' },
-    originalImage: { mimeType: 'image/jpeg', base64Data: 'T1JJR0lOQUw=' },
-    styleReferenceImage: { mimeType: 'image/jpeg', base64Data: 'UkVGRVJFTkNF' },
-  });
-
-  assert.equal(parts.length, 4);
-  assert.equal(parts[0].type, 'image');
-  if (parts[0].type === 'image') assert.equal(parts[0].data, 'U1VCSkVDVA==');
-  assert.equal(parts[1].type, 'image');
-  if (parts[1].type === 'image') assert.equal(parts[1].data, 'T1JJR0lOQUw=');
-  assert.equal(parts[2].type, 'image');
-  if (parts[2].type === 'image') assert.equal(parts[2].data, 'UkVGRVJFTkNF');
-  assert.equal(parts[3].type, 'text');
-  if (parts[3].type === 'text') {
-    assert.match(parts[3].text, /Image 1/i);
-    assert.match(parts[3].text, /pure solid/i);
-    assert.match(parts[3].text, /DO NOT copy/i);
-  }
-});
-
-test('buildInkPrintInteractionInput works without optional original photo', () => {
-  const parts = buildInkPrintInteractionInput({
-    extractedImage: { mimeType: 'image/png', base64Data: 'U1VCSkVDVA==' },
+    svgLinesImage: { mimeType: 'image/png', base64Data: 'U1ZHTElORVM=' },
     styleReferenceImage: { mimeType: 'image/jpeg', base64Data: 'UkVGRVJFTkNF' },
   });
 
   assert.equal(parts.length, 3);
   assert.equal(parts[0].type, 'image');
+  if (parts[0].type === 'image') assert.equal(parts[0].data, 'U1ZHTElORVM=');
   assert.equal(parts[1].type, 'image');
+  if (parts[1].type === 'image') assert.equal(parts[1].data, 'UkVGRVJFTkNF');
   assert.equal(parts[2].type, 'text');
+  if (parts[2].type === 'text') {
+    assert.match(parts[2].text, /Image 1/i);
+    assert.match(parts[2].text, /SVG/i);
+    assert.match(parts[2].text, /pure solid/i);
+    assert.match(parts[2].text, /NEVER copy/i);
+  }
+});
+
+test('buildInkPrintInteractionInput works when optional style reference is absent', () => {
+  const parts = buildInkPrintInteractionInput({
+    svgLinesImage: { mimeType: 'image/png', base64Data: 'U1ZHTElORVM=' },
+    styleReferenceImage: null,
+    customInstruction: 'etwas trockenere Tinte am Rand',
+  });
+
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0].type, 'image');
+  assert.equal(parts[1].type, 'text');
+  if (parts[1].type === 'text') {
+    assert.match(parts[1].text, /trockenere Tinte/);
+  }
 });
 
 test('extractGeneratedImageFromInteraction extracts image from output_image, outputs, and steps', () => {

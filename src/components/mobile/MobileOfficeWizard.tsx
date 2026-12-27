@@ -62,7 +62,10 @@ import {
   normalizeCardRotationDeg,
   resolveCardPrintTransform,
 } from '../../utils/cardText';
-import { processFingerprintOutputs } from '../../utils/imageProcessor';
+import {
+  processFingerprintOutputs,
+  rasterizeSvgDataUrlToWhitePng,
+} from '../../utils/imageProcessor';
 import {
   ALL_STYLE_TEMPLATE_IDS,
   getPhotoSelectedTemplates,
@@ -192,6 +195,7 @@ export function MobileOfficeWizard({
   const [fineTuneSheetOpen, setFineTuneSheetOpen] = useState(false);
   const [cardTextSheetOpen, setCardTextSheetOpen] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [renderBusy, setRenderBusy] = useState(false);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
@@ -376,15 +380,16 @@ export function MobileOfficeWizard({
 
   async function runMobileAiInkGeneration(
     photo: FingerprintPhoto,
-    extractedJpgDataUrl: string,
+    svgDataUrl: string,
     tplList: StyleTemplateId[],
     targetPreview: StyleTemplateId,
   ) {
+    setAiError(null);
     setAiBusy(true);
     try {
+      const svgLinesPngDataUrl = await rasterizeSvgDataUrlToWhitePng(svgDataUrl, 1200);
       const res = await requestAiInkHandprint({
-        extractedImageDataUrl: extractedJpgDataUrl,
-        originalImageDataUrl: photo.originalDataUrl,
+        svgLinesImageDataUrl: svgLinesPngDataUrl,
         customInstruction: settings.templateInstructions['ink-handprint'],
       });
       if (res.ok && res.imageDataUrl) {
@@ -400,7 +405,16 @@ export function MobileOfficeWizard({
               ? generatedUrl
               : cur.finalPreviewDataUrl,
         }));
+      } else {
+        setAiError(
+          res.message ||
+            'Der KI-Tintenabdruck konnte aus den SVG-Linien nicht erstellt werden. Bitte erneut versuchen.',
+        );
       }
+    } catch {
+      setAiError(
+        'Die SVG-Linien konnten für den KI-Tintenabdruck nicht vorbereitet werden. Bitte erneut versuchen.',
+      );
     } finally {
       setAiBusy(false);
     }
@@ -568,11 +582,11 @@ export function MobileOfficeWizard({
       !wasSelected &&
       tplId === 'ink-handprint' &&
       !activeProcessPhoto.aiInkPrintDataUrl &&
-      bundle?.exportJpgDataUrl
+      bundle?.exportSvgDataUrl
     ) {
       void runMobileAiInkGeneration(
         activeProcessPhoto,
-        bundle.exportJpgDataUrl,
+        bundle.exportSvgDataUrl,
         nextList,
         nextPreview,
       );
@@ -594,10 +608,10 @@ export function MobileOfficeWizard({
       localFineTune,
       activeProcessPhoto.processedMode || 'local',
     );
-    if (!allOn && !activeProcessPhoto.aiInkPrintDataUrl && bundle?.exportJpgDataUrl) {
+    if (!allOn && !activeProcessPhoto.aiInkPrintDataUrl && bundle?.exportSvgDataUrl) {
       void runMobileAiInkGeneration(
         activeProcessPhoto,
-        bundle.exportJpgDataUrl,
+        bundle.exportSvgDataUrl,
         nextList,
         nextPreview,
       );
@@ -607,8 +621,8 @@ export function MobileOfficeWizard({
   async function handleAiRefine() {
     if (!activeProcessPhoto) return;
     if (previewTemplate === 'ink-handprint') {
-      const baseJpg =
-        activeProcessPhoto.exportJpgDataUrl ||
+      const baseSvg =
+        activeProcessPhoto.exportSvgDataUrl ||
         (
           await renderPhotoOutputs(
             activeProcessPhoto,
@@ -617,14 +631,16 @@ export function MobileOfficeWizard({
             localFineTune,
             activeProcessPhoto.processedMode || 'local',
           )
-        )?.exportJpgDataUrl;
-      if (baseJpg) {
+        )?.exportSvgDataUrl;
+      if (baseSvg) {
         await runMobileAiInkGeneration(
           activeProcessPhoto,
-          baseJpg,
+          baseSvg,
           selectedTemplates,
           'ink-handprint',
         );
+      } else {
+        setAiError('SVG-Linien sind noch nicht bereit. Bitte kurz warten und erneut tippen.');
       }
       return;
     }
@@ -1338,7 +1354,11 @@ export function MobileOfficeWizard({
                           previewTemplate === 'memorial-card'
                             ? activeProcessPhoto.exportJpgDataUrl ||
                               activeProcessPhoto.finalPreviewDataUrl
-                            : activeProcessPhoto.finalPreviewDataUrl
+                            : previewTemplate === 'ink-handprint'
+                              ? activeProcessPhoto.aiInkPrintDataUrl ||
+                                activeProcessPhoto.exportInkJpgDataUrl ||
+                                activeProcessPhoto.finalPreviewDataUrl
+                              : activeProcessPhoto.finalPreviewDataUrl
                         }
                         alt="Freigestellt"
                         referrerPolicy="no-referrer"
@@ -1374,13 +1394,33 @@ export function MobileOfficeWizard({
                         : previewTemplate === 'engraving-transparent'
                           ? activeProcessPhoto.exportTransparentPngDataUrl ||
                             activeProcessPhoto.finalPreviewDataUrl
-                          : activeProcessPhoto.exportJpgDataUrl ||
-                            activeProcessPhoto.finalPreviewDataUrl
+                          : previewTemplate === 'ink-handprint'
+                            ? activeProcessPhoto.aiInkPrintDataUrl ||
+                              activeProcessPhoto.exportInkJpgDataUrl ||
+                              activeProcessPhoto.finalPreviewDataUrl
+                            : activeProcessPhoto.exportJpgDataUrl ||
+                              activeProcessPhoto.finalPreviewDataUrl
                     }
                     alt={getTemplateShortLabel(previewTemplate)}
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-contain"
                   />
+                )}
+                {aiError && (
+                  <div
+                    role="alert"
+                    className="absolute inset-x-2 bottom-2 z-20 flex items-center justify-between gap-2 rounded-xl border border-[#E6C0B8] bg-[#FDF1EE]/95 px-2.5 py-1.5 text-[11px] font-medium text-[#8B3224] shadow-xs"
+                  >
+                    <span>{aiError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAiError(null)}
+                      aria-label="Hinweis schließen"
+                      className="shrink-0 opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 )}
               </div>
 

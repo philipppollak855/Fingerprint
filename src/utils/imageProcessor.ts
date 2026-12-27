@@ -49,6 +49,46 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   });
 }
 
+/**
+ * Rasterizes the clean vector SVG fingerprint (`data:image/svg+xml;...`) onto a
+ * crisp 3:4 pure-white (#FFFFFF) PNG canvas with balanced margins so Gemini image
+ * generation receives ONLY the exact black SVG ridge lines without any skin/photo noise.
+ */
+export async function rasterizeSvgDataUrlToWhitePng(
+  svgDataUrl: string,
+  targetWidth = 1200,
+): Promise<string> {
+  const img = await loadImage(svgDataUrl);
+  const canvasW = Math.max(600, Math.round(targetWidth));
+  const canvasH = Math.round((canvasW * 4) / 3);
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasW;
+  canvas.height = canvasH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Zeichenfläche für SVG-Umwandlung nicht verfügbar.');
+  }
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, canvasW, canvasH);
+
+  const srcW = Math.max(1, img.naturalWidth || img.width || 1200);
+  const srcH = Math.max(1, img.naturalHeight || img.height || 1600);
+  const maxDrawW = canvasW * 0.74;
+  const maxDrawH = canvasH * 0.8;
+  const scale = Math.min(maxDrawW / srcW, maxDrawH / srcH);
+  const drawW = Math.round(srcW * scale);
+  const drawH = Math.round(srcH * scale);
+  const dx = Math.round((canvasW - drawW) / 2);
+  const dy = Math.round((canvasH - drawH) / 2);
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+
+  return canvas.toDataURL('image/png');
+}
+
 // Small cache so dragging Feinjustierung sliders re-renders in < 5ms without recomputing Gabor filters
 let cachedFieldKey = '';
 let cachedFieldValue: CachedRidgeField | null = null;

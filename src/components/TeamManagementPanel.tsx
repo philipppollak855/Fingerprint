@@ -48,6 +48,7 @@ export const TeamManagementPanel: React.FC<TeamManagementPanelProps> = ({
   const {
     profile,
     profileLoading,
+    teamLoading,
     team,
     members,
     incomingInvites,
@@ -254,6 +255,25 @@ export const TeamManagementPanel: React.FC<TeamManagementPanelProps> = ({
   };
 
   const isTwoCol = layout === 'page';
+
+  // LOADING ACTIVE TEAM STATE → Avoid flashing solo onboarding while team doc hydrates
+  if (user && !team && profile?.teamId && teamLoading) {
+    return (
+      <div
+        ref={workspaceTopRef}
+        data-testid="team-workspace-loading"
+        className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-[#E2DDD2] bg-white px-6 py-14 text-center"
+      >
+        <Loader2 className="h-6 w-6 animate-spin text-[#2F4F42]" aria-hidden="true" />
+        <div>
+          <p className="text-sm font-semibold text-[#1F2421]">Teamansicht wird geöffnet…</p>
+          <p className="mt-0.5 text-xs text-[#6B675E]">
+            Team-ID, Mitglieder und gemeinsame Fälle werden geladen.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   // ACTIVE TEAM STATE → Dedicated, unmistakable Team Workspace View
   if (user && team) {

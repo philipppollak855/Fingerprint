@@ -26,7 +26,10 @@ import type {
 } from '../types';
 import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../types';
 import { formatCardFullName } from '../utils/caseLogic';
-import { processFingerprintOutputs } from '../utils/imageProcessor';
+import {
+  processFingerprintOutputs,
+  rasterizeSvgDataUrlToWhitePng,
+} from '../utils/imageProcessor';
 import {
   ALL_STYLE_TEMPLATE_IDS,
   getPhotoSelectedTemplates,
@@ -225,7 +228,7 @@ export function StepProcess({
 
   const triggerAiInkGeneration = async (
     photo: FingerprintPhoto,
-    extractedJpgDataUrl: string,
+    svgDataUrl: string,
     templatesList: StyleTemplateId[],
     targetPreview: StyleTemplateId,
   ) => {
@@ -233,9 +236,11 @@ export function StepProcess({
     setErrorBanner(null);
     setIsInkAiRunning(true);
     try {
+      const svgLinesPngDataUrl = await rasterizeSvgDataUrlToWhitePng(svgDataUrl, 1200);
+      if (inkJobId !== inkAiJobRef.current) return;
+
       const res = await requestAiInkHandprint({
-        extractedImageDataUrl: extractedJpgDataUrl,
-        originalImageDataUrl: photo.originalDataUrl,
+        svgLinesImageDataUrl: svgLinesPngDataUrl,
         customInstruction: settings.templateInstructions['ink-handprint'],
       });
 
@@ -244,7 +249,7 @@ export function StepProcess({
       if (!res.ok || !res.imageDataUrl) {
         setErrorBanner(
           res.message ||
-            'Der KI-Tintenabdruck konnte gerade nicht erstellt werden. Bitte versuchen Sie es noch einmal.',
+            'Der KI-Tintenabdruck konnte gerade nicht aus den SVG-Linien erstellt werden. Bitte versuchen Sie es noch einmal.',
         );
         return;
       }
@@ -261,6 +266,12 @@ export function StepProcess({
           finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
         };
       });
+    } catch {
+      if (inkJobId === inkAiJobRef.current) {
+        setErrorBanner(
+          'Die SVG-Linien konnten für den KI-Tintenabdruck nicht vorbereitet werden. Bitte versuchen Sie es erneut.',
+        );
+      }
     } finally {
       if (inkJobId === inkAiJobRef.current) {
         setIsInkAiRunning(false);
@@ -364,23 +375,28 @@ export function StepProcess({
   async function handleRunAiExtraction() {
     if (selectedTemplate === 'ink-handprint') {
       setErrorBanner(null);
-      const baseJpg =
-        activePhoto.exportJpgDataUrl ||
+      const nextTemplates = selectedTemplates.includes('ink-handprint')
+        ? selectedTemplates
+        : [...selectedTemplates, 'ink-handprint' as StyleTemplateId];
+      const baseSvg =
+        activePhoto.exportSvgDataUrl ||
         (
           await applyCanvasRendering(
             activePhoto,
             'ink-handprint',
-            selectedTemplates.includes('ink-handprint')
-              ? selectedTemplates
-              : [...selectedTemplates, 'ink-handprint'],
+            nextTemplates,
             activePhoto.fineTune,
             activePhoto.processedMode || 'local',
             activePhoto.fingertipMask,
           )
-        )?.exportJpgDataUrl;
+        )?.exportSvgDataUrl;
 
-      if (baseJpg) {
-        await triggerAiInkGeneration(activePhoto, baseJpg, selectedTemplates, 'ink-handprint');
+      if (baseSvg) {
+        await triggerAiInkGeneration(activePhoto, baseSvg, nextTemplates, 'ink-handprint');
+      } else {
+        setErrorBanner(
+          'Die SVG-Linien dieses Abdrucks konnten noch nicht erstellt werden. Bitte zuerst kurz freistellen.',
+        );
       }
       return;
     }
@@ -422,7 +438,7 @@ export function StepProcess({
       if (bundle && selectedTemplates.includes('ink-handprint') && !activePhoto.aiInkPrintDataUrl) {
         void triggerAiInkGeneration(
           activePhoto,
-          bundle.exportJpgDataUrl,
+          bundle.exportSvgDataUrl,
           selectedTemplates,
           selectedTemplate,
         );
@@ -478,9 +494,9 @@ export function StepProcess({
       !wasSelected &&
       templateId === 'ink-handprint' &&
       !activePhoto.aiInkPrintDataUrl &&
-      bundle?.exportJpgDataUrl
+      bundle?.exportSvgDataUrl
     ) {
-      void triggerAiInkGeneration(activePhoto, bundle.exportJpgDataUrl, nextList, nextPreview);
+      void triggerAiInkGeneration(activePhoto, bundle.exportSvgDataUrl, nextList, nextPreview);
     }
   }
 
@@ -503,8 +519,8 @@ export function StepProcess({
       activePhoto.fingertipMask,
     );
 
-    if (!allSelected && !activePhoto.aiInkPrintDataUrl && bundle?.exportJpgDataUrl) {
-      void triggerAiInkGeneration(activePhoto, bundle.exportJpgDataUrl, nextList, nextPreview);
+    if (!allSelected && !activePhoto.aiInkPrintDataUrl && bundle?.exportSvgDataUrl) {
+      void triggerAiInkGeneration(activePhoto, bundle.exportSvgDataUrl, nextList, nextPreview);
     }
   }
 
@@ -526,11 +542,11 @@ export function StepProcess({
     if (
       templateId === 'ink-handprint' &&
       !activePhoto.aiInkPrintDataUrl &&
-      bundle?.exportJpgDataUrl
+      bundle?.exportSvgDataUrl
     ) {
       void triggerAiInkGeneration(
         activePhoto,
-        bundle.exportJpgDataUrl,
+        bundle.exportSvgDataUrl,
         selectedTemplates,
         templateId,
       );
@@ -1049,7 +1065,7 @@ export function StepProcess({
               {isInkAiRunning ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  <span>KI erstellt Tintenabdruck…</span>
+                  <span>KI erstellt Tintenabdruck aus SVG…</span>
                 </>
               ) : isAiRunning ? (
                 <>
@@ -1061,8 +1077,8 @@ export function StepProcess({
                   <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
                     {activePhoto.aiInkPrintDataUrl
-                      ? 'KI-Tintenabdruck neu erstellen'
-                      : 'KI-Tintenabdruck nach Vorbild erstellen'}
+                      ? 'KI-Tintenabdruck aus SVG neu erstellen'
+                      : 'KI-Tintenabdruck aus SVG erstellen'}
                   </span>
                 </>
               ) : (
@@ -1251,7 +1267,7 @@ export function StepProcess({
                 <div className="flex items-center gap-2.5 rounded-xl border border-[#C6D8CE] bg-[#EFF5F1] px-3.5 py-2.5 text-xs font-medium text-[#1D3E30]">
                   <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#2F4F42]" aria-hidden="true" />
                   <span>
-                    KI gestaltet den realistischen Tintenabdruck nach Ihrem Vorbild – einen Moment bitte…
+                    KI verwandelt die SVG-Linien in einen realistischen Tintenabdruck nach Ihrem Vorbild – einen Moment bitte…
                   </span>
                 </div>
               )}
@@ -1262,11 +1278,21 @@ export function StepProcess({
               )}
               <CompareSlider
                 originalDataUrl={activePhoto.originalDataUrl}
-                resultDataUrl={activePhoto.finalPreviewDataUrl}
+                resultDataUrl={
+                  selectedTemplate === 'ink-handprint'
+                    ? activePhoto.aiInkPrintDataUrl ||
+                      activePhoto.exportInkJpgDataUrl ||
+                      activePhoto.finalPreviewDataUrl
+                    : activePhoto.finalPreviewDataUrl
+                }
                 splitResultDataUrl={
                   selectedTemplate === 'memorial-card'
                     ? activePhoto.exportJpgDataUrl || activePhoto.finalPreviewDataUrl
-                    : activePhoto.finalPreviewDataUrl
+                    : selectedTemplate === 'ink-handprint'
+                      ? activePhoto.aiInkPrintDataUrl ||
+                        activePhoto.exportInkJpgDataUrl ||
+                        activePhoto.finalPreviewDataUrl
+                      : activePhoto.finalPreviewDataUrl
                 }
                 redOverlayDataUrl={currentRedOverlay}
                 templateId={selectedTemplate}

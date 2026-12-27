@@ -36,11 +36,18 @@ import {
   detachUserCasesFromTeam,
   type TeamSyncContext,
 } from '../services/firebaseSyncService';
-import { isTeamLeaderRole } from '../utils/teamLogic';
+import {
+  isTeamLeaderRole,
+  isWithinTeamJoinGraceWindow,
+  shouldIgnoreStaleEmptyProfileTeamId,
+  TEAM_JOIN_GRACE_MS,
+  type TeamJoinGraceState,
+} from '../utils/teamLogic';
 
 interface TeamContextValue {
   profile: UserProfile | null;
   profileLoading: boolean;
+  teamLoading: boolean;
   team: TeamInfo | null;
   members: TeamMember[];
   incomingInvites: TeamInvite[];
@@ -75,6 +82,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const { user } = useFirebaseAuth();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [teamLoading, setTeamLoading] = useState(false);
   const [team, setTeam] = useState<TeamInfo | null>(null);
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [incomingInvites, setIncomingInvites] = useState<TeamInvite[]>([]);
@@ -82,6 +90,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   const reconcilingLossRef = useRef<string | null>(null);
+  const recentTeamJoinRef = useRef<TeamJoinGraceState | null>(null);
 
   // 1. Provision & live-subscribe to user's own profile (unique User-ID) + incoming invites
   useEffect(() => {
@@ -92,7 +101,9 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIncomingInvites([]);
       setOutgoingInvites([]);
       setProfileLoading(false);
+      setTeamLoading(false);
       reconcilingLossRef.current = null;
+      recentTeamJoinRef.current = null;
       return;
     }
 
@@ -102,7 +113,18 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ensureUserProfile(user)
       .then((initialProfile) => {
         if (!cancelled) {
-          setProfile(initialProfile);
+          setProfile((prev) => {
+            if (
+              prev &&
+              shouldIgnoreStaleEmptyProfileTeamId({
+                nextTeamId: initialProfile.teamId,
+                recentJoin: recentTeamJoinRef.current,
+              })
+            ) {
+              return prev;
+            }
+            return initialProfile;
+          });
         }
       })
       .catch((err) => {
@@ -114,7 +136,22 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const unsubProfile = subscribeUserProfile(user.uid, (next) => {
       if (!cancelled && next) {
-        setProfile(next);
+        setProfile((prev) => {
+          if (
+            prev &&
+            shouldIgnoreStaleEmptyProfileTeamId({
+              nextTeamId: next.teamId,
+              recentJoin: recentTeamJoinRef.current,
+            })
+          ) {
+            return prev;
+          }
+          if (next.teamId && recentTeamJoinRef.current?.teamId === next.teamId) {
+            // Server profile caught up with our newly created/joined team
+            recentTeamJoinRef.current = null;
+          }
+          return next;
+        });
       }
     });
 
@@ -140,29 +177,41 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setTeam(null);
       setMembers([]);
       setOutgoingInvites([]);
+      setTeamLoading(false);
       return;
     }
 
     let cancelled = false;
     reconcilingLossRef.current = null;
+    setTeamLoading(true);
 
     const unsubDetails = subscribeTeamDetails(
       profileTeamId,
       user.uid,
       (nextTeam) => {
-        if (!cancelled) setTeam(nextTeam);
+        if (cancelled) return;
+        if (nextTeam) {
+          setTeam(nextTeam);
+          setTeamLoading(false);
+        }
       },
       (nextMembers) => {
-        if (!cancelled) setMembers(nextMembers);
+        if (cancelled) return;
+        setMembers(nextMembers);
       },
       () => {
         if (cancelled) return;
+        if (isWithinTeamJoinGraceWindow(recentTeamJoinRef.current, profileTeamId)) {
+          // Never wipe a team that this client just created or joined moments ago
+          return;
+        }
         if (reconcilingLossRef.current === profileTeamId) return;
         reconcilingLossRef.current = profileTeamId;
         setTeam(null);
         setMembers([]);
         setOutgoingInvites([]);
-        // Automatically detach own cases & clear stale team pointer after removal/dissolution
+        setTeamLoading(false);
+        // Automatically detach own cases & clear stale team pointer after confirmed removal/dissolution
         void detachUserCasesFromTeam(user, profileTeamId).catch(() => undefined);
         void syncOwnProfileTeamPointer(user.uid, '', 'none');
       },
@@ -238,10 +287,26 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setBusyAction('create-team');
       try {
         const created = await createTeam(user, profile, teamName);
+        recentTeamJoinRef.current = {
+          teamId: created.id,
+          untilMs: Date.now() + TEAM_JOIN_GRACE_MS,
+        };
+        const leaderMember: TeamMember = {
+          uid: user.uid,
+          userCode: profile.userCode,
+          displayName: profile.displayName,
+          role: 'leader',
+          joinedAt: created.createdAt,
+          updatedAt: created.updatedAt,
+        };
         setTeam(created);
+        setMembers([leaderMember]);
+        setTeamLoading(false);
         setProfile((prev) => (prev ? { ...prev, teamId: created.id, teamRole: 'leader' } : prev));
-        // Attach existing personal cloud cases so teammates can see them once invited
-        await attachUserCasesToTeam(user, created.id);
+        // Attach existing personal cloud cases best-effort so entering the Team View never fails
+        void attachUserCasesToTeam(user, created.id).catch((err) => {
+          console.warn('[TeamContext] Vorhandene Fälle konnten nicht sofort dem Team zugeordnet werden:', err);
+        });
         return created;
       } finally {
         setBusyAction(null);
@@ -294,6 +359,10 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
             : fallbackName;
 
           createdTeam = await createTeam(user, profile, chosenName);
+          recentTeamJoinRef.current = {
+            teamId: createdTeam.id,
+            untilMs: Date.now() + TEAM_JOIN_GRACE_MS,
+          };
           targetTeam = createdTeam;
           currentMembers = [
             {
@@ -301,14 +370,19 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
               userCode: profile.userCode,
               displayName: profile.displayName,
               role: 'leader',
+              joinedAt: createdTeam.createdAt,
+              updatedAt: createdTeam.updatedAt,
             },
           ];
           setTeam(createdTeam);
           setMembers(currentMembers);
+          setTeamLoading(false);
           setProfile((prev) =>
             prev ? { ...prev, teamId: createdTeam!.id, teamRole: 'leader' } : prev,
           );
-          await attachUserCasesToTeam(user, createdTeam.id);
+          void attachUserCasesToTeam(user, createdTeam.id).catch((err) => {
+            console.warn('[TeamContext] Vorhandene Fälle konnten nicht sofort dem Team zugeordnet werden:', err);
+          });
         }
 
         const invite = await inviteUserByCode(targetTeam, profile, rawCode, currentMembers);
@@ -334,8 +408,37 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setBusyAction('join-team-code');
       try {
         const entry = await joinTeamByCode(user, profile, rawTeamCode);
+        const nowIso = new Date().toISOString();
+        recentTeamJoinRef.current = {
+          teamId: entry.teamId,
+          untilMs: Date.now() + TEAM_JOIN_GRACE_MS,
+        };
+        setTeam({
+          id: entry.teamId,
+          name: entry.teamName,
+          teamCode: entry.teamCode,
+          leaderUid: entry.leaderUid,
+          leaderCode: '',
+          leaderName: 'Teamleader',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        setMembers([
+          {
+            uid: user.uid,
+            userCode: profile.userCode,
+            displayName: profile.displayName,
+            role: 'member',
+            joinedViaCode: entry.teamCode,
+            joinedAt: nowIso,
+            updatedAt: nowIso,
+          },
+        ]);
+        setTeamLoading(false);
         setProfile((prev) => (prev ? { ...prev, teamId: entry.teamId, teamRole: 'member' } : prev));
-        await attachUserCasesToTeam(user, entry.teamId);
+        void attachUserCasesToTeam(user, entry.teamId).catch((err) => {
+          console.warn('[TeamContext] Fälle konnten nach Beitritt nicht sofort zugeordnet werden:', err);
+        });
         return entry;
       } finally {
         setBusyAction(null);
@@ -373,8 +476,35 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setBusyAction(`accept-${invite.id}`);
       try {
         await acceptTeamInvite(user, profile, invite);
+        const nowIso = new Date().toISOString();
+        recentTeamJoinRef.current = {
+          teamId: invite.teamId,
+          untilMs: Date.now() + TEAM_JOIN_GRACE_MS,
+        };
+        setTeam({
+          id: invite.teamId,
+          name: invite.teamName,
+          leaderUid: invite.invitedByUid,
+          leaderCode: invite.invitedByCode,
+          leaderName: invite.invitedByName,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        setMembers([
+          {
+            uid: user.uid,
+            userCode: profile.userCode,
+            displayName: profile.displayName,
+            role: 'member',
+            joinedAt: nowIso,
+            updatedAt: nowIso,
+          },
+        ]);
+        setTeamLoading(false);
         setProfile((prev) => (prev ? { ...prev, teamId: invite.teamId, teamRole: 'member' } : prev));
-        await attachUserCasesToTeam(user, invite.teamId);
+        void attachUserCasesToTeam(user, invite.teamId).catch((err) => {
+          console.warn('[TeamContext] Fälle konnten nach Einladung nicht sofort zugeordnet werden:', err);
+        });
       } finally {
         setBusyAction(null);
       }
@@ -469,6 +599,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     () => ({
       profile,
       profileLoading,
+      teamLoading,
       team,
       members,
       incomingInvites,
@@ -496,6 +627,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [
       profile,
       profileLoading,
+      teamLoading,
       team,
       members,
       incomingInvites,
