@@ -31,7 +31,7 @@ function formatGermanDate(isoDate) {
 }
 
 function loadChangelogEntries() {
-  const changelogPath = path.join(rootDir, 'src', 'data', 'changelog.json');
+  const changelogPath = path.join(rootDir, 'src', 'releaseNotes.json');
   if (!fs.existsSync(changelogPath)) return [];
   try {
     const parsed = JSON.parse(fs.readFileSync(changelogPath, 'utf8'));

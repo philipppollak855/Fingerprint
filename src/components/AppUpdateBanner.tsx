@@ -10,7 +10,7 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import bundledChangelog from '../data/changelog.json';
+import bundledChangelog from '../releaseNotes.json';
 import type { UseAppUpdaterResult } from '../hooks/useAppUpdater';
 import {
   formatUserVersion,

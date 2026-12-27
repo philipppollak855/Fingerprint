@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import officeStudioImg from '../assets/images/switcher_office_atelier_1798400029529.jpg';
 import fieldMobileImg from '../assets/images/switcher_field_mobile_1798400029195.jpg';
-import bundledChangelog from '../data/changelog.json';
+import bundledChangelog from '../releaseNotes.json';
 import { useFirebaseAuth } from '../context/FirebaseAuthContext';
 import { useTeam } from '../context/TeamContext';
 import {

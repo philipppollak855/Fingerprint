@@ -250,13 +250,13 @@ test('package.json starts at version 1.0+ and has a matching plain-language chan
   );
 
   const rawChangelog = JSON.parse(
-    fs.readFileSync(path.join(rootDir, 'src/data/changelog.json'), 'utf8'),
+    fs.readFileSync(path.join(rootDir, 'src/releaseNotes.json'), 'utf8'),
   );
   const entries = parseChangelogEntries(rawChangelog);
   const currentEntry = entries.find((e) => e.version === pkg.version);
   assert.ok(
     currentEntry,
-    `src/data/changelog.json must contain a plain-language entry for version ${pkg.version}`,
+    `src/releaseNotes.json must contain a plain-language entry for version ${pkg.version}`,
   );
   assert.ok(currentEntry.title.length >= 4);
   assert.ok(currentEntry.summary.length >= 12);
