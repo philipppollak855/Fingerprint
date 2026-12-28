@@ -29,7 +29,7 @@ export const TeamManagementPage: React.FC<TeamManagementPageProps> = ({
       className="flex min-h-screen flex-col bg-[#F6F4EE] text-[#1F1E1B]"
     >
       {/* Dedicated Top Bar */}
-      <header className="sticky top-0 z-20 border-b border-[#E4DFD4] bg-[#F6F4EE]/95 backdrop-blur-md">
+      <header className="sticky top-0 z-20 border-b border-[#E4DFD4] bg-[#F6F4EE]/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:h-16 sm:px-8">
           <div className="flex items-center gap-3 min-w-0">
             <button

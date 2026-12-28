@@ -791,7 +791,8 @@ export function MobileOfficeWizard({
       className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F7F5F0] text-[#23221F]"
     >
       {/* Compact 48px Top Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#E5E0D5] bg-white px-3">
+      <header className="shrink-0 border-b border-[#E5E0D5] bg-white pt-[env(safe-area-inset-top)]">
+        <div className="flex h-12 items-center justify-between gap-2 px-3">
         <div className="flex min-w-0 items-center gap-2">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#4A6B5D] text-white">
             <Fingerprint className="h-4 w-4" aria-hidden="true" />
@@ -884,6 +885,7 @@ export function MobileOfficeWizard({
           >
             <Settings className="h-4 w-4" aria-hidden="true" />
           </button>
+        </div>
         </div>
       </header>
 

@@ -83,7 +83,7 @@ export function FieldSettingsSheet({
       role="dialog"
       aria-modal="true"
       aria-labelledby="field-settings-title"
-      className="fixed inset-0 z-50 flex items-end justify-center bg-[#181715]/55 backdrop-blur-xs sm:items-center sm:p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-[#181715]/55 pt-[env(safe-area-inset-top)] backdrop-blur-xs sm:items-center sm:p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -352,7 +352,7 @@ export function FieldSettingsSheet({
         </div>
 
         {/* Footer */}
-        <div className="border-t border-[#EAE5DA] bg-[#FAF8F4] px-5 py-4">
+        <div className="border-t border-[#EAE5DA] bg-[#FAF8F4] px-5 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
           <button
             type="button"
             onClick={handleSave}

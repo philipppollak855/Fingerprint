@@ -75,7 +75,7 @@ export const AppSwitcherHome: React.FC<AppSwitcherHomeProps> = ({
   return (
     <div className="relative flex h-[100dvh] w-full flex-col overflow-hidden bg-[#F6F4EE] text-[#1F1E1B]">
       {/* Top Bar — compact single-row 3-zone header */}
-      <header className="shrink-0 border-b border-[#E4DFD4] bg-[#F6F4EE]/95 backdrop-blur-md">
+      <header className="shrink-0 border-b border-[#E4DFD4] bg-[#F6F4EE]/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
         <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-3 px-3.5 sm:h-15 sm:px-8">
           <div className="flex items-center gap-2 shrink-0 sm:gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#2F4F42] text-white sm:h-9 sm:w-9">

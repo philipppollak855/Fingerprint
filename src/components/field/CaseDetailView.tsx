@@ -83,8 +83,8 @@ export function CaseDetailView({
       className="flex h-[100dvh] flex-col overflow-hidden bg-[#F7F5F0] text-[#23221F] lg:block lg:h-auto lg:min-h-screen lg:overflow-visible"
     >
       {/* Compact top bar */}
-      <header className="shrink-0 h-13 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md lg:sticky lg:top-0 lg:z-30 lg:h-14">
-        <div className="mx-auto flex h-full max-w-5xl items-center gap-2 px-3 sm:px-6">
+      <header className="shrink-0 border-b border-[#E5E0D5] bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur-md lg:sticky lg:top-0 lg:z-30">
+        <div className="mx-auto flex h-13 max-w-5xl items-center gap-2 px-3 sm:px-6 lg:h-14">
           <button
             type="button"
             onClick={onBack}

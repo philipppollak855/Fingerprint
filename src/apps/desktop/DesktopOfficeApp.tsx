@@ -1050,7 +1050,7 @@ export function DesktopOfficeApp({
       {/* Right Main Workspace */}
       <div ref={mainScrollRef} className="flex flex-1 flex-col lg:overflow-y-auto">
         {/* Top Case Header + 3-Step Stepper */}
-        <header className="sticky top-0 z-20 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md">
+        <header className="sticky top-0 z-20 border-b border-[#E5E0D5] bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur-md">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-3 gap-y-2 px-5 py-2.5 2xl:flex-nowrap">
             <div className="min-w-[260px] flex-1">
               {selectedCase ? (

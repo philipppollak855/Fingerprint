@@ -30,6 +30,7 @@ interface VaultHomeProps {
   onOpenCase: (caseId: string) => void;
   onSyncAllPending: () => void;
   onOpenSettings: () => void;
+  topBanner?: React.ReactNode;
 }
 
 const MOBILE_PAGE_SIZE = 3;
@@ -68,6 +69,7 @@ export function VaultHome({
   onOpenCase,
   onSyncAllPending,
   onOpenSettings,
+  topBanner,
 }: VaultHomeProps) {
   const [mobilePage, setMobilePage] = useState(0);
 
@@ -95,8 +97,8 @@ export function VaultHome({
       className="flex h-[100dvh] flex-col overflow-hidden bg-[#F7F5F0] text-[#23221F] lg:block lg:h-auto lg:min-h-screen lg:overflow-visible"
     >
       {/* Compact top bar */}
-      <header className="shrink-0 h-13 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md lg:sticky lg:top-0 lg:z-30 lg:h-14">
-        <div className="mx-auto flex h-full max-w-6xl items-center justify-between gap-2 px-3.5 sm:px-6">
+      <header className="shrink-0 border-b border-[#E5E0D5] bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur-md lg:sticky lg:top-0 lg:z-30">
+        <div className="mx-auto flex h-13 max-w-6xl items-center justify-between gap-2 px-3.5 sm:px-6 lg:h-14">
           <div className="flex min-w-0 items-center gap-2">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#4A6B5D] text-white lg:h-9 lg:w-9">
               <Fingerprint className="h-4.5 w-4.5 lg:h-5 lg:w-5" aria-hidden="true" />
@@ -152,6 +154,8 @@ export function VaultHome({
           </div>
         </div>
       </header>
+
+      {topBanner && <div className="shrink-0 bg-[#F7F5F0]">{topBanner}</div>}
 
       {/* Mobile direct step-jump bar (< lg) */}
       <nav

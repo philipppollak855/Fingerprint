@@ -522,12 +522,8 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   return (
     <>
       {screen === 'vault' && (
-        <>
-          <div className="bg-[#F7F5F0]">
-            <AppUpdateBanner updater={updater} compact />
-          </div>
-          <VaultHome
-            cases={cases}
+        <VaultHome
+          cases={cases}
           syncProgressMap={syncProgressMap}
           syncNoticeMap={syncNoticeMap}
           cloudUserEmail={user?.email ?? null}
@@ -535,6 +531,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           cloudAuthError={authError}
           onCloudSignIn={() => void handleSignInAndSendCase()}
           onCloudSignOut={() => void signOutUser()}
+          topBanner={<AppUpdateBanner updater={updater} compact />}
           onStartNewCase={() => {
             setActiveCaseId(null);
             setDraftPerson(null);
@@ -557,7 +554,6 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
             setSettingsOpen(true);
           }}
         />
-        </>
       )}
 
       {screen === 'name_entry' && (
@@ -628,7 +624,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       )}
 
       {screen === 'sent_confirmation' && activeCase && (
-        <div className="flex h-[100dvh] flex-col items-center justify-center overflow-hidden bg-[#F7F5F0] px-4 py-4 text-[#23221F] lg:h-auto lg:min-h-screen lg:py-10">
+        <div className="flex h-[100dvh] flex-col items-center justify-center overflow-hidden bg-[#F7F5F0] px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] text-[#23221F] lg:h-auto lg:min-h-screen lg:py-10">
           <div className="w-full max-w-md space-y-4 rounded-3xl border border-[#E5E0D5] bg-white p-5 text-center shadow-sm sm:space-y-6 sm:p-8">
             <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-[#EDF3F0] sm:h-16 sm:w-16">
               {activeCase.syncStatus === 'syncing' ? (
@@ -773,7 +769,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           role="status"
           aria-live="polite"
           data-testid="android-exit-back-hint"
-          className="fixed bottom-20 left-1/2 z-50 w-max max-w-[90vw] -translate-x-1/2 rounded-2xl bg-[#23221F]/92 px-4 py-2.5 text-center text-xs font-medium text-white shadow-lg backdrop-blur-md"
+          className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-1/2 z-50 w-max max-w-[90vw] -translate-x-1/2 rounded-2xl bg-[#23221F]/92 px-4 py-2.5 text-center text-xs font-medium text-white shadow-lg backdrop-blur-md"
         >
           Erneut „Zurück“ tippen, um AbdruckMobil zu schließen
         </div>

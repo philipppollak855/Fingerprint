@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
   ArrowLeft,
   Camera,
@@ -152,6 +153,14 @@ export function CameraAssistantView({
 
   const currentZoom = ZOOM_STEPS[zoomIndex];
   const activeStillnessConfig = STILLNESS_CONFIG[stillnessLevel];
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    SystemBars.setStyle({ style: SystemBarsStyle.Dark }).catch(() => {});
+    return () => {
+      SystemBars.setStyle({ style: SystemBarsStyle.Light }).catch(() => {});
+    };
+  }, []);
 
   const handleCycleStillnessLevel = useCallback(() => {
     setStillnessLevel((prev) => {
@@ -1159,7 +1168,7 @@ export function CameraAssistantView({
       )}
 
       {/* TOP BAR with protective dark gradient scrim so text stays legible over white Linien-Ansicht */}
-      <header className="relative z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent px-3 pt-3 pb-3 sm:px-6">
+      <header className="relative z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent px-3 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3 sm:px-6">
         <button
           type="button"
           onClick={onCancel}
@@ -1372,7 +1381,7 @@ export function CameraAssistantView({
       </div>
 
       {/* BOTTOM THUMB-ZONE CONTROLS */}
-      <footer className="relative z-20 border-t border-white/10 bg-[#101211]/92 px-3 pt-3 pb-5 backdrop-blur-md">
+      <footer className="relative z-20 border-t border-white/10 bg-[#101211]/92 px-3 pt-3 pb-[max(1.25rem,calc(0.75rem+env(safe-area-inset-bottom)))] backdrop-blur-md">
         <div className="mx-auto grid max-w-md grid-cols-5 items-center gap-1">
           {/* 1. Linien-Ansicht toggle */}
           <button

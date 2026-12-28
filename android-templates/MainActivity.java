@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
+import android.graphics.Color;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
 import android.net.Uri;
@@ -19,6 +20,7 @@ import android.os.Message;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -27,11 +29,16 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 import org.json.JSONObject;
@@ -173,8 +180,32 @@ public class MainActivity extends BridgeActivity {
                         }
                     });
 
-                    popupDialog.setContentView(
+                    final FrameLayout popupContainer = new FrameLayout(MainActivity.this);
+                    popupContainer.setBackgroundColor(Color.WHITE);
+                    popupContainer.addView(
                             popupWebView,
+                            new FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                    );
+                    ViewCompat.setOnApplyWindowInsetsListener(popupContainer, (v, windowInsets) -> {
+                        Insets bars = windowInsets.getInsets(
+                                WindowInsetsCompat.Type.systemBars()
+                                        | WindowInsetsCompat.Type.displayCutout()
+                        );
+                        Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                        v.setPadding(
+                                bars.left,
+                                bars.top,
+                                bars.right,
+                                Math.max(bars.bottom, ime.bottom)
+                        );
+                        return WindowInsetsCompat.CONSUMED;
+                    });
+
+                    popupDialog.setContentView(
+                            popupContainer,
                             new ViewGroup.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -191,6 +222,16 @@ public class MainActivity extends BridgeActivity {
                         }
                     });
                     popupDialog.show();
+                    Window popupWindow = popupDialog.getWindow();
+                    if (popupWindow != null) {
+                        WindowInsetsControllerCompat controller = new WindowInsetsControllerCompat(
+                                popupWindow,
+                                popupWindow.getDecorView()
+                        );
+                        controller.setAppearanceLightStatusBars(true);
+                        controller.setAppearanceLightNavigationBars(true);
+                    }
+                    ViewCompat.requestApplyInsets(popupContainer);
 
                     WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
                     transport.setWebView(popupWebView);

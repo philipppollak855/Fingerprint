@@ -66,8 +66,8 @@ export function CaptureReviewView({
       className="flex h-[100dvh] flex-col overflow-hidden bg-[#F7F5F0] text-[#23221F] lg:h-auto lg:min-h-screen lg:overflow-visible"
     >
       {/* Compact top bar */}
-      <header className="shrink-0 h-13 border-b border-[#E5E0D5] bg-white/95 backdrop-blur-md lg:sticky lg:top-0 lg:z-30 lg:h-14">
-        <div className="mx-auto flex h-full max-w-3xl items-center justify-between px-3.5 sm:px-6">
+      <header className="shrink-0 border-b border-[#E5E0D5] bg-white/95 pt-[env(safe-area-inset-top)] backdrop-blur-md lg:sticky lg:top-0 lg:z-30">
+        <div className="mx-auto flex h-13 max-w-3xl items-center justify-between px-3.5 sm:px-6 lg:h-14">
           <div className="min-w-0">
             <h1 className="truncate text-[15px] font-semibold text-[#23221F] lg:text-base">
               Aufnahme prüfen
