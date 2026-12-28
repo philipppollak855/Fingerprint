@@ -13,6 +13,12 @@ export interface OvalQualityMetrics {
   backlightDetected: boolean;
   /** Fraction (0..1) of fingertip core blocks containing coherent periodic papillary ridges */
   ridgeCoverage: number;
+  /** Median papillary ridge period in pixels on the analysis canvas (optical distance ruler for auto-zoom) */
+  medianLag: number;
+  /** True when optical acutance passes defocus rejection */
+  opticalFocusOk: boolean;
+  /** Count of coherent ridge blocks contributing to consensus */
+  validRidgeBlocks: number;
   /** Normalized 0..100 genuine biometric ridge visibility & optical focus score */
   sharpnessScore: number;
   /** Mean brightness 0..255 inside inner fingertip core */
@@ -196,6 +202,9 @@ export function analyzeOvalFrame(params: {
       steadyOk: false,
       backlightDetected: false,
       ridgeCoverage: 0,
+      medianLag: 0,
+      opticalFocusOk: false,
+      validRidgeBlocks: 0,
       sharpnessScore: 0,
       brightnessMean: 0,
       motionDelta: 0,
@@ -639,6 +648,9 @@ export function analyzeOvalFrame(params: {
     steadyOk,
     backlightDetected,
     ridgeCoverage,
+    medianLag,
+    opticalFocusOk,
+    validRidgeBlocks,
     sharpnessScore,
     brightnessMean,
     motionDelta,

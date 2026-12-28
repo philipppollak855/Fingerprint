@@ -1,4 +1,8 @@
-import type { MemorialCardText } from '../types';
+import type {
+  MemorialCardBackground,
+  MemorialCardPrintSource,
+  MemorialCardText,
+} from '../types';
 
 export const DEFAULT_MEMORIAL_SUBTITLE = 'In liebevoller Erinnerung';
 export const DEFAULT_CARD_PRINT_SCALE = 100;
@@ -314,3 +318,106 @@ export function computeMemorialCardLayout(params: {
     footerLineStep,
   };
 }
+
+export interface ResolvedMemorialCardAppearance {
+  printSource: MemorialCardPrintSource;
+  cardBackground: MemorialCardBackground;
+  useAiInkPrint: boolean;
+  effectiveBackground: 'white' | 'ivory';
+}
+
+/**
+ * Resolves whether the memorial card should display the AI-generated ink print
+ * and whether the card ground should be crisp pure white (#FFFFFF) or warm ivory.
+ * By default ('auto'), whenever an AI ink print exists, the card automatically uses
+ * it on a pure white card background so the raster ink print blends seamlessly.
+ */
+export function resolveMemorialCardAppearance(
+  cardText: MemorialCardText | undefined,
+  hasAiInkPrint: boolean,
+): ResolvedMemorialCardAppearance {
+  const printSource: MemorialCardPrintSource =
+    cardText?.printSource === 'vector' || cardText?.printSource === 'ai-ink'
+      ? cardText.printSource
+      : 'auto';
+
+  const cardBackground: MemorialCardBackground =
+    cardText?.cardBackground === 'white' || cardText?.cardBackground === 'ivory'
+      ? cardText.cardBackground
+      : 'auto';
+
+  const useAiInkPrint = printSource !== 'vector' && hasAiInkPrint;
+
+  const effectiveBackground: 'white' | 'ivory' =
+    cardBackground === 'white'
+      ? 'white'
+      : cardBackground === 'ivory'
+        ? 'ivory'
+        : useAiInkPrint
+          ? 'white'
+          : 'ivory';
+
+  return {
+    printSource,
+    cardBackground,
+    useAiInkPrint,
+    effectiveBackground,
+  };
+}
+
+export interface RasterTrimBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Finds the tight bounding box around dark ink pixels on a white-ground raster image
+ * (e.g. an AI-generated ink-pad fingerprint), preserving a small breathing margin.
+ */
+export function computeDarkInkTrimBounds(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  whiteThreshold = 236,
+  marginPx = 10,
+): RasterTrimBounds {
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = (row + x) * 4;
+      const a = rgba[idx + 3];
+      if (a < 24) continue;
+      const luma = 0.299 * rgba[idx] + 0.587 * rgba[idx + 1] + 0.114 * rgba[idx + 2];
+      if (luma < whiteThreshold) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+
+  if (maxX < minX || maxY < minY) {
+    return { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) };
+  }
+
+  const x = Math.max(0, minX - marginPx);
+  const y = Math.max(0, minY - marginPx);
+  const right = Math.min(width - 1, maxX + marginPx);
+  const bottom = Math.min(height - 1, maxY + marginPx);
+
+  return {
+    x,
+    y,
+    width: Math.max(1, right - x + 1),
+    height: Math.max(1, bottom - y + 1),
+  };
+}
+

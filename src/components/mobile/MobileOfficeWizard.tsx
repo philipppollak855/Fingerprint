@@ -62,6 +62,7 @@ import {
   MIN_CARD_PRINT_SCALE,
   normalizeCardRotationDeg,
   resolveCardPrintTransform,
+  resolveMemorialCardAppearance,
 } from '../../utils/cardText';
 import {
   processFingerprintOutputs,
@@ -349,8 +350,15 @@ export function MobileOfficeWizard({
     mask = photo.fingertipMask ?? null,
     note?: string,
     cardTextOverride?: MemorialCardText,
+    aiInkOverride?: string | null,
   ) => {
     const effectiveCardText = cardTextOverride ?? localCardText;
+    const effectiveAiInk =
+      aiInkOverride === null
+        ? undefined
+        : aiInkOverride !== undefined
+          ? aiInkOverride
+          : photo.aiInkPrintDataUrl;
     const job = ++renderJobRef.current;
     setRenderBusy(true);
     try {
@@ -362,7 +370,7 @@ export function MobileOfficeWizard({
         cardText: effectiveCardText,
         fineTune: tune,
         fingertipMask: mask,
-        existingAiInkDataUrl: photo.aiInkPrintDataUrl,
+        existingAiInkDataUrl: effectiveAiInk,
       });
       if (job !== renderJobRef.current) return null;
       setRedOverlayMap((prev) => ({ ...prev, [photo.id]: bundle.redOverlayDataUrl }));
@@ -376,6 +384,7 @@ export function MobileOfficeWizard({
         selectedTemplates: tplList,
         fineTune: tune,
         cardText: effectiveCardText,
+        aiInkPrintDataUrl: effectiveAiInk,
         finalPreviewDataUrl: bundle.finalPreviewDataUrl,
         exportJpgDataUrl: bundle.exportJpgDataUrl,
         exportInkJpgDataUrl: bundle.exportInkJpgDataUrl,
@@ -394,6 +403,7 @@ export function MobileOfficeWizard({
     svgDataUrl: string,
     tplList: StyleTemplateId[],
     targetPreview: StyleTemplateId,
+    cardTextOverride?: MemorialCardText,
   ) {
     setAiError(null);
     setAiErrorCode(null);
@@ -406,17 +416,40 @@ export function MobileOfficeWizard({
       });
       if (res.ok && res.imageDataUrl) {
         const generatedUrl = res.imageDataUrl;
-        onUpdatePhoto(photo.id, (cur) => ({
-          ...cur,
-          processedMode: 'ai',
-          selectedTemplates: cur.selectedTemplates ?? tplList,
-          aiInkPrintDataUrl: generatedUrl,
-          exportInkJpgDataUrl: generatedUrl,
-          finalPreviewDataUrl:
-            (cur.templateId ?? targetPreview) === 'ink-handprint'
-              ? generatedUrl
-              : cur.finalPreviewDataUrl,
-        }));
+        const shouldUpdateCard =
+          targetPreview === 'memorial-card' ||
+          tplList.includes('memorial-card') ||
+          previewTemplate === 'memorial-card' ||
+          selectedTemplates.includes('memorial-card');
+
+        if (shouldUpdateCard) {
+          const mergedList = tplList.includes('memorial-card')
+            ? tplList
+            : [...tplList, 'memorial-card' as StyleTemplateId];
+          await renderPhotoOutputs(
+            photo,
+            targetPreview,
+            mergedList,
+            localFineTune,
+            'ai',
+            photo.fingertipMask ?? null,
+            photo.aiQualityNote,
+            cardTextOverride ?? localCardText,
+            generatedUrl,
+          );
+        } else {
+          onUpdatePhoto(photo.id, (cur) => ({
+            ...cur,
+            processedMode: 'ai',
+            selectedTemplates: cur.selectedTemplates ?? tplList,
+            aiInkPrintDataUrl: generatedUrl,
+            exportInkJpgDataUrl: generatedUrl,
+            finalPreviewDataUrl:
+              (cur.templateId ?? targetPreview) === 'ink-handprint'
+                ? generatedUrl
+                : cur.finalPreviewDataUrl,
+          }));
+        }
       } else {
         setAiErrorCode(res.code ?? null);
         setAiError(
@@ -431,6 +464,52 @@ export function MobileOfficeWizard({
       );
     } finally {
       setAiBusy(false);
+    }
+  }
+
+  async function handleMobileGenerateAiInkForCard() {
+    if (!activeProcessPhoto) return;
+    const nextCardText: MemorialCardText = {
+      ...localCardText,
+      printSource: 'ai-ink',
+      cardBackground: 'white',
+    };
+    const nextTemplates = selectedTemplates.includes('memorial-card')
+      ? selectedTemplates
+      : [...selectedTemplates, 'memorial-card' as StyleTemplateId];
+    setLocalCardText(nextCardText);
+    setLocalSelectedTemplates(nextTemplates);
+    setLocalPreviewTemplate('memorial-card');
+    setViewerMode('result');
+    onUpdatePhoto(activeProcessPhoto.id, (p) => ({
+      ...p,
+      cardText: nextCardText,
+      templateId: 'memorial-card',
+      selectedTemplates: nextTemplates,
+    }));
+
+    let svgUrl = activeProcessPhoto.exportSvgDataUrl;
+    if (!svgUrl) {
+      const bundle = await renderPhotoOutputs(
+        activeProcessPhoto,
+        'memorial-card',
+        nextTemplates,
+        localFineTune,
+        activeProcessPhoto.processedMode || 'local',
+        activeProcessPhoto.fingertipMask ?? null,
+        undefined,
+        nextCardText,
+      );
+      svgUrl = bundle?.exportSvgDataUrl;
+    }
+    if (svgUrl) {
+      await runMobileAiInkGeneration(
+        { ...activeProcessPhoto, cardText: nextCardText },
+        svgUrl,
+        nextTemplates,
+        'memorial-card',
+        nextCardText,
+      );
     }
   }
 
@@ -1953,8 +2032,101 @@ export function MobileOfficeWizard({
 
             {(() => {
               const mobileCardTransform = resolveCardPrintTransform(localCardText);
+              const mobileCardAppearance = resolveMemorialCardAppearance(
+                localCardText,
+                Boolean(activeProcessPhoto.aiInkPrintDataUrl),
+              );
               return (
-                <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[#ECE4D4] bg-[#FCFBF7] p-2.5">
+                <>
+                  <div className="space-y-1.5 rounded-xl border border-[#ECE4D4] bg-[#FCFBF7] p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-semibold text-[#3B3934]">
+                        Abdruck &amp; Kartenfarbe
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleMobileCardTextChange({ cardBackground: 'white' })}
+                          className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                            mobileCardAppearance.effectiveBackground === 'white'
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                              : 'border-[#DDD7CA] bg-white text-[#57534B]'
+                          }`}
+                        >
+                          Weiß
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMobileCardTextChange({ cardBackground: 'ivory' })}
+                          className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                            mobileCardAppearance.effectiveBackground === 'ivory'
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                              : 'border-[#DDD7CA] bg-white text-[#57534B]'
+                          }`}
+                        >
+                          Elfenbein
+                        </button>
+                      </div>
+                    </div>
+
+                    {activeProcessPhoto.aiInkPrintDataUrl ? (
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleMobileCardTextChange({
+                              printSource: 'ai-ink',
+                              cardBackground: 'white',
+                            })
+                          }
+                          className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1 text-[11px] font-semibold ${
+                            mobileCardAppearance.useAiInkPrint
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                              : 'border-[#DDD7CA] bg-white text-[#57534B]'
+                          }`}
+                        >
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                          <span>KI-Tintenabdruck</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleMobileCardTextChange({
+                              printSource: 'vector',
+                              cardBackground: 'auto',
+                            })
+                          }
+                          className={`rounded-lg border py-1 text-[11px] font-semibold ${
+                            !mobileCardAppearance.useAiInkPrint
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                              : 'border-[#DDD7CA] bg-white text-[#57534B]'
+                          }`}
+                        >
+                          Klassisch (Linien)
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={aiBusy}
+                        onClick={() => void handleMobileGenerateAiInkForCard()}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#4A6B5D]/40 bg-[#EDF3F0] py-1.5 text-[11px] font-semibold text-[#1F3A2E] disabled:opacity-60"
+                      >
+                        {aiBusy ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span>
+                          {aiBusy
+                            ? 'KI-Tintenabdruck wird erzeugt…'
+                            : 'KI-Tintenabdruck für Karte erzeugen'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-[#ECE4D4] bg-[#FCFBF7] p-2.5">
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[10px] font-semibold text-[#3B3934]">
                       <span>Abdruck-Größe</span>
@@ -2043,6 +2215,7 @@ export function MobileOfficeWizard({
                     />
                   </div>
                 </div>
+                </>
               );
             })()}
 

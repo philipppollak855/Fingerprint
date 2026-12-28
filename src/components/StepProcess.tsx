@@ -50,6 +50,7 @@ import {
   MIN_CARD_PRINT_SCALE,
   normalizeCardRotationDeg,
   resolveCardPrintTransform,
+  resolveMemorialCardAppearance,
 } from '../utils/cardText';
 import {
   requestAiInkHandprint,
@@ -245,6 +246,7 @@ export function StepProcess({
     svgDataUrl: string,
     templatesList: StyleTemplateId[],
     targetPreview: StyleTemplateId,
+    cardTextOverride?: MemorialCardText,
   ) => {
     const inkJobId = ++inkAiJobRef.current;
     setErrorBanner(null);
@@ -272,18 +274,48 @@ export function StepProcess({
       }
 
       const generatedUrl = res.imageDataUrl;
-      onUpdatePhoto(photo.id, (current) => {
-        const previewIsInk = (current.templateId ?? targetPreview) === 'ink-handprint';
-        return {
-          ...current,
-          processedMode: 'ai',
-          selectedTemplates: current.selectedTemplates ?? templatesList,
-          aiInkPrintDataUrl: generatedUrl,
-          exportInkJpgDataUrl: generatedUrl,
-          finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
-        };
-      });
-      setInkSuccessNotice('KI-Tintenabdruck wurde aus den SVG-Linien nach Ihrem Vorbild erstellt.');
+      const shouldUpdateCard =
+        targetPreview === 'memorial-card' ||
+        templatesList.includes('memorial-card') ||
+        selectedTemplate === 'memorial-card' ||
+        selectedTemplates.includes('memorial-card');
+
+      if (shouldUpdateCard) {
+        const mergedTemplates = templatesList.includes('memorial-card')
+          ? templatesList
+          : [...templatesList, 'memorial-card' as StyleTemplateId];
+        await applyCanvasRendering(
+          photo,
+          targetPreview,
+          mergedTemplates,
+          photo.fineTune,
+          'ai',
+          photo.fingertipMask,
+          photo.aiQualityNote,
+          cardTextOverride !== undefined ? cardTextOverride : photo.cardText,
+          generatedUrl,
+        );
+      } else {
+        onUpdatePhoto(photo.id, (current) => {
+          const previewIsInk = (current.templateId ?? targetPreview) === 'ink-handprint';
+          return {
+            ...current,
+            processedMode: 'ai',
+            selectedTemplates: current.selectedTemplates ?? templatesList,
+            aiInkPrintDataUrl: generatedUrl,
+            exportInkJpgDataUrl: generatedUrl,
+            finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
+          };
+        });
+      }
+
+      setInkSuccessNotice(
+        targetPreview === 'memorial-card'
+          ? 'KI-Tintenabdruck wurde erzeugt und direkt in die weiße Erinnerungskarte eingesetzt.'
+          : shouldUpdateCard
+            ? 'KI-Tintenabdruck wurde erstellt und auch in der Erinnerungskarte übernommen.'
+            : 'KI-Tintenabdruck wurde aus den SVG-Linien nach Ihrem Vorbild erstellt.',
+      );
     } catch {
       if (inkJobId === inkAiJobRef.current) {
         setErrorCode('SVG_PREP_ERROR');
@@ -622,10 +654,59 @@ export function StepProcess({
     );
   }
 
+  async function handleGenerateAiInkForCard() {
+    const nextTemplates = selectedTemplates.includes('memorial-card')
+      ? selectedTemplates
+      : [...selectedTemplates, 'memorial-card' as StyleTemplateId];
+    const nextCardText: MemorialCardText = {
+      ...(activePhoto.cardText ?? {}),
+      printSource: 'ai-ink',
+      cardBackground: 'white',
+    };
+    setSelectedTemplates(nextTemplates);
+    setSelectedTemplate('memorial-card');
+    setViewerMode('result');
+    onUpdatePhoto(activePhoto.id, (p) => ({
+      ...p,
+      cardText: nextCardText,
+      templateId: 'memorial-card',
+      selectedTemplates: nextTemplates,
+    }));
+
+    let svgDataUrl = activePhoto.exportSvgDataUrl;
+    if (!svgDataUrl) {
+      const bundle = await applyCanvasRendering(
+        activePhoto,
+        'memorial-card',
+        nextTemplates,
+        activePhoto.fineTune,
+        activePhoto.processedMode || 'local',
+        activePhoto.fingertipMask,
+        undefined,
+        nextCardText,
+      );
+      svgDataUrl = bundle?.exportSvgDataUrl;
+    }
+
+    if (svgDataUrl) {
+      await triggerAiInkGeneration(
+        { ...activePhoto, cardText: nextCardText },
+        svgDataUrl,
+        nextTemplates,
+        'memorial-card',
+        nextCardText,
+      );
+    }
+  }
+
   const showCardTextEditor =
     selectedTemplate === 'memorial-card' || selectedTemplates.includes('memorial-card');
   const currentCardText: MemorialCardText = activePhoto.cardText ?? {};
   const cardTransform = resolveCardPrintTransform(currentCardText);
+  const cardAppearance = resolveMemorialCardAppearance(
+    currentCardText,
+    Boolean(activePhoto.aiInkPrintDataUrl),
+  );
   const cardTopLineVal = currentCardText.topLine ?? '';
   const cardTitleVal = currentCardText.title !== undefined ? currentCardText.title : fullName;
   const cardSubtitleVal =
@@ -801,6 +882,143 @@ export function StepProcess({
 
               {cardTextOpen && (
                 <div className="space-y-3 border-t border-[#ECE4D4] px-4 pt-3.5 pb-4">
+                  {/* Card Print Source (AI Ink Print vs Classic Lines) & Card Paper Background */}
+                  <div className="space-y-2.5 border-b border-[#ECE4D4] pb-3.5">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-[#3B3934]">
+                          Abdruck auf der Karte
+                        </span>
+                        {activePhoto.aiInkPrintDataUrl && (
+                          <button
+                            type="button"
+                            disabled={isInkAiRunning || isAiRunning}
+                            onClick={() => void handleGenerateAiInkForCard()}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#3D5E50] hover:text-[#233E33] disabled:opacity-50"
+                          >
+                            {isInkAiRunning ? (
+                              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" aria-hidden="true" />
+                            )}
+                            <span>Neu erzeugen</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {activePhoto.aiInkPrintDataUrl ? (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="card-source-ai-ink"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printSource: 'ai-ink',
+                                cardBackground: 'white',
+                              })
+                            }
+                            className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                              cardAppearance.useAiInkPrint
+                                ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                                : 'border-[#E2DACB] bg-white text-[#57534B] hover:border-[#4A6B5D]/50'
+                            }`}
+                          >
+                            <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>KI-Tintenabdruck</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="card-source-vector"
+                            onClick={() =>
+                              void handleCardTextChange({
+                                ...currentCardText,
+                                printSource: 'vector',
+                                cardBackground: 'auto',
+                              })
+                            }
+                            className={`inline-flex items-center justify-center rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                              !cardAppearance.useAiInkPrint
+                                ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                                : 'border-[#E2DACB] bg-white text-[#57534B] hover:border-[#4A6B5D]/50'
+                            }`}
+                          >
+                            Klassisch (Linien)
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="card-generate-ai-ink-btn"
+                          disabled={isInkAiRunning || isAiRunning}
+                          onClick={() => void handleGenerateAiInkForCard()}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#4A6B5D]/40 bg-[#EDF3F0] px-3 py-2 text-xs font-semibold text-[#1F3A2E] transition-colors hover:bg-[#DFECE5] disabled:opacity-60"
+                        >
+                          {isInkAiRunning ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>
+                            {isInkAiRunning
+                              ? 'KI-Tintenabdruck wird erzeugt…'
+                              : 'KI-Tintenabdruck für Karte erzeugen'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] font-semibold text-[#3B3934]">
+                        Kartenhintergrund
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="card-bg-white"
+                          onClick={() =>
+                            void handleCardTextChange({
+                              ...currentCardText,
+                              cardBackground: 'white',
+                            })
+                          }
+                          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                            cardAppearance.effectiveBackground === 'white'
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                              : 'border-[#E2DACB] bg-white text-[#57534B] hover:border-[#4A6B5D]/50'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-3 w-3 rounded-full border border-[#D4CEC2] bg-white"
+                          />
+                          <span>Reinweiß</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="card-bg-ivory"
+                          onClick={() =>
+                            void handleCardTextChange({
+                              ...currentCardText,
+                              cardBackground: 'ivory',
+                            })
+                          }
+                          className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                            cardAppearance.effectiveBackground === 'ivory'
+                              ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                              : 'border-[#E2DACB] bg-white text-[#57534B] hover:border-[#4A6B5D]/50'
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-3 w-3 rounded-full border border-[#D6C6A6] bg-[#F7F1E3]"
+                          />
+                          <span>Elfenbein</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Fingerprint Size & Rotation on the Memorial Card */}
                   <div className="space-y-3 border-b border-[#ECE4D4] pb-3.5">
                     <div className="space-y-1.5">

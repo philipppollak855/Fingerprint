@@ -44,6 +44,16 @@ import {
   STILLNESS_CONFIG,
   type StillnessLevel,
 } from '../../field/stillnessLevel';
+import {
+  AUTO_ZOOM_DEFAULT_MAX,
+  AUTO_ZOOM_DEFAULT_MIN,
+  createInitialAutoZoomState,
+  evaluateAutoZoom,
+  formatZoomLabel,
+  getInitialAutoZoom,
+  MANUAL_ZOOM_STEPS,
+  type AutoZoomTrackerState,
+} from '../../field/autoZoomLogic';
 import type { FingerprintPattern } from '../../utils/fingerprintGenerator';
 
 export interface RawCapturedShot {
@@ -64,7 +74,6 @@ interface CameraAssistantViewProps {
   onCaptured: (shot: RawCapturedShot) => void;
 }
 
-const ZOOM_STEPS = [1, 1.5, 2, 3] as const;
 const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with near-zero latency
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
@@ -87,7 +96,9 @@ export function CameraAssistantView({
   const [cameraMode, setCameraMode] = useState<'initializing' | 'live' | 'simulated'>('initializing');
   const [torchOn, setTorchOn] = useState(false);
   const [torchSupported, setTorchSupported] = useState(false);
-  const [zoomIndex, setZoomIndex] = useState<number>(2); // Default 2x for shadow-free macro framing
+  const [autoZoomEnabled, setAutoZoomEnabled] = useState(true);
+  const [manualZoomIndex, setManualZoomIndex] = useState<number>(2);
+  const [currentZoom, setCurrentZoom] = useState<number>(1.8); // Smart starting zoom for shadow-free framing
   const [hardwareZoomActive, setHardwareZoomActive] = useState(false);
   const [rearLenses, setRearLenses] = useState<RearLensOption[]>([]);
   const [activeLensId, setActiveLensId] = useState<string>('');
@@ -133,7 +144,10 @@ export function CameraAssistantView({
   const capturingRef = useRef(false);
   const lineModeRef = useRef(lineMode);
   const lineContrastRef = useRef(lineContrast);
-  const zoomRef = useRef<number>(ZOOM_STEPS[zoomIndex]);
+  const zoomRef = useRef<number>(currentZoom);
+  const autoZoomEnabledRef = useRef<boolean>(autoZoomEnabled);
+  const zoomBoundsRef = useRef({ min: AUTO_ZOOM_DEFAULT_MIN, max: AUTO_ZOOM_DEFAULT_MAX });
+  const autoZoomStateRef = useRef<AutoZoomTrackerState>(createInitialAutoZoomState());
   const torchRef = useRef(torchOn);
   const autoTriggerRef = useRef(autoTriggerEnabled);
   const stillnessLevelRef = useRef<StillnessLevel>(stillnessLevel);
@@ -143,7 +157,8 @@ export function CameraAssistantView({
 
   lineModeRef.current = lineMode;
   lineContrastRef.current = lineContrast;
-  zoomRef.current = ZOOM_STEPS[zoomIndex];
+  zoomRef.current = currentZoom;
+  autoZoomEnabledRef.current = autoZoomEnabled;
   torchRef.current = torchOn;
   autoTriggerRef.current = autoTriggerEnabled;
   stillnessLevelRef.current = stillnessLevel;
@@ -151,7 +166,6 @@ export function CameraAssistantView({
   demoConditionRef.current = demoCondition;
   onCapturedRef.current = onCaptured;
 
-  const currentZoom = ZOOM_STEPS[zoomIndex];
   const activeStillnessConfig = STILLNESS_CONFIG[stillnessLevel];
 
   useEffect(() => {
@@ -439,6 +453,9 @@ export function CameraAssistantView({
       // 1. Hardware optical / sensor zoom (much sharper than digital canvas cropping)
       const zoomCap = caps.zoom as { min?: number; max?: number } | undefined;
       if (zoomCap && typeof zoomCap.min === 'number' && typeof zoomCap.max === 'number') {
+        const safeMin = Math.max(0.5, zoomCap.min);
+        const safeMax = Math.min(3.5, Math.max(safeMin, zoomCap.max));
+        zoomBoundsRef.current = { min: safeMin, max: safeMax };
         const clamped = Math.max(zoomCap.min, Math.min(zoomCap.max, desiredZoom));
         combinedAdvanced.zoom = clamped;
       } else {
@@ -556,7 +573,27 @@ export function CameraAssistantView({
         if (settings.deviceId) {
           setActiveLensId(settings.deviceId);
         }
-        await applyTrackHardwareSettings(track, zoomRef.current);
+        let targetZoom = zoomRef.current;
+        if (typeof track.getCapabilities === 'function') {
+          const caps = track.getCapabilities() as Record<string, unknown>;
+          const zoomCap = caps.zoom as { min?: number; max?: number } | undefined;
+          if (zoomCap && typeof zoomCap.min === 'number' && typeof zoomCap.max === 'number') {
+            const safeMin = Math.max(0.5, zoomCap.min);
+            const safeMax = Math.min(3.5, Math.max(safeMin, zoomCap.max));
+            zoomBoundsRef.current = { min: safeMin, max: safeMax };
+          }
+        }
+        if (autoZoomEnabledRef.current) {
+          targetZoom = getInitialAutoZoom(
+            track.label,
+            zoomBoundsRef.current.min,
+            zoomBoundsRef.current.max,
+          );
+          zoomRef.current = targetZoom;
+          setCurrentZoom(targetZoom);
+          autoZoomStateRef.current = createInitialAutoZoomState();
+        }
+        await applyTrackHardwareSettings(track, targetZoom);
       }
 
       if (videoRef.current) {
@@ -682,11 +719,50 @@ export function CameraAssistantView({
       }
       prevLumaRef.current = null;
       greenSinceRef.current = null;
+      autoZoomStateRef.current = createInitialAutoZoomState();
       setHoldProgress(0);
     } catch {
       // ignore lens switch failure
     }
   }, [cameraMode, rearLenses, activeLensId, openRearStreamByDeviceId, attachLiveStream]);
+
+  // Cycle Auto-Zoom -> 1x -> 1.5x -> 2x -> 3x -> Auto-Zoom
+  const handleCycleZoomMode = useCallback(() => {
+    prevLumaRef.current = null;
+    if (autoZoomEnabled) {
+      const nextZoom = MANUAL_ZOOM_STEPS[0];
+      autoZoomEnabledRef.current = false;
+      setAutoZoomEnabled(false);
+      setManualZoomIndex(0);
+      zoomRef.current = nextZoom;
+      setCurrentZoom(nextZoom);
+      return;
+    }
+
+    if (manualZoomIndex < MANUAL_ZOOM_STEPS.length - 1) {
+      const nextIdx = manualZoomIndex + 1;
+      const nextZoom = MANUAL_ZOOM_STEPS[nextIdx];
+      setManualZoomIndex(nextIdx);
+      zoomRef.current = nextZoom;
+      setCurrentZoom(nextZoom);
+      return;
+    }
+
+    // Return to automatic zoom with a calm lens-aware starting point
+    const activeTrackLabel =
+      streamRef.current?.getVideoTracks()?.[0]?.label ||
+      rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel;
+    const initialZoom = getInitialAutoZoom(
+      activeTrackLabel,
+      zoomBoundsRef.current.min,
+      zoomBoundsRef.current.max,
+    );
+    autoZoomEnabledRef.current = true;
+    setAutoZoomEnabled(true);
+    autoZoomStateRef.current = createInitialAutoZoomState();
+    zoomRef.current = initialZoom;
+    setCurrentZoom(initialZoom);
+  }, [autoZoomEnabled, manualZoomIndex, rearLenses, activeLensId]);
 
   // Trigger instant autofocus when user taps the oval or the Scharfstellen button
   const handleTapToFocus = useCallback(() => {
@@ -994,6 +1070,9 @@ export function CameraAssistantView({
               : result.guidanceText,
           );
 
+          let nextHoldProgress = 0;
+          let captureTriggered = false;
+
           if (autoTriggerRef.current) {
             const hold = updateHoldTimer({
               state: result.state,
@@ -1005,9 +1084,11 @@ export function CameraAssistantView({
             });
             greenSinceRef.current = hold.greenSince;
             lastGreenAtRef.current = hold.lastGreenAt;
+            nextHoldProgress = hold.progress;
             setHoldProgress(hold.progress);
 
             if (hold.shouldFreezeCapture) {
+              captureTriggered = true;
               greenSinceRef.current = null;
               lastGreenAtRef.current = null;
               setHoldProgress(1);
@@ -1017,6 +1098,32 @@ export function CameraAssistantView({
             greenSinceRef.current = null;
             lastGreenAtRef.current = null;
             setHoldProgress(0);
+          }
+
+          if (!captureTriggered) {
+            const zoomDecision = evaluateAutoZoom({
+              enabled: autoZoomEnabledRef.current,
+              now,
+              currentZoom: zoomRef.current,
+              minZoom: zoomBoundsRef.current.min,
+              maxZoom: zoomBoundsRef.current.max,
+              ringState: result.state,
+              holdProgress: nextHoldProgress,
+              lightOk: result.lightOk,
+              backlightDetected: result.backlightDetected,
+              opticalFocusOk: result.opticalFocusOk,
+              ridgeCoverage: result.ridgeCoverage,
+              medianLag: result.medianLag,
+              validRidgeBlocks: result.validRidgeBlocks,
+              motionDelta: result.motionDelta,
+              state: autoZoomStateRef.current,
+            });
+            autoZoomStateRef.current = zoomDecision.nextState;
+            if (zoomDecision.changed) {
+              zoomRef.current = zoomDecision.nextZoom;
+              setCurrentZoom(zoomDecision.nextZoom);
+              prevLumaRef.current = null;
+            }
           }
         }
       }
@@ -1432,16 +1539,26 @@ export function CameraAssistantView({
             </button>
           </div>
 
-          {/* 4. Zoom 1x / 1.5x / 2x */}
+          {/* 4. Auto-Zoom + Manual Zoom Cycle */}
           <button
             type="button"
-            onClick={() => setZoomIndex((idx) => (idx + 1) % ZOOM_STEPS.length)}
-            aria-label={`Zoom wechseln, aktuell ${currentZoom} fach`}
-            className="flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium text-white/85 hover:bg-white/10 hover:text-white"
+            data-testid="camera-zoom-btn"
+            aria-pressed={autoZoomEnabled}
+            onClick={handleCycleZoomMode}
+            aria-label={
+              autoZoomEnabled
+                ? `Auto-Zoom aktiv, aktuell ${formatZoomLabel(currentZoom)}. Tippen für manuellen Zoom`
+                : `Manueller Zoom ${formatZoomLabel(currentZoom)}. Tippen zum Wechseln`
+            }
+            className={`flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium transition-colors ${
+              autoZoomEnabled
+                ? 'bg-white/12 text-[#86EFAC]'
+                : 'text-white/85 hover:bg-white/10 hover:text-white'
+            }`}
           >
             <ZoomIn className="h-5 w-5" aria-hidden="true" />
             <span className="tabular-nums whitespace-nowrap">
-              {String(currentZoom).replace('.', ',')}×
+              {autoZoomEnabled ? `Auto ${formatZoomLabel(currentZoom)}` : formatZoomLabel(currentZoom)}
             </span>
           </button>
 

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeCardPrintDrawBox,
+  computeDarkInkTrimBounds,
   computeMemorialCardLayout,
   DEFAULT_CARD_PRINT_ROTATION,
   DEFAULT_CARD_PRINT_SCALE,
@@ -11,6 +12,7 @@ import {
   normalizeCardRotationDeg,
   resolveCardPrintTransform,
   resolveEffectiveCardText,
+  resolveMemorialCardAppearance,
   wrapCardLines,
 } from './cardText';
 
@@ -131,3 +133,48 @@ test('computeCardPrintDrawBox scales fingerprint dimensions proportionally aroun
   assert.ok(Math.abs(enlarged.drawH - base.drawH * 1.5) < 1e-6);
   assert.ok(Math.abs(enlarged.rotationRad - Math.PI / 4) < 1e-6);
 });
+
+test('resolveMemorialCardAppearance automatically picks AI ink print on pure white card when available', () => {
+  const autoWithAi = resolveMemorialCardAppearance(undefined, true);
+  assert.equal(autoWithAi.useAiInkPrint, true);
+  assert.equal(autoWithAi.effectiveBackground, 'white');
+
+  const autoWithoutAi = resolveMemorialCardAppearance(undefined, false);
+  assert.equal(autoWithoutAi.useAiInkPrint, false);
+  assert.equal(autoWithoutAi.effectiveBackground, 'ivory');
+
+  // Explicit vector override keeps ivory in auto mode, or white when explicitly requested
+  const forcedVector = resolveMemorialCardAppearance({ printSource: 'vector' }, true);
+  assert.equal(forcedVector.useAiInkPrint, false);
+  assert.equal(forcedVector.effectiveBackground, 'ivory');
+
+  const aiOnIvory = resolveMemorialCardAppearance({ printSource: 'ai-ink', cardBackground: 'ivory' }, true);
+  assert.equal(aiOnIvory.useAiInkPrint, true);
+  assert.equal(aiOnIvory.effectiveBackground, 'ivory');
+
+  const vectorOnWhite = resolveMemorialCardAppearance({ printSource: 'vector', cardBackground: 'white' }, false);
+  assert.equal(vectorOnWhite.useAiInkPrint, false);
+  assert.equal(vectorOnWhite.effectiveBackground, 'white');
+});
+
+test('computeDarkInkTrimBounds tightly crops white whitespace around dark ink pixels with margin', () => {
+  const w = 100;
+  const h = 100;
+  const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
+  // Draw a 20x30 dark ink rectangle from (35,25) to (54,54)
+  for (let y = 25; y <= 54; y++) {
+    for (let x = 35; x <= 54; x++) {
+      const i = (y * w + x) * 4;
+      rgba[i] = 18;
+      rgba[i + 1] = 18;
+      rgba[i + 2] = 20;
+      rgba[i + 3] = 255;
+    }
+  }
+  const bounds = computeDarkInkTrimBounds(rgba, w, h, 236, 5);
+  assert.equal(bounds.x, 30);
+  assert.equal(bounds.y, 20);
+  assert.equal(bounds.width, 30);
+  assert.equal(bounds.height, 40);
+});
+

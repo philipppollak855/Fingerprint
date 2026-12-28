@@ -97,6 +97,9 @@ export interface FingertipMaskRect {
   angleDeg: number;
 }
 
+export type MemorialCardPrintSource = 'auto' | 'ai-ink' | 'vector';
+export type MemorialCardBackground = 'auto' | 'white' | 'ivory';
+
 export interface MemorialCardText {
   /** Optional header line above the fingerprint (e.g. "In stiller Trauer") */
   topLine?: string;
@@ -110,6 +113,10 @@ export interface MemorialCardText {
   printScale?: number;
   /** Fingerprint rotation on the memorial card in degrees (-180..180, default 0) */
   printRotationDeg?: number;
+  /** Which fingerprint artwork to place on the card (default 'auto': uses AI ink print whenever available) */
+  printSource?: MemorialCardPrintSource;
+  /** Card paper color (default 'auto': crisp pure white when AI ink print is active, warm ivory otherwise) */
+  cardBackground?: MemorialCardBackground;
 }
 
 export interface FingerprintPhoto {

@@ -6,9 +6,11 @@ import type {
 } from '../types';
 import {
   computeCardPrintDrawBox,
+  computeDarkInkTrimBounds,
   computeMemorialCardLayout,
   resolveCardPrintTransform,
   resolveEffectiveCardText,
+  resolveMemorialCardAppearance,
   wrapCardLines,
 } from './cardText';
 import {
@@ -242,17 +244,85 @@ function drawFittedCenteredText(
 }
 
 /**
+ * Loads an AI-generated ink-pad fingerprint image, lifts faint off-white scanner/JPEG haze
+ * cleanly to pure #FFFFFF, and trims excess white borders so it scales, centers, and rotates
+ * identically to the vector fingerprint on the memorial card.
+ */
+async function prepareAiInkPrintCanvas(aiInkDataUrl: string): Promise<HTMLCanvasElement> {
+  const img = await loadImage(aiInkDataUrl);
+  const w = Math.max(1, img.naturalWidth || img.width);
+  const h = Math.max(1, img.naturalHeight || img.height);
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = w;
+  srcCanvas.height = h;
+  const sctx = srcCanvas.getContext('2d', { willReadFrequently: true })!;
+  sctx.fillStyle = '#FFFFFF';
+  sctx.fillRect(0, 0, w, h);
+  sctx.drawImage(img, 0, 0, w, h);
+
+  const imgData = sctx.getImageData(0, 0, w, h);
+  const data = imgData.data;
+
+  // Lift faint off-white background noise (>= 242) to exact #FFFFFF so multiply compositing
+  // leaves zero rectangular tint edge on both pure white and warm ivory cards.
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (luma >= 242) {
+      data[i] = 255;
+      data[i + 1] = 255;
+      data[i + 2] = 255;
+      data[i + 3] = 255;
+    } else if (luma > 224) {
+      const t = (luma - 224) / (242 - 224);
+      const lift = t * t;
+      data[i] = Math.round(r + (255 - r) * lift);
+      data[i + 1] = Math.round(g + (255 - g) * lift);
+      data[i + 2] = Math.round(b + (255 - b) * lift);
+      data[i + 3] = 255;
+    }
+  }
+  sctx.putImageData(imgData, 0, 0);
+
+  const margin = Math.max(8, Math.round(Math.min(w, h) * 0.015));
+  const bounds = computeDarkInkTrimBounds(data, w, h, 236, margin);
+
+  const trimmed = document.createElement('canvas');
+  trimmed.width = bounds.width;
+  trimmed.height = bounds.height;
+  const tctx = trimmed.getContext('2d')!;
+  tctx.fillStyle = '#FFFFFF';
+  tctx.fillRect(0, 0, bounds.width, bounds.height);
+  tctx.drawImage(
+    srcCanvas,
+    bounds.x,
+    bounds.y,
+    bounds.width,
+    bounds.height,
+    0,
+    0,
+    bounds.width,
+    bounds.height,
+  );
+  return trimmed;
+}
+
+/**
  * Renders the "Edle Erinnerungskarte" print-ready luxury stationery layout (1080×1440, 3:4):
- * warm handmade cotton-paper backdrop, architectural champagne-gold double hairline frame
- * with subtle corner filigree brackets, optional header line, soft luminous ivory medallion halo,
- * centered deep warm-anthracite fingerprint, delicate diamond ornament divider, and freely
- * customizable serif & small-caps typography (title, subtitle / dates, and optional quote/footer).
+ * pure archival white (#FFFFFF) when displaying the AI-generated ink print (or warm cotton
+ * ivory for classic vector prints), architectural champagne-gold double hairline frame with
+ * subtle corner filigree brackets, optional header line, centered fingerprint centerpiece,
+ * delicate diamond ornament divider, and customizable serif & small-caps typography.
  */
 function renderMemorialCardCanvas(
   transparentRidgeCanvas: HTMLCanvasElement,
   alpha: Uint8ClampedArray,
   fullName: string,
   cardText?: MemorialCardText,
+  aiInkCanvas?: HTMLCanvasElement | null,
 ): HTMLCanvasElement {
   const cardW = 1080;
   const cardH = 1440;
@@ -279,27 +349,35 @@ function renderMemorialCardCanvas(
     footerLineCount: footerLines.length,
   });
 
-  // 1. Warm handmade cotton-paper gradient
-  const bgGrad = ctx.createLinearGradient(0, 0, 0, cardH);
-  bgGrad.addColorStop(0, '#FDFCF8');
-  bgGrad.addColorStop(0.55, '#F9F5EC');
-  bgGrad.addColorStop(1, '#F2EBDC');
-  ctx.fillStyle = bgGrad;
-  ctx.fillRect(0, 0, cardW, cardH);
+  const appearance = resolveMemorialCardAppearance(cardText, Boolean(aiInkCanvas));
+  const isWhiteCard = appearance.effectiveBackground === 'white';
 
-  // Subtle warm radial paper glow in the center
-  const vignette = ctx.createRadialGradient(
-    cardW * 0.5,
-    cardH * 0.44,
-    cardW * 0.16,
-    cardW * 0.5,
-    cardH * 0.5,
-    cardH * 0.68,
-  );
-  vignette.addColorStop(0, 'rgba(255, 253, 249, 0.55)');
-  vignette.addColorStop(1, 'rgba(182, 162, 128, 0.14)');
-  ctx.fillStyle = vignette;
-  ctx.fillRect(0, 0, cardW, cardH);
+  // 1. Card paper backdrop: crisp pure white (#FFFFFF) for AI ink prints, warm ivory otherwise
+  if (isWhiteCard) {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, cardW, cardH);
+  } else {
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, cardH);
+    bgGrad.addColorStop(0, '#FDFCF8');
+    bgGrad.addColorStop(0.55, '#F9F5EC');
+    bgGrad.addColorStop(1, '#F2EBDC');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, cardW, cardH);
+
+    // Subtle warm radial paper glow in the center
+    const vignette = ctx.createRadialGradient(
+      cardW * 0.5,
+      cardH * 0.44,
+      cardW * 0.16,
+      cardW * 0.5,
+      cardH * 0.5,
+      cardH * 0.68,
+    );
+    vignette.addColorStop(0, 'rgba(255, 253, 249, 0.55)');
+    vignette.addColorStop(1, 'rgba(182, 162, 128, 0.14)');
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, cardW, cardH);
+  }
 
   // 2. Architectural champagne-gold double hairline border + quiet corner accents
   const outerPad = 56;
@@ -352,7 +430,9 @@ function renderMemorialCardCanvas(
   // 3. Compute scaled & rotated fingerprint geometry and inner print bounds
   const { printCenterY, haloRx, haloRy, maxPrintRatio } = layout;
   const printTransform = resolveCardPrintTransform(cardText);
-  const trimmedPrint = cropToOpaqueBounds(transparentRidgeCanvas, alpha);
+  const usingAiInk = appearance.useAiInkPrint && Boolean(aiInkCanvas);
+  const trimmedPrint =
+    usingAiInk && aiInkCanvas ? aiInkCanvas : cropToOpaqueBounds(transparentRidgeCanvas, alpha);
   const drawBox = computeCardPrintDrawBox({
     cardW,
     cardH,
@@ -371,7 +451,7 @@ function renderMemorialCardCanvas(
   const clipW = Math.max(10, clipRight - clipLeft);
   const clipH = Math.max(10, clipBottom - clipTop);
 
-  // Soft luminous ivory medallion halo framing the fingerprint centerpiece
+  // Soft luminous ivory medallion halo framing the fingerprint centerpiece (ivory paper only)
   const cosA = Math.abs(Math.cos(drawBox.rotationRad));
   const sinA = Math.abs(Math.sin(drawBox.rotationRad));
   const rotatedHalfW = (drawBox.drawW * cosA + drawBox.drawH * sinA) / 2;
@@ -390,19 +470,21 @@ function renderMemorialCardCanvas(
   ctx.rect(clipLeft, clipTop, clipW, clipH);
   ctx.clip();
 
-  const haloGrad = ctx.createRadialGradient(
-    centerX,
-    printCenterY,
-    40,
-    centerX,
-    printCenterY,
-    glowRadius,
-  );
-  haloGrad.addColorStop(0, 'rgba(255, 255, 255, 0.88)');
-  haloGrad.addColorStop(0.68, 'rgba(255, 253, 248, 0.48)');
-  haloGrad.addColorStop(1, 'rgba(255, 253, 248, 0)');
-  ctx.fillStyle = haloGrad;
-  ctx.fillRect(clipLeft, clipTop, clipW, clipH);
+  if (!isWhiteCard) {
+    const haloGrad = ctx.createRadialGradient(
+      centerX,
+      printCenterY,
+      40,
+      centerX,
+      printCenterY,
+      glowRadius,
+    );
+    haloGrad.addColorStop(0, 'rgba(255, 255, 255, 0.88)');
+    haloGrad.addColorStop(0.68, 'rgba(255, 253, 248, 0.48)');
+    haloGrad.addColorStop(1, 'rgba(255, 253, 248, 0)');
+    ctx.fillStyle = haloGrad;
+    ctx.fillRect(clipLeft, clipTop, clipW, clipH);
+  }
 
   // Delicate ultra-fine oval medallion hairline aligned with the print whenever it fits cleanly
   const ovalRx = Math.max(Math.round(haloRx * 0.92), Math.round(drawBox.drawW * 0.56));
@@ -410,17 +492,20 @@ function renderMemorialCardCanvas(
   const ovalRotHalfW = Math.hypot(ovalRx * cosA, ovalRy * sinA);
   const ovalRotHalfH = Math.hypot(ovalRx * sinA, ovalRy * cosA);
   if (ovalRotHalfW <= availHalfW - 6 && ovalRotHalfH <= availHalfH - 6) {
-    ctx.strokeStyle = 'rgba(184, 154, 100, 0.24)';
+    ctx.strokeStyle = isWhiteCard ? 'rgba(184, 154, 100, 0.28)' : 'rgba(184, 154, 100, 0.24)';
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.ellipse(centerX, printCenterY, ovalRx, ovalRy, drawBox.rotationRad, 0, Math.PI * 2);
     ctx.stroke();
   }
 
-  // 4. Centered crisp warm-anthracite fingerprint with user scale & rotation
+  // 4. Centered fingerprint with user scale & rotation (multiply blend keeps AI ink background 100% seamless)
   ctx.translate(drawBox.centerX, drawBox.centerY);
   if (drawBox.rotationRad !== 0) {
     ctx.rotate(drawBox.rotationRad);
+  }
+  if (usingAiInk) {
+    ctx.globalCompositeOperation = 'multiply';
   }
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
@@ -619,7 +704,7 @@ export async function processFingerprintOutputs(params: {
     }
   }
 
-  // 6. Optional Print-Ready 2160×2880 Memorial Card PNG (using high-res 2400px transparent fingerprint)
+  // 6. Optional Print-Ready 2160×2880 Memorial Card PNG (automatically uses AI ink print on pure white when available)
   let exportCardPngDataUrl: string | undefined;
   if (needsMemorialCard) {
     const softCharcoalTransparent = renderSolidCanvas(
@@ -629,11 +714,20 @@ export async function processFingerprintOutputs(params: {
       [34, 32, 29],
       null,
     );
+    let aiInkCanvas: HTMLCanvasElement | null = null;
+    if (existingAiInkDataUrl && resolveMemorialCardAppearance(cardText, true).useAiInkPrint) {
+      try {
+        aiInkCanvas = await prepareAiInkPrintCanvas(existingAiInkDataUrl);
+      } catch {
+        aiInkCanvas = null;
+      }
+    }
     const cardCanvas = renderMemorialCardCanvas(
       softCharcoalTransparent,
       highRes.alpha,
       fullName,
       cardText,
+      aiInkCanvas,
     );
     exportCardPngDataUrl = cardCanvas.toDataURL('image/png');
   }
