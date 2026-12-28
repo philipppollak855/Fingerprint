@@ -80,7 +80,14 @@ function buildNextCaseId(existing: FieldCase[]): string {
 export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: MobileFieldAppProps) {
   const { user, isSigningIn, authError, signInWithGoogle, signOutUser } =
     useFirebaseAuth();
-  const { profile: teamProfile, team: activeTeam, teamSyncContext, incomingInvites } = useTeam();
+  const {
+    profile: teamProfile,
+    profileLoading,
+    teamLoading,
+    team: activeTeam,
+    teamSyncContext,
+    incomingInvites,
+  } = useTeam();
 
   const updater = useAppUpdater('mobil');
   const [hydrated, setHydrated] = useState(false);
@@ -361,13 +368,13 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     return () => window.removeEventListener('online', handleOnline);
   }, [syncAllPending]);
 
-  // Auto-sync pending captures once user signs into Cloud Sync
+  // Auto-sync pending captures once user signs into Cloud Sync AND team context has settled
   useEffect(() => {
-    if (!hydrated || !user) return;
+    if (!hydrated || !user || profileLoading || teamLoading) return;
     if (settingsRef.current.autoSyncOnWifi) {
       void syncAllPending(user);
     }
-  }, [hydrated, user, syncAllPending]);
+  }, [hydrated, user, profileLoading, teamLoading, syncAllPending]);
 
   function commitPendingShot(meta: {
     fingerType?: FingerType;

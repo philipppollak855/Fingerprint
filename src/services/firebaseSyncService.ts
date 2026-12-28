@@ -29,6 +29,16 @@ import type {
 import { DEFAULT_FINE_TUNE } from '../types';
 import type { FieldCase } from '../field/types';
 import { mergeOwnedAndTeamCases } from '../utils/teamLogic';
+import {
+  buildInitialCaseCreateHeader,
+  resolveCloudCaseTeamId,
+  shouldAttachExistingCaseToTeam,
+  shouldCacheFetchedCloudPhotos,
+  shouldCommitDesktopCaseAfterPhotos,
+  shouldRetryIncompleteCasePhotos,
+  shouldUseCachedCloudPhotos,
+  type CachedPhotoEntry,
+} from '../utils/teamCaseSyncLogic';
 
 export interface TeamSyncContext {
   teamId?: string;
@@ -190,6 +200,64 @@ function mapDocToCaseItem(caseId: string, d: Record<string, unknown>, photos: Fi
 }
 
 /**
+ * Resolves the authoritative active teamId and user metadata before writing a case to Firestore.
+ * If React's TeamContext is still hydrating after sign-in/reload (`teamContext?.teamId` is empty),
+ * falls back to checking `/userProfiles/{uid}` + `/teams/{teamId}/members/{uid}` directly so
+ * cases created right after login are NEVER accidentally saved as private (`teamId: ''`).
+ */
+async function resolveAuthoritativeTeamContext(
+  user: User,
+  teamContext?: TeamSyncContext,
+): Promise<{ teamId: string; userCode?: string; displayName?: string }> {
+  const directTeamId = teamContext?.teamId ? sanitizeFirestoreId(teamContext.teamId, 'team') : '';
+  if (directTeamId) {
+    return {
+      teamId: directTeamId,
+      userCode: teamContext?.userCode,
+      displayName: teamContext?.displayName,
+    };
+  }
+
+  let profileTeamId = '';
+  let profileUserCode = teamContext?.userCode;
+  let profileDisplayName = teamContext?.displayName;
+
+  try {
+    const profileSnap = await getDoc(doc(db, 'userProfiles', user.uid));
+    if (profileSnap.exists()) {
+      const data = profileSnap.data() as Record<string, unknown>;
+      const rawTeamId = typeof data.teamId === 'string' ? data.teamId.trim() : '';
+      if (!profileUserCode && typeof data.userCode === 'string' && data.userCode.trim()) {
+        profileUserCode = data.userCode.trim();
+      }
+      if (!profileDisplayName && typeof data.displayName === 'string' && data.displayName.trim()) {
+        profileDisplayName = data.displayName.trim();
+      }
+      if (rawTeamId) {
+        const cleanCandidate = sanitizeFirestoreId(rawTeamId, 'team');
+        // Verify active team membership so we never fail firestore.rules `isTeamMember(incoming().teamId)`
+        try {
+          const memberSnap = await getDoc(doc(db, 'teams', cleanCandidate, 'members', user.uid));
+          if (memberSnap.exists()) {
+            profileTeamId = cleanCandidate;
+          }
+        } catch {
+          // Membership revoked or offline — fall back safely to private case
+        }
+      }
+    }
+  } catch {
+    // Offline or profile not yet provisioned — proceed cleanly with solo scope
+  }
+
+  return {
+    teamId: resolveCloudCaseTeamId(directTeamId, profileTeamId),
+    userCode: profileUserCode,
+    displayName: profileDisplayName,
+  };
+}
+
+/**
  * Uploads a field-captured case from AbdruckMobil directly to Firebase Firestore (24/7 cloud),
  * incrementally appending any newly captured fingers onto an existing case without losing
  * office work done on earlier fingers.
@@ -210,7 +278,8 @@ export async function uploadFieldCaseToCloud(
   const lastName = clampStr(fieldCase.lastName || 'Unbekannt', 80);
   const capturedAt = clampStr(fieldCase.createdAt.slice(0, 10), 20) || new Date().toISOString().slice(0, 10);
   const caseNumber = clampStr(fieldCase.caseId || caseDocId, 40);
-  const activeTeamId = teamContext?.teamId ? sanitizeFirestoreId(teamContext.teamId, 'team') : '';
+  const resolvedTeam = await resolveAuthoritativeTeamContext(user, teamContext);
+  const activeTeamId = resolvedTeam.teamId;
 
   let existingCaseSnap;
   try {
@@ -233,14 +302,31 @@ export async function uploadFieldCaseToCloud(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
-    if (teamContext?.userCode) createPayload.ownerCode = clampStr(teamContext.userCode, 20);
-    if (teamContext?.displayName || user.displayName) {
-      createPayload.ownerName = clampStr(teamContext?.displayName || user.displayName || '', 80);
+    if (resolvedTeam.userCode) createPayload.ownerCode = clampStr(resolvedTeam.userCode, 20);
+    if (resolvedTeam.displayName || user.displayName) {
+      createPayload.ownerName = clampStr(resolvedTeam.displayName || user.displayName || '', 80);
     }
     try {
       await setDoc(caseRef, createPayload);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, casePath);
+    }
+  } else if (
+    shouldAttachExistingCaseToTeam({
+      existingOwnerId: existingCaseSnap.data()?.ownerId as string | undefined,
+      currentUid: user.uid,
+      existingTeamId: existingCaseSnap.data()?.teamId as string | undefined,
+      resolvedTeamId: activeTeamId,
+    })
+  ) {
+    // Action 1: Attach an own case that was previously uploaded without teamId
+    try {
+      await updateDoc(caseRef, {
+        teamId: activeTeamId,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal: continue uploading photos even if team attachment hits a transient error
     }
   }
 
@@ -326,6 +412,8 @@ export async function uploadFieldCaseToCloud(
 
 /**
  * Persists a complete desktop CaseItem (newly created or imported on /buero) to Firestore.
+ * Writes `photoCount: 0` on initial creation, uploads all photos first, and then commits the
+ * final `photoCount` so teammates' `onSnapshot` listeners ALWAYS fire AFTER all photos exist.
  */
 export async function upsertDesktopCaseToCloud(
   caseItem: CaseItem,
@@ -336,6 +424,9 @@ export async function upsertDesktopCaseToCloud(
   const casePath = `cases/${caseDocId}`;
   const caseRef = doc(db, 'cases', caseDocId);
 
+  const resolvedTeam = await resolveAuthoritativeTeamContext(user, teamContext);
+  const activeTeamId = resolvedTeam.teamId;
+
   let snap;
   try {
     snap = await getDoc(caseRef);
@@ -343,9 +434,10 @@ export async function upsertDesktopCaseToCloud(
     handleFirestoreError(error, OperationType.GET, casePath);
   }
 
+  const targetPhotoCount = Math.min(50, caseItem.photos.length);
   const baseFields: Record<string, unknown> = {
     status: caseItem.status,
-    photoCount: Math.min(50, caseItem.photos.length),
+    photoCount: targetPhotoCount,
     updatedAt: serverTimestamp(),
   };
   if (typeof caseItem.usbSaved === 'boolean') baseFields.usbSaved = caseItem.usbSaved;
@@ -357,8 +449,12 @@ export async function upsertDesktopCaseToCloud(
     baseFields.notes = clampStr(caseItem.notes, 500);
   }
 
+  const initialHeader = buildInitialCaseCreateHeader({
+    targetStatus: caseItem.status,
+    photoCount: targetPhotoCount,
+  });
+
   if (!snap.exists()) {
-    const activeTeamId = teamContext?.teamId ? sanitizeFirestoreId(teamContext.teamId, 'team') : '';
     const createPayload: Record<string, unknown> = {
       ownerId: user.uid,
       teamId: activeTeamId,
@@ -367,11 +463,13 @@ export async function upsertDesktopCaseToCloud(
       lastName: clampStr(caseItem.lastName || 'Unbekannt', 80),
       capturedAt: clampStr(caseItem.capturedAt, 20) || new Date().toISOString().slice(0, 10),
       ...baseFields,
+      status: initialHeader.initialStatus,
+      photoCount: initialHeader.initialPhotoCount,
       createdAt: serverTimestamp(),
     };
-    if (teamContext?.userCode) createPayload.ownerCode = clampStr(teamContext.userCode, 20);
-    if (teamContext?.displayName || user.displayName) {
-      createPayload.ownerName = clampStr(teamContext?.displayName || user.displayName || '', 80);
+    if (resolvedTeam.userCode) createPayload.ownerCode = clampStr(resolvedTeam.userCode, 20);
+    if (resolvedTeam.displayName || user.displayName) {
+      createPayload.ownerName = clampStr(resolvedTeam.displayName || user.displayName || '', 80);
     }
 
     try {
@@ -379,20 +477,41 @@ export async function upsertDesktopCaseToCloud(
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, casePath);
     }
+  } else if (
+    shouldAttachExistingCaseToTeam({
+      existingOwnerId: snap.data()?.ownerId as string | undefined,
+      currentUid: user.uid,
+      existingTeamId: snap.data()?.teamId as string | undefined,
+      resolvedTeamId: activeTeamId,
+    })
+  ) {
+    // Action 1: Attach an existing personal case to the user's active team
+    try {
+      await updateDoc(caseRef, {
+        teamId: activeTeamId,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal: proceed to photo & status sync
+    }
   }
 
   for (const photo of caseItem.photos) {
     await upsertPhotoToCloud(caseDocId, photo, user);
   }
 
-  if (snap.exists()) {
-    const existingStatus = snap.data()?.status as CaseStatus | undefined;
-    if (existingStatus !== 'erledigt') {
-      try {
-        await updateDoc(caseRef, baseFields);
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, casePath);
-      }
+  const existingStatus = snap.exists() ? (snap.data()?.status as CaseStatus | undefined) : undefined;
+  if (
+    shouldCommitDesktopCaseAfterPhotos({
+      existedBefore: snap.exists(),
+      existingStatus,
+      needsInitialFinalCommit: initialHeader.needsFinalCommit,
+    })
+  ) {
+    try {
+      await updateDoc(caseRef, baseFields);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, casePath);
     }
   }
 }
@@ -631,9 +750,13 @@ export async function fetchCloudCasesOnce(
 
     const ownCases: CaseItem[] = [];
     for (const docSnap of ownSnap.docs) {
-      const photos = await fetchCloudCasePhotos(docSnap.id, user);
-      if (photos.length === 0) continue;
-      ownCases.push(mapDocToCaseItem(docSnap.id, docSnap.data() as Record<string, unknown>, photos));
+      try {
+        const photos = await fetchCloudCasePhotos(docSnap.id, user);
+        if (photos.length === 0) continue;
+        ownCases.push(mapDocToCaseItem(docSnap.id, docSnap.data() as Record<string, unknown>, photos));
+      } catch (photoErr) {
+        console.warn(`[CloudSync] Fotos für eigenen Fall ${docSnap.id} übersprungen:`, photoErr);
+      }
     }
 
     const teamCases: CaseItem[] = [];
@@ -645,9 +768,13 @@ export async function fetchCloudCasesOnce(
         const ownIdSet = new Set(ownCases.map((c) => c.id));
         for (const docSnap of teamSnap.docs) {
           if (ownIdSet.has(docSnap.id)) continue;
-          const photos = await fetchCloudCasePhotos(docSnap.id, user);
-          if (photos.length === 0) continue;
-          teamCases.push(mapDocToCaseItem(docSnap.id, docSnap.data() as Record<string, unknown>, photos));
+          try {
+            const photos = await fetchCloudCasePhotos(docSnap.id, user);
+            if (photos.length === 0) continue;
+            teamCases.push(mapDocToCaseItem(docSnap.id, docSnap.data() as Record<string, unknown>, photos));
+          } catch (photoErr) {
+            console.warn(`[CloudSync] Fotos für Team-Fall ${docSnap.id} übersprungen:`, photoErr);
+          }
         }
       } catch (teamErr) {
         console.warn('[CloudSync] Team-Fälle konnten nicht geladen werden:', teamErr);
@@ -663,6 +790,7 @@ export async function fetchCloudCasesOnce(
 /**
  * Live-subscribes to the signed-in user's own cloud cases AND (if in a team) all team cases.
  * Strictly isolated: without a team, ONLY `ownerId == user.uid` is queried.
+ * Automatically retries incomplete mid-upload photo subcollections and transient team query races.
  */
 export function subscribeCloudCases(
   user: User,
@@ -671,18 +799,37 @@ export function subscribeCloudCases(
   activeTeamId?: string,
 ): Unsubscribe {
   const casesPath = 'cases';
-  const photoCache = new Map<string, { count: number; photos: FingerprintPhoto[] }>();
+  const photoCache = new Map<string, CachedPhotoEntry>();
+  let active = true;
   let latestOwnCases: CaseItem[] = [];
   let latestTeamCases: CaseItem[] = [];
+  let latestOwnDocs: { id: string; data: () => Record<string, unknown> }[] = [];
+  let latestTeamDocs: { id: string; data: () => Record<string, unknown> }[] = [];
+
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const retryAttempts = new Map<string, number>();
+  let teamReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let teamReconnectAttempts = 0;
+
+  const clearRetryTimer = (key: string) => {
+    const existing = retryTimers.get(key);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      retryTimers.delete(key);
+    }
+  };
 
   const emitMerged = () => {
+    if (!active) return;
     onCasesUpdate(mergeOwnedAndTeamCases(latestOwnCases, latestTeamCases));
   };
 
   const hydrateSnapshot = async (
     docs: { id: string; data: () => Record<string, unknown> }[],
-  ): Promise<CaseItem[]> => {
+  ): Promise<{ cases: CaseItem[]; hasIncompletePhotos: boolean }> => {
     const results: CaseItem[] = [];
+    let hasIncompletePhotos = false;
+
     for (const docSnap of docs) {
       const d = docSnap.data();
       const caseId = docSnap.id;
@@ -690,17 +837,67 @@ export function subscribeCloudCases(
       const cached = photoCache.get(caseId);
 
       let photos: FingerprintPhoto[];
-      if (cached && cached.count === expectedCount && (expectedCount === 0 || cached.photos.length > 0)) {
-        photos = cached.photos;
+      if (shouldUseCachedCloudPhotos({ cached, expectedCount })) {
+        photos = cached!.photos;
       } else {
-        photos = await fetchCloudCasePhotos(caseId, user);
-        photoCache.set(caseId, { count: expectedCount, photos });
+        try {
+          photos = await fetchCloudCasePhotos(caseId, user);
+          if (shouldCacheFetchedCloudPhotos({ expectedCount, fetchedCount: photos.length })) {
+            photoCache.set(caseId, { count: expectedCount, photos });
+          } else {
+            photoCache.delete(caseId);
+            hasIncompletePhotos = true;
+          }
+        } catch (photoErr) {
+          console.warn(`[CloudSync] Foto-Abruf für Fall ${caseId} fehlgeschlagen:`, photoErr);
+          if (expectedCount > 0) {
+            hasIncompletePhotos = true;
+          }
+          continue;
+        }
+      }
+
+      if (shouldRetryIncompleteCasePhotos({ expectedCount, fetchedCount: photos.length })) {
+        hasIncompletePhotos = true;
       }
 
       if (photos.length === 0) continue;
       results.push(mapDocToCaseItem(caseId, d, photos));
     }
-    return results;
+    return { cases: results, hasIncompletePhotos };
+  };
+
+  const scheduleIncompletePhotoRetry = (sourceKey: 'own' | 'team') => {
+    const attempt = (retryAttempts.get(sourceKey) ?? 0) + 1;
+    if (attempt > 3) return;
+    retryAttempts.set(sourceKey, attempt);
+    clearRetryTimer(sourceKey);
+
+    const delayMs = attempt === 1 ? 1500 : attempt === 2 ? 3500 : 7000;
+    const timer = setTimeout(() => {
+      retryTimers.delete(sourceKey);
+      if (!active) return;
+      const docs = sourceKey === 'own' ? latestOwnDocs : latestTeamDocs;
+      void hydrateSnapshot(docs)
+        .then(({ cases, hasIncompletePhotos }) => {
+          if (!active) return;
+          if (sourceKey === 'own') {
+            latestOwnCases = cases;
+          } else {
+            latestTeamCases = cases;
+          }
+          emitMerged();
+          if (hasIncompletePhotos) {
+            scheduleIncompletePhotoRetry(sourceKey);
+          } else {
+            retryAttempts.delete(sourceKey);
+          }
+        })
+        .catch(() => {
+          // Next live snapshot or manual refresh will re-sync cleanly
+        });
+    }, delayMs);
+    retryTimers.set(sourceKey, timer);
   };
 
   const ownQuery = query(
@@ -712,9 +909,18 @@ export function subscribeCloudCases(
   const unsubOwn = onSnapshot(
     ownQuery,
     async (snapshot) => {
+      if (!active) return;
+      latestOwnDocs = snapshot.docs;
+      retryAttempts.delete('own');
+      clearRetryTimer('own');
       try {
-        latestOwnCases = await hydrateSnapshot(snapshot.docs);
+        const { cases, hasIncompletePhotos } = await hydrateSnapshot(snapshot.docs);
+        if (!active) return;
+        latestOwnCases = cases;
         emitMerged();
+        if (hasIncompletePhotos) {
+          scheduleIncompletePhotoRetry('own');
+        }
       } catch (err) {
         onSyncError?.(err instanceof Error ? err : new Error(String(err)));
       }
@@ -729,26 +935,64 @@ export function subscribeCloudCases(
   );
 
   let unsubTeam: Unsubscribe | null = null;
-  if (activeTeamId) {
+  const attachTeamSubscription = (teamId: string) => {
+    if (!active) return;
+    unsubTeam?.();
     const teamQuery = query(
       collection(db, casesPath),
-      where('teamId', '==', activeTeamId),
+      where('teamId', '==', teamId),
       limit(50),
     );
     unsubTeam = onSnapshot(
       teamQuery,
       async (snapshot) => {
+        if (!active) return;
+        teamReconnectAttempts = 0;
+        latestTeamDocs = snapshot.docs;
+        retryAttempts.delete('team');
+        clearRetryTimer('team');
         try {
-          latestTeamCases = await hydrateSnapshot(snapshot.docs);
+          const { cases, hasIncompletePhotos } = await hydrateSnapshot(snapshot.docs);
+          if (!active) return;
+          latestTeamCases = cases;
           emitMerged();
+          if (hasIncompletePhotos) {
+            scheduleIncompletePhotoRetry('team');
+          }
         } catch (err) {
           onSyncError?.(err instanceof Error ? err : new Error(String(err)));
         }
       },
       (error) => {
-        // If membership was just revoked, team query cleanly clears team cases instead of crashing own view
+        if (!active) return;
         const msg = String(error?.message ?? '').toLowerCase();
         if (msg.includes('permission') || msg.includes('insufficient')) {
+          // Could be a brief propagation race right after team join — verify membership before giving up
+          if (teamReconnectAttempts < 2) {
+            teamReconnectAttempts++;
+            const delayMs = teamReconnectAttempts === 1 ? 1800 : 4500;
+            if (teamReconnectTimer) clearTimeout(teamReconnectTimer);
+            teamReconnectTimer = setTimeout(() => {
+              teamReconnectTimer = null;
+              if (!active) return;
+              void getDoc(doc(db, 'teams', teamId, 'members', user.uid))
+                .then((memberSnap) => {
+                  if (!active) return;
+                  if (memberSnap.exists()) {
+                    attachTeamSubscription(teamId);
+                  } else {
+                    latestTeamCases = [];
+                    emitMerged();
+                  }
+                })
+                .catch(() => {
+                  if (!active) return;
+                  latestTeamCases = [];
+                  emitMerged();
+                });
+            }, delayMs);
+            return;
+          }
           latestTeamCases = [];
           emitMerged();
           return;
@@ -756,9 +1000,22 @@ export function subscribeCloudCases(
         onSyncError?.(error instanceof Error ? error : new Error(String(error)));
       },
     );
+  };
+
+  if (activeTeamId) {
+    attachTeamSubscription(activeTeamId);
   }
 
   return () => {
+    active = false;
+    for (const timer of retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    retryTimers.clear();
+    if (teamReconnectTimer) {
+      clearTimeout(teamReconnectTimer);
+      teamReconnectTimer = null;
+    }
     unsubOwn();
     unsubTeam?.();
   };

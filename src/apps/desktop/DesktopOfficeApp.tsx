@@ -52,6 +52,7 @@ import {
   savePersistedAdminSettings,
   savePersistedCases,
 } from '../../services/storageService';
+import type { User } from 'firebase/auth';
 import {
   deleteCaseFromCloud,
   fetchCloudCasesOnce,
@@ -62,6 +63,7 @@ import {
   subscribeCloudCases,
   upsertDesktopCaseToCloud,
 } from '../../services/firebaseSyncService';
+import { findLocalCasesNeedingTeamSync } from '../../utils/teamCaseSyncLogic';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
 import { useTeam } from '../../context/TeamContext';
 import { canUserDeleteCase } from '../../utils/teamLogic';
@@ -115,6 +117,8 @@ export function DesktopOfficeApp({
 
   const {
     profile: teamProfile,
+    profileLoading,
+    teamLoading,
     team: activeTeam,
     isLeader: isTeamLeader,
     activeTeamId,
@@ -174,6 +178,7 @@ export function DesktopOfficeApp({
   const locallyEditedPhotoIdsRef = useRef<Set<string>>(new Set());
   const deletedIdsRef = useRef<Set<string>>(new Set());
   const pendingCloudDeletesRef = useRef<Map<string, number>>(new Map());
+  const [cloudSnapshotReady, setCloudSnapshotReady] = useState(false);
   const knownCloudIdsRef = useRef<Set<string>>(new Set());
   const settingsDirtyForCloudRef = useRef(false);
   const activeStepRef = useRef<WorkflowStep>(activeStep);
@@ -339,6 +344,7 @@ export function DesktopOfficeApp({
     const scopeUid = user?.uid ?? undefined;
 
     // Reset transient sync refs cleanly whenever the signed-in account changes
+    setCloudSnapshotReady(false);
     knownCloudIdsRef.current = new Set();
     dirtyCloudCaseIdsRef.current = new Set();
     inFlightCloudCaseIdsRef.current = new Set();
@@ -446,6 +452,7 @@ export function DesktopOfficeApp({
       });
 
       knownCloudIdsRef.current = result.nextKnownCloudIds;
+      setCloudSnapshotReady(true);
 
       if (result.deletedIdsChanged) {
         deletedIdsRef.current = result.cleanedDeletedIds;
@@ -546,6 +553,66 @@ export function DesktopOfficeApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydrated, authReady, user, activeTeamId, applyCloudCasesSnapshot]);
 
+  // Immediate single-case cloud upload helper (used for brand-new cases so navigating to /team never cancels upload)
+  const syncCaseToCloudImmediately = useCallback(
+    (target: CaseItem, cloudUser: User) => {
+      const cid = target.id;
+      dirtyCloudCaseIdsRef.current.delete(cid);
+      inFlightCloudCaseIdsRef.current.add(cid);
+      lastLocalCloudWriteAtRef.current.set(cid, Date.now());
+      void upsertDesktopCaseToCloud(target, cloudUser, teamSyncContextRef.current)
+        .then(() => {
+          knownCloudIdsRef.current.add(cid);
+        })
+        .catch((err) => {
+          dirtyCloudCaseIdsRef.current.add(cid);
+          setIncomingBanner(
+            `Cloud-Übertragung für „${formatDisplayName(target)}“ fehlgeschlagen: ${formatCloudSyncError(err)}`,
+          );
+        })
+        .finally(() => {
+          inFlightCloudCaseIdsRef.current.delete(cid);
+          lastLocalCloudWriteAtRef.current.set(cid, Date.now());
+        });
+    },
+    [],
+  );
+
+  // Flush unsynced local cases or unattached personal cases once initial Cloud snapshot & team context settle
+  useEffect(() => {
+    if (!hydrated || !authReady || !user || !cloudSnapshotReady || profileLoading || teamLoading) return;
+    const pendingSyncCases = findLocalCasesNeedingTeamSync({
+      cases: casesRef.current,
+      currentUid: user.uid,
+      activeTeamId,
+      knownCloudIds: knownCloudIdsRef.current,
+    });
+    for (const item of pendingSyncCases) {
+      if (!inFlightCloudCaseIdsRef.current.has(item.id)) {
+        syncCaseToCloudImmediately(item, user);
+      }
+    }
+    if (dirtyCloudCaseIdsRef.current.size > 0) {
+      const dirtyIds = Array.from(dirtyCloudCaseIdsRef.current);
+      for (const cid of dirtyIds) {
+        if (inFlightCloudCaseIdsRef.current.has(cid)) continue;
+        const target = casesRef.current.find((c) => c.id === cid);
+        if (target) {
+          syncCaseToCloudImmediately(target, user);
+        }
+      }
+    }
+  }, [
+    hydrated,
+    authReady,
+    user,
+    cloudSnapshotReady,
+    activeTeamId,
+    profileLoading,
+    teamLoading,
+    syncCaseToCloudImmediately,
+  ]);
+
   // Persist desktop cases locally (per-user scoped), sync to local server only when offline/solo, and sync dirty cases to Cloud
   useEffect(() => {
     if (!hydrated) return;
@@ -564,28 +631,18 @@ export function DesktopOfficeApp({
             dirtyCloudCaseIdsRef.current.clear();
             for (const cid of idsToSync) {
               const target = casesRef.current.find((c) => c.id === cid);
-              if (target) {
-                inFlightCloudCaseIdsRef.current.add(cid);
-                lastLocalCloudWriteAtRef.current.set(cid, Date.now());
-                void upsertDesktopCaseToCloud(target, user, teamSyncContextRef.current)
-                  .catch(() => {
-                    // Re-queue on transient failure
-                    dirtyCloudCaseIdsRef.current.add(cid);
-                  })
-                  .finally(() => {
-                    inFlightCloudCaseIdsRef.current.delete(cid);
-                    lastLocalCloudWriteAtRef.current.set(cid, Date.now());
-                  });
+              if (target && !inFlightCloudCaseIdsRef.current.has(cid)) {
+                syncCaseToCloudImmediately(target, user);
               }
             }
-          }, 1400)
+          }, 900)
         : null;
 
     return () => {
       if (localTimer !== null) window.clearTimeout(localTimer);
       if (cloudTimer !== null) window.clearTimeout(cloudTimer);
     };
-  }, [cases, hydrated, authRequired, user, storageScopeUid]);
+  }, [cases, hydrated, authRequired, user, storageScopeUid, syncCaseToCloudImmediately]);
 
   // Persist admin settings locally (per-user scoped) and debounce-sync to private/team Cloud settings
   useEffect(() => {
@@ -740,14 +797,29 @@ export function DesktopOfficeApp({
   }
 
   function handleCreateCase(newCase: CaseItem) {
-    deletedIdsRef.current.delete(newCase.id);
-    deletedIdsRef.current.delete(newCase.caseNumber);
-    dirtyCloudCaseIdsRef.current.add(newCase.id);
-    setCases((prev) => [newCase, ...prev]);
-    setSelectedCaseId(newCase.id);
+    const enrichedCase: CaseItem = {
+      ...newCase,
+      ownerId: user?.uid ?? newCase.ownerId,
+      ownerCode: teamProfile?.userCode ?? newCase.ownerCode,
+      ownerName: teamProfile?.displayName ?? user?.displayName ?? newCase.ownerName,
+      teamId: activeTeamId ?? newCase.teamId,
+    };
+    deletedIdsRef.current.delete(enrichedCase.id);
+    deletedIdsRef.current.delete(enrichedCase.caseNumber);
+    const nextCases = [enrichedCase, ...casesRef.current];
+    casesRef.current = nextCases;
+    setCases(nextCases);
+    setSelectedCaseId(enrichedCase.id);
     setActiveStep(1);
     setFilterTab('alle');
     setSearchQuery('');
+
+    if (user) {
+      // Upload immediately so switching to Teamansicht right after creating a case never cancels the upload
+      syncCaseToCloudImmediately(enrichedCase, user);
+    } else {
+      dirtyCloudCaseIdsRef.current.add(enrichedCase.id);
+    }
   }
 
   function handleSaveAdminSettings(next: AdminSettings) {

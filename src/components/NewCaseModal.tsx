@@ -195,7 +195,7 @@ export function NewCaseModal({
     }));
 
     const newCase: CaseItem = {
-      id: `case-${Date.now()}`,
+      id: `case-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       caseNumber: nextCaseNumber,
       firstName: trimmedFirst,
       lastName: trimmedLast,

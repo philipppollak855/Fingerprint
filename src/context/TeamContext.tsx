@@ -297,6 +297,22 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return team.id;
   }, [profileTeamId, team]);
 
+  // 5b. Auto-attach any previously unattached own cloud cases (teamId: '') once per (uid, teamId) session
+  // so cases created during offline/startup races always become visible to the team.
+  const autoAttachedSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user || !activeTeamId) {
+      autoAttachedSessionRef.current = null;
+      return;
+    }
+    const sessionKey = `${user.uid}::${activeTeamId}`;
+    if (autoAttachedSessionRef.current === sessionKey) return;
+    autoAttachedSessionRef.current = sessionKey;
+    void attachUserCasesToTeam(user, activeTeamId).catch((err) => {
+      console.warn('[TeamContext] Automatische Team-Zuordnung eigener Fälle fehlgeschlagen:', err);
+    });
+  }, [user, activeTeamId]);
+
   // 6. Live-sync personal Gemini API key (Firestore when signed in, local fallback when offline/unsigned)
   useEffect(() => {
     if (!user) {
