@@ -509,6 +509,12 @@
           "description": "Short German quality note from automatic fingertip analysis.",
           "maxLength": 240
         },
+        "aiInkPrintDataUrl": {
+          "type": "string",
+          "description": "Compressed AI-generated ink-pad fingerprint JPEG data URL (<= 180 KB) automatically persisted so it never needs to be regenerated.",
+          "minLength": 20,
+          "maxLength": 180000
+        },
         "approvedForHandover": {
           "type": "boolean",
           "description": "Whether this photo is approved for handover."

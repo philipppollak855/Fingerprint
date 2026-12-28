@@ -115,8 +115,9 @@ export const VersionLogModal: React.FC<VersionLogModalProps> = ({
   isOpen,
   onClose,
   entries,
-  currentVersion = '1.0.0',
+  currentVersion,
 }) => {
+  const activeVersion = currentVersion || entries[0]?.version || '1.1.0';
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -174,12 +175,12 @@ export const VersionLogModal: React.FC<VersionLogModalProps> = ({
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-          <VersionLogList entries={entries} currentVersion={currentVersion} />
+          <VersionLogList entries={entries} currentVersion={activeVersion} />
         </div>
 
         <div className="flex items-center justify-between gap-3 border-t border-[#E5E0D5] bg-white px-5 py-3">
           <span className="text-xs text-[#6B675E]">
-            Aktive Ausgabe: {formatUserVersion(currentVersion)}
+            Aktive Ausgabe: {formatUserVersion(activeVersion)}
           </span>
           <button
             type="button"

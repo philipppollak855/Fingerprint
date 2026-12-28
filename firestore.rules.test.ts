@@ -70,10 +70,12 @@ test('Firestore rules enforce User-ID PII isolation, Team Leader governance, and
   assert.match(rules, /existing\(\)\.leaderUid == request\.auth\.uid/);
   assert.match(rules, /affectedKeys\(\)\.hasOnly\(\['teamCode', 'updatedAt'\]\)/);
 
-  // Validation blueprints + ink-handprint template allowlist + timestamps + terminal lock
+  // Validation blueprints + ink-handprint template allowlist + aiInkPrintDataUrl + timestamps + terminal lock
   assert.match(rules, /function isValidCaseRecord\(data\)/);
   assert.match(rules, /function isValidCasePhoto\(data, caseId\)/);
   assert.match(rules, /'ink-handprint'/);
+  assert.match(rules, /'aiInkPrintDataUrl'/);
+  assert.match(rules, /data\.aiInkPrintDataUrl\.size\(\) <= 180000/);
   assert.match(rules, /affectedKeys\(\)\.hasOnly/);
   assert.match(rules, /existing\(\)\.status != 'erledigt'/);
   assert.match(rules, /incoming\(\)\.createdAt == request\.time/);

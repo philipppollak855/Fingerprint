@@ -48,7 +48,10 @@ export function mergeCloudCasePhotosPreservingLocal({
       protectCaseLocally ||
       locallyEditedPhotoIds.has(localP.id) ||
       Boolean(localP.finalPreviewDataUrl) ||
+      Boolean(localP.aiInkPrintDataUrl) ||
       (Array.isArray(localP.selectedTemplates) && localP.selectedTemplates.length > 0);
+
+    const mergedAiInk = localP.aiInkPrintDataUrl ?? cloudP.aiInkPrintDataUrl;
 
     mergedPhotos.push({
       ...cloudP,
@@ -76,10 +79,11 @@ export function mergeCloudCasePhotosPreservingLocal({
         : cloudP.approvedForHandover,
       processedBaseDataUrl: localP.processedBaseDataUrl,
       finalPreviewDataUrl: localP.finalPreviewDataUrl,
+      aiInkPrintDataUrl: mergedAiInk,
       exportJpgDataUrl: localP.exportJpgDataUrl,
       exportTransparentPngDataUrl: localP.exportTransparentPngDataUrl,
       exportSvgDataUrl: localP.exportSvgDataUrl,
-      exportInkJpgDataUrl: localP.exportInkJpgDataUrl,
+      exportInkJpgDataUrl: localP.exportInkJpgDataUrl ?? mergedAiInk,
       exportCardPngDataUrl: localP.exportCardPngDataUrl,
     });
   }

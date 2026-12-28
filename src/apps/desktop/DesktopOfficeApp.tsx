@@ -621,7 +621,7 @@ export function DesktopOfficeApp({
     const localTimer = !authRequired && !user
       ? window.setTimeout(() => {
           void pushSharedOfficeCases(cases);
-        }, 550)
+        }, 150)
       : null;
 
     const cloudTimer =

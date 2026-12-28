@@ -35,7 +35,9 @@ import {
   ALL_STYLE_TEMPLATE_IDS,
   getPhotoSelectedTemplates,
   getTemplateShortLabel,
+  resolveEffectiveAiInk,
   resolvePreviewTemplate,
+  shouldAutoGenerateAiInk,
   toggleTemplateSelection,
 } from '../utils/templateSelection';
 import { resolveActiveWorkingPhotoId } from '../utils/photoSelection';
@@ -161,6 +163,19 @@ export function StepProcess({
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
   const renderJobRef = useRef(0);
   const inkAiJobRef = useRef(0);
+  const isInkAiRunningRef = useRef(false);
+  const activePhotoRef = useRef<FingerprintPhoto | undefined>(activePhoto);
+  const selectedTemplateRef = useRef<StyleTemplateId>(selectedTemplate);
+  const selectedTemplatesRef = useRef<StyleTemplateId[]>(selectedTemplates);
+  const aiInkByPhotoRef = useRef<Record<string, string>>({});
+  const cardRenderedAiInkRef = useRef<Record<string, string | null>>({});
+
+  activePhotoRef.current = activePhoto;
+  selectedTemplateRef.current = selectedTemplate;
+  selectedTemplatesRef.current = selectedTemplates;
+  if (activePhoto?.aiInkPrintDataUrl) {
+    aiInkByPhotoRef.current[activePhoto.id] = activePhoto.aiInkPrintDataUrl;
+  }
 
   // Sync active photo and templates ONLY when switching cases or if active photo is removed
   useEffect(() => {
@@ -169,9 +184,12 @@ export function StepProcess({
       const target = workingPhotos.find((p) => p.id === resolvedId) ?? workingPhotos[0];
       if (target) {
         const nextList = getPhotoSelectedTemplates(target);
+        const nextTpl = target.templateId ?? nextList[0] ?? 'classic-white';
         setActivePhotoId(target.id);
         setSelectedTemplates(nextList);
-        setSelectedTemplate(target.templateId ?? nextList[0] ?? 'classic-white');
+        setSelectedTemplate(nextTpl);
+        selectedTemplatesRef.current = nextList;
+        selectedTemplateRef.current = nextTpl;
         setErrorBanner(null);
         setErrorCode(null);
         setInkSuccessNotice(null);
@@ -194,12 +212,14 @@ export function StepProcess({
   ) => {
     const jobId = ++renderJobRef.current;
     const effectiveCardText = cardTextOverride !== undefined ? cardTextOverride : photo.cardText;
-    const effectiveAiInk =
-      aiInkOverride === null
-        ? undefined
-        : aiInkOverride !== undefined
-          ? aiInkOverride
-          : photo.aiInkPrintDataUrl;
+    const effectiveAiInk = resolveEffectiveAiInk(
+      aiInkOverride,
+      photo.aiInkPrintDataUrl,
+      aiInkByPhotoRef.current[photo.id],
+    );
+    if (effectiveAiInk) {
+      aiInkByPhotoRef.current[photo.id] = effectiveAiInk;
+    }
     // ALWAYS extract 1:1 directly from the unmodified original photo!
     const bundle = await processFingerprintOutputs({
       sourceDataUrl: photo.originalDataUrl,
@@ -214,29 +234,44 @@ export function StepProcess({
 
     if (jobId !== renderJobRef.current) return null;
 
+    if (templateId === 'memorial-card' || templatesList.includes('memorial-card')) {
+      const cardApp = resolveMemorialCardAppearance(effectiveCardText, Boolean(effectiveAiInk));
+      cardRenderedAiInkRef.current[photo.id] =
+        cardApp.useAiInkPrint && effectiveAiInk ? effectiveAiInk : null;
+    }
+
     setRedOverlayMap((prev) => ({
       ...prev,
       [photo.id]: bundle.redOverlayDataUrl,
     }));
 
-    onUpdatePhoto(photo.id, (current) => ({
-      ...current,
-      processedBaseDataUrl: photo.originalDataUrl,
-      processedMode: mode,
-      fingertipMask: bundle.usedMask,
-      aiQualityNote: aiQualityNote !== undefined ? aiQualityNote : current.aiQualityNote,
-      templateId,
-      selectedTemplates: templatesList,
-      cardText: effectiveCardText,
-      fineTune,
-      aiInkPrintDataUrl: effectiveAiInk,
-      finalPreviewDataUrl: bundle.finalPreviewDataUrl,
-      exportJpgDataUrl: bundle.exportJpgDataUrl,
-      exportInkJpgDataUrl: bundle.exportInkJpgDataUrl,
-      exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
-      exportSvgDataUrl: bundle.exportSvgDataUrl,
-      exportCardPngDataUrl: bundle.exportCardPngDataUrl,
-    }));
+    onUpdatePhoto(photo.id, (current) => {
+      const keptAiInk =
+        aiInkOverride === null
+          ? undefined
+          : effectiveAiInk || current.aiInkPrintDataUrl || aiInkByPhotoRef.current[photo.id];
+      return {
+        ...current,
+        processedBaseDataUrl: photo.originalDataUrl,
+        processedMode: mode,
+        fingertipMask: bundle.usedMask,
+        aiQualityNote: aiQualityNote !== undefined ? aiQualityNote : current.aiQualityNote,
+        templateId,
+        selectedTemplates: templatesList,
+        cardText: effectiveCardText,
+        fineTune,
+        aiInkPrintDataUrl: keptAiInk,
+        finalPreviewDataUrl:
+          templateId === 'ink-handprint' && keptAiInk
+            ? keptAiInk
+            : bundle.finalPreviewDataUrl,
+        exportJpgDataUrl: bundle.exportJpgDataUrl,
+        exportInkJpgDataUrl: keptAiInk || bundle.exportInkJpgDataUrl || current.exportInkJpgDataUrl,
+        exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+        exportSvgDataUrl: bundle.exportSvgDataUrl,
+        exportCardPngDataUrl: bundle.exportCardPngDataUrl || current.exportCardPngDataUrl,
+      };
+    });
 
     return bundle;
   };
@@ -249,6 +284,7 @@ export function StepProcess({
     cardTextOverride?: MemorialCardText,
   ) => {
     const inkJobId = ++inkAiJobRef.current;
+    isInkAiRunningRef.current = true;
     setErrorBanner(null);
     setErrorCode(null);
     setInkSuccessNotice(null);
@@ -274,47 +310,62 @@ export function StepProcess({
       }
 
       const generatedUrl = res.imageDataUrl;
+      aiInkByPhotoRef.current[photo.id] = generatedUrl;
+
+      // Immediately persist the generated AI ink print so reloads, template switches, or cloud echoes can never lose it.
+      onUpdatePhoto(photo.id, (current) => {
+        const currentLivePreview =
+          activePhotoRef.current?.id === photo.id
+            ? selectedTemplateRef.current
+            : (current.templateId ?? targetPreview);
+        const previewIsInk = currentLivePreview === 'ink-handprint';
+        return {
+          ...current,
+          processedMode: 'ai',
+          selectedTemplates: current.selectedTemplates ?? templatesList,
+          aiInkPrintDataUrl: generatedUrl,
+          exportInkJpgDataUrl: generatedUrl,
+          finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
+        };
+      });
+
+      // Read LIVE refs (user may have switched to memorial-card while AI generation was running)
+      const isSameActive = activePhotoRef.current?.id === photo.id;
+      const livePhoto = isSameActive && activePhotoRef.current ? activePhotoRef.current : photo;
+      const livePreview = isSameActive ? selectedTemplateRef.current : targetPreview;
+      const liveTemplates = isSameActive ? selectedTemplatesRef.current : templatesList;
+
       const shouldUpdateCard =
         targetPreview === 'memorial-card' ||
         templatesList.includes('memorial-card') ||
-        selectedTemplate === 'memorial-card' ||
-        selectedTemplates.includes('memorial-card');
+        livePreview === 'memorial-card' ||
+        liveTemplates.includes('memorial-card') ||
+        Boolean(livePhoto.exportCardPngDataUrl);
 
       if (shouldUpdateCard) {
-        const mergedTemplates = templatesList.includes('memorial-card')
-          ? templatesList
-          : [...templatesList, 'memorial-card' as StyleTemplateId];
+        const mergedTemplates =
+          liveTemplates.includes('memorial-card') || targetPreview !== 'memorial-card'
+            ? liveTemplates
+            : [...liveTemplates, 'memorial-card' as StyleTemplateId];
         await applyCanvasRendering(
-          photo,
-          targetPreview,
+          { ...livePhoto, aiInkPrintDataUrl: generatedUrl },
+          livePreview,
           mergedTemplates,
-          photo.fineTune,
+          livePhoto.fineTune,
           'ai',
-          photo.fingertipMask,
-          photo.aiQualityNote,
-          cardTextOverride !== undefined ? cardTextOverride : photo.cardText,
+          livePhoto.fingertipMask,
+          livePhoto.aiQualityNote,
+          cardTextOverride !== undefined ? cardTextOverride : livePhoto.cardText,
           generatedUrl,
         );
-      } else {
-        onUpdatePhoto(photo.id, (current) => {
-          const previewIsInk = (current.templateId ?? targetPreview) === 'ink-handprint';
-          return {
-            ...current,
-            processedMode: 'ai',
-            selectedTemplates: current.selectedTemplates ?? templatesList,
-            aiInkPrintDataUrl: generatedUrl,
-            exportInkJpgDataUrl: generatedUrl,
-            finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
-          };
-        });
       }
 
       setInkSuccessNotice(
-        targetPreview === 'memorial-card'
-          ? 'KI-Tintenabdruck wurde erzeugt und direkt in die weiße Erinnerungskarte eingesetzt.'
+        livePreview === 'memorial-card' || targetPreview === 'memorial-card'
+          ? 'KI-Tintenabdruck wurde gespeichert und direkt in die weiße Erinnerungskarte eingesetzt.'
           : shouldUpdateCard
-            ? 'KI-Tintenabdruck wurde erstellt und auch in der Erinnerungskarte übernommen.'
-            : 'KI-Tintenabdruck wurde aus den SVG-Linien nach Ihrem Vorbild erstellt.',
+            ? 'KI-Tintenabdruck wurde gespeichert und auch in der Erinnerungskarte übernommen.'
+            : 'KI-Tintenabdruck wurde aus den SVG-Linien erstellt und automatisch gespeichert.',
       );
     } catch {
       if (inkJobId === inkAiJobRef.current) {
@@ -325,6 +376,7 @@ export function StepProcess({
       }
     } finally {
       if (inkJobId === inkAiJobRef.current) {
+        isInkAiRunningRef.current = false;
         setIsInkAiRunning(false);
       }
     }
@@ -357,6 +409,42 @@ export function StepProcess({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhoto?.id]);
 
+  // Automatically re-render the memorial card whenever a saved AI ink print is available
+  // and hasn't yet been baked into the current white memorial card (e.g. after switching order or reload).
+  useEffect(() => {
+    if (!activePhoto || isInkAiRunning || isAiRunning || isLocalRunning) return;
+    const savedAiInk = activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id];
+    if (!savedAiInk) return;
+    const wantsCard =
+      selectedTemplate === 'memorial-card' || selectedTemplates.includes('memorial-card');
+    if (!wantsCard) return;
+    const appearance = resolveMemorialCardAppearance(activePhoto.cardText, true);
+    if (!appearance.useAiInkPrint) return;
+    if (cardRenderedAiInkRef.current[activePhoto.id] === savedAiInk) return;
+
+    cardRenderedAiInkRef.current[activePhoto.id] = savedAiInk;
+    void applyCanvasRendering(
+      { ...activePhoto, aiInkPrintDataUrl: savedAiInk },
+      selectedTemplate,
+      selectedTemplates,
+      activePhoto.fineTune,
+      activePhoto.processedMode || 'ai',
+      activePhoto.fingertipMask,
+      activePhoto.aiQualityNote,
+      activePhoto.cardText,
+      savedAiInk,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activePhoto?.id,
+    activePhoto?.aiInkPrintDataUrl,
+    selectedTemplate,
+    selectedTemplates,
+    isInkAiRunning,
+    isAiRunning,
+    isLocalRunning,
+  ]);
+
   // Re-render memorial card automatically if the person's name was edited in the office header
   const lastRenderedNameRef = useRef(fullName);
   useEffect(() => {
@@ -388,6 +476,7 @@ export function StepProcess({
     ) {
       return;
     }
+    const existingAiInk = activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id];
     processFingerprintOutputs({
       sourceDataUrl: activePhoto.originalDataUrl,
       templateId: activePhoto.templateId ?? selectedTemplate,
@@ -396,7 +485,7 @@ export function StepProcess({
       cardText: activePhoto.cardText,
       fineTune: activePhoto.fineTune,
       fingertipMask: activePhoto.fingertipMask,
-      existingAiInkDataUrl: activePhoto.aiInkPrintDataUrl,
+      existingAiInkDataUrl: existingAiInk,
     })
       .then((bundle) => {
         setRedOverlayMap((prev) => ({
@@ -404,14 +493,22 @@ export function StepProcess({
           [activePhoto.id]: bundle.redOverlayDataUrl,
         }));
         if (!activePhoto.exportSvgDataUrl) {
-          onUpdatePhoto(activePhoto.id, (cur) => ({
-            ...cur,
-            exportJpgDataUrl: bundle.exportJpgDataUrl,
-            ...(bundle.exportInkJpgDataUrl ? { exportInkJpgDataUrl: bundle.exportInkJpgDataUrl } : {}),
-            exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
-            exportSvgDataUrl: bundle.exportSvgDataUrl,
-            ...(bundle.exportCardPngDataUrl ? { exportCardPngDataUrl: bundle.exportCardPngDataUrl } : {}),
-          }));
+          onUpdatePhoto(activePhoto.id, (cur) => {
+            const keptAiInk = cur.aiInkPrintDataUrl || existingAiInk;
+            return {
+              ...cur,
+              aiInkPrintDataUrl: keptAiInk,
+              exportJpgDataUrl: bundle.exportJpgDataUrl,
+              ...(keptAiInk || bundle.exportInkJpgDataUrl
+                ? { exportInkJpgDataUrl: keptAiInk || bundle.exportInkJpgDataUrl }
+                : {}),
+              exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+              exportSvgDataUrl: bundle.exportSvgDataUrl,
+              ...(bundle.exportCardPngDataUrl
+                ? { exportCardPngDataUrl: bundle.exportCardPngDataUrl }
+                : {}),
+            };
+          });
         }
       })
       .catch(() => {
@@ -492,7 +589,15 @@ export function StepProcess({
         result.qualityNote,
       );
 
-      if (bundle && selectedTemplates.includes('ink-handprint') && !activePhoto.aiInkPrintDataUrl) {
+      const hasExistingAiInk = Boolean(
+        activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id],
+      );
+      if (
+        bundle &&
+        selectedTemplates.includes('ink-handprint') &&
+        !hasExistingAiInk &&
+        !isInkAiRunningRef.current
+      ) {
         void triggerAiInkGeneration(
           activePhoto,
           bundle.exportSvgDataUrl,
@@ -521,7 +626,7 @@ export function StepProcess({
         null,
         '',
         undefined,
-        null,
+        undefined,
       );
     } catch {
       setErrorBanner('Das Bild konnte lokal nicht verarbeitet werden. Bitte prüfen Sie die Datei.');
@@ -534,6 +639,8 @@ export function StepProcess({
     const wasSelected = selectedTemplates.includes(templateId);
     const nextList = toggleTemplateSelection(selectedTemplates, templateId);
     const nextPreview = resolvePreviewTemplate(nextList, selectedTemplate, templateId);
+    selectedTemplatesRef.current = nextList;
+    selectedTemplateRef.current = nextPreview;
     setSelectedTemplates(nextList);
     setSelectedTemplate(nextPreview);
     if (nextPreview === 'memorial-card' || nextPreview === 'ink-handprint') {
@@ -549,10 +656,17 @@ export function StepProcess({
       activePhoto.fingertipMask,
     );
 
+    const hasExistingAiInk = Boolean(
+      activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id],
+    );
     if (
-      !wasSelected &&
-      templateId === 'ink-handprint' &&
-      !activePhoto.aiInkPrintDataUrl &&
+      shouldAutoGenerateAiInk({
+        templateId,
+        wasSelected,
+        hasExistingAiInk,
+        isAlreadyRunning: isInkAiRunningRef.current,
+        hasSvg: Boolean(bundle?.exportSvgDataUrl),
+      }) &&
       bundle?.exportSvgDataUrl
     ) {
       void triggerAiInkGeneration(activePhoto, bundle.exportSvgDataUrl, nextList, nextPreview);
@@ -563,6 +677,8 @@ export function StepProcess({
     const allSelected = selectedTemplates.length === ALL_STYLE_TEMPLATE_IDS.length;
     const nextList: StyleTemplateId[] = allSelected ? [selectedTemplate] : [...ALL_STYLE_TEMPLATE_IDS];
     const nextPreview = allSelected ? selectedTemplate : 'memorial-card';
+    selectedTemplatesRef.current = nextList;
+    selectedTemplateRef.current = nextPreview;
     setSelectedTemplates(nextList);
     setSelectedTemplate(nextPreview);
     if (nextPreview === 'memorial-card') {
@@ -578,18 +694,27 @@ export function StepProcess({
       activePhoto.fingertipMask,
     );
 
-    if (!allSelected && !activePhoto.aiInkPrintDataUrl && bundle?.exportSvgDataUrl) {
+    const hasExistingAiInk = Boolean(
+      activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id],
+    );
+    if (
+      !allSelected &&
+      !hasExistingAiInk &&
+      !isInkAiRunningRef.current &&
+      bundle?.exportSvgDataUrl
+    ) {
       void triggerAiInkGeneration(activePhoto, bundle.exportSvgDataUrl, nextList, nextPreview);
     }
   }
 
   async function handlePreviewTemplate(templateId: StyleTemplateId) {
+    selectedTemplateRef.current = templateId;
     setSelectedTemplate(templateId);
     if (templateId === 'memorial-card' || templateId === 'ink-handprint') {
       setViewerMode('result');
     }
     const mode = activePhoto.processedMode || 'local';
-    const bundle = await applyCanvasRendering(
+    await applyCanvasRendering(
       activePhoto,
       templateId,
       selectedTemplates,
@@ -597,19 +722,6 @@ export function StepProcess({
       mode,
       activePhoto.fingertipMask,
     );
-
-    if (
-      templateId === 'ink-handprint' &&
-      !activePhoto.aiInkPrintDataUrl &&
-      bundle?.exportSvgDataUrl
-    ) {
-      void triggerAiInkGeneration(
-        activePhoto,
-        bundle.exportSvgDataUrl,
-        selectedTemplates,
-        templateId,
-      );
-    }
   }
 
   async function handleFineTuneChange(patch: Partial<FineTuneSettings>) {
@@ -702,10 +814,11 @@ export function StepProcess({
   const showCardTextEditor =
     selectedTemplate === 'memorial-card' || selectedTemplates.includes('memorial-card');
   const currentCardText: MemorialCardText = activePhoto.cardText ?? {};
+  const resolvedAiInkPrint = activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id];
   const cardTransform = resolveCardPrintTransform(currentCardText);
   const cardAppearance = resolveMemorialCardAppearance(
     currentCardText,
-    Boolean(activePhoto.aiInkPrintDataUrl),
+    Boolean(resolvedAiInkPrint),
   );
   const cardTopLineVal = currentCardText.topLine ?? '';
   const cardTitleVal = currentCardText.title !== undefined ? currentCardText.title : fullName;
@@ -1570,17 +1683,19 @@ export function StepProcess({
               <CompareSlider
                 originalDataUrl={activePhoto.originalDataUrl}
                 resultDataUrl={
-                  selectedTemplate === 'ink-handprint'
-                    ? activePhoto.aiInkPrintDataUrl ||
-                      activePhoto.exportInkJpgDataUrl ||
-                      activePhoto.finalPreviewDataUrl
-                    : activePhoto.finalPreviewDataUrl
+                  selectedTemplate === 'memorial-card'
+                    ? activePhoto.exportCardPngDataUrl || activePhoto.finalPreviewDataUrl
+                    : selectedTemplate === 'ink-handprint'
+                      ? resolvedAiInkPrint ||
+                        activePhoto.exportInkJpgDataUrl ||
+                        activePhoto.finalPreviewDataUrl
+                      : activePhoto.finalPreviewDataUrl
                 }
                 splitResultDataUrl={
                   selectedTemplate === 'memorial-card'
                     ? activePhoto.exportJpgDataUrl || activePhoto.finalPreviewDataUrl
                     : selectedTemplate === 'ink-handprint'
-                      ? activePhoto.aiInkPrintDataUrl ||
+                      ? resolvedAiInkPrint ||
                         activePhoto.exportInkJpgDataUrl ||
                         activePhoto.finalPreviewDataUrl
                       : activePhoto.finalPreviewDataUrl

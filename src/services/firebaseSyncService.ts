@@ -46,6 +46,9 @@ export interface TeamSyncContext {
   displayName?: string;
 }
 
+/** Tracks the last local aiInkPrintDataUrl already uploaded per case/photo so slider edits never re-upload the image. */
+const syncedAiInkByPhotoKey = new Map<string, string>();
+
 /**
  * Ensures every Firestore document ID strictly matches `^[a-zA-Z0-9_\-]+$` (1..128 chars)
  * to satisfy Path Variable Hardening in firestore.rules.
@@ -549,6 +552,24 @@ export async function upsertPhotoToCloud(
     optionalUpdate.approvedForHandover = photo.approvedForHandover;
   }
 
+  const inkCacheKey = `${caseDocId}/${photoDocId}`;
+  const existingCloudInk =
+    snap.exists() && typeof snap.data()?.aiInkPrintDataUrl === 'string'
+      ? (snap.data()?.aiInkPrintDataUrl as string)
+      : '';
+  let uploadedInkSource: string | null = null;
+  if (
+    typeof photo.aiInkPrintDataUrl === 'string' &&
+    photo.aiInkPrintDataUrl.length >= 20 &&
+    (!existingCloudInk || syncedAiInkByPhotoKey.get(inkCacheKey) !== photo.aiInkPrintDataUrl)
+  ) {
+    const compressedInk = await compressDataUrlForCloud(photo.aiInkPrintDataUrl, 1024, 175000);
+    if (compressedInk.length >= 20 && compressedInk.length <= 180000) {
+      optionalUpdate.aiInkPrintDataUrl = compressedInk;
+      uploadedInkSource = photo.aiInkPrintDataUrl;
+    }
+  }
+
   if (!snap.exists()) {
     const compressed = await compressDataUrlForCloud(photo.originalDataUrl);
     try {
@@ -562,12 +583,18 @@ export async function upsertPhotoToCloud(
         ...optionalUpdate,
         createdAt: serverTimestamp(),
       });
+      if (uploadedInkSource) {
+        syncedAiInkByPhotoKey.set(inkCacheKey, uploadedInkSource);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, photoPath);
     }
   } else {
     try {
       await updateDoc(photoRef, optionalUpdate);
+      if (uploadedInkSource) {
+        syncedAiInkByPhotoKey.set(inkCacheKey, uploadedInkSource);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, photoPath);
     }
@@ -713,6 +740,13 @@ export async function fetchCloudCasePhotos(
     const photos: FingerprintPhoto[] = [];
     snap.forEach((docSnap) => {
       const d = docSnap.data();
+      const cloudAiInk =
+        typeof d.aiInkPrintDataUrl === 'string' && d.aiInkPrintDataUrl.length >= 20
+          ? d.aiInkPrintDataUrl
+          : undefined;
+      if (cloudAiInk) {
+        syncedAiInkByPhotoKey.set(`${caseDocId}/${docSnap.id}`, cloudAiInk);
+      }
       photos.push({
         id: docSnap.id,
         label: String(d.label || 'Fingerabdruck'),
@@ -725,6 +759,8 @@ export async function fetchCloudCasePhotos(
         fineTune: d.fineTune ? sanitizeFineTune(d.fineTune as FineTuneSettings) : { ...DEFAULT_FINE_TUNE },
         fingertipMask: d.fingertipMask ? sanitizeMask(d.fingertipMask as FingertipMaskRect) : undefined,
         aiQualityNote: typeof d.aiQualityNote === 'string' ? d.aiQualityNote : undefined,
+        aiInkPrintDataUrl: cloudAiInk,
+        exportInkJpgDataUrl: cloudAiInk,
         approvedForHandover: typeof d.approvedForHandover === 'boolean' ? d.approvedForHandover : undefined,
       });
     });

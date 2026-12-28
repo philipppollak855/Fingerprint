@@ -16,6 +16,7 @@ import {
   parseChangelogEntries,
   parseGitHubReleaseResponse,
   parseUpdateManifest,
+  readBuildInfoFromEnv,
   shouldThrottleAutoCheck,
   type LocalBuildInfo,
   type RemoteUpdateInfo,
@@ -261,5 +262,16 @@ test('package.json starts at version 1.0+ and has a matching plain-language chan
   assert.ok(currentEntry.title.length >= 4);
   assert.ok(currentEntry.summary.length >= 12);
   assert.ok(currentEntry.highlights.length >= 1);
+
+  // Every released version must have a plain-language entry in releaseNotes.json
+  for (const requiredVersion of ['1.1.0', '1.0.2', '1.0.1', '1.0.0']) {
+    const found = entries.find((e) => e.version === requiredVersion);
+    assert.ok(found, `Missing changelog entry for version ${requiredVersion}`);
+    assert.ok(found.highlights.length >= 1);
+  }
+
+  // Fallback build info without VITE_APP_VERSION must match package.json version
+  assert.equal(readBuildInfoFromEnv('buero').version, pkg.version);
+  assert.equal(readBuildInfoFromEnv('mobil').version, pkg.version);
 });
 

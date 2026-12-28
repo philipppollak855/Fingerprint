@@ -1,5 +1,17 @@
+import bundledChangelog from '../releaseNotes.json';
+
 export type AppUpdateChannel = 'buero' | 'mobil';
 export type AppRuntimeKind = 'electron' | 'android' | 'web';
+
+const DEFAULT_BUNDLED_VERSION = (() => {
+  if (Array.isArray(bundledChangelog) && bundledChangelog.length > 0) {
+    const first = bundledChangelog[0] as { version?: unknown };
+    if (typeof first?.version === 'string' && first.version.trim()) {
+      return first.version.trim();
+    }
+  }
+  return '1.1.0';
+})();
 
 export interface LocalBuildInfo {
   channel: AppUpdateChannel;
@@ -434,7 +446,7 @@ export function readBuildInfoFromEnv(channel: AppUpdateChannel): LocalBuildInfo 
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {};
   const rawBuild = Number.parseInt(env.VITE_APP_BUILD_NUMBER || '0', 10);
   const buildNumber = Number.isFinite(rawBuild) && rawBuild > 0 ? rawBuild : 0;
-  const version = (env.VITE_APP_VERSION || '').trim() || '1.0.0';
+  const version = (env.VITE_APP_VERSION || '').trim() || DEFAULT_BUNDLED_VERSION;
   const commitSha = (env.VITE_APP_COMMIT_SHA || '').trim();
   const builtAt = (env.VITE_APP_BUILD_DATE || '').trim();
   const repo = normalizeRepoSlug(env.VITE_UPDATE_REPO);

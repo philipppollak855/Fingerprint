@@ -320,7 +320,8 @@ export function collectCaseExportFiles(
       });
     }
 
-    if (photo.exportInkJpgDataUrl && includeInk) {
+    const inkExportDataUrl = photo.aiInkPrintDataUrl || photo.exportInkJpgDataUrl;
+    if (inkExportDataUrl && includeInk) {
       allFinished.push({
         id: `${photo.id}::ink-handprint`,
         photoId: photo.id,
@@ -331,7 +332,7 @@ export function collectCaseExportFiles(
           `${safeBase}_${fingerSeg}_Tintenabdruck.jpg`,
           usedFinishedNames,
         ),
-        dataUrl: photo.exportInkJpgDataUrl,
+        dataUrl: inkExportDataUrl,
         description: `Realistischer Tintenabdruck auf neutralem Grund (${photo.label})`,
       });
     }

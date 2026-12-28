@@ -1,4 +1,5 @@
 import { build } from 'vite';
+import { resolveCurrentRepoVersion } from './resolve-app-version.mjs';
 
 const target = (process.argv[2] || '').trim().toLowerCase();
 if (target !== 'buero' && target !== 'mobil') {
@@ -7,6 +8,9 @@ if (target !== 'buero' && target !== 'mobil') {
 }
 
 process.env.VITE_APP_TARGET = target;
+if (!process.env.VITE_APP_VERSION) {
+  process.env.VITE_APP_VERSION = resolveCurrentRepoVersion();
+}
 
 await build({
   build: {

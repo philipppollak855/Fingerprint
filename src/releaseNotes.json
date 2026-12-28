@@ -1,5 +1,38 @@
 [
   {
+    "version": "1.1.0",
+    "date": "2026-12-28",
+    "title": "KI-Tintenabdruck auf Erinnerungskarte & automatischer Kamera-Zoom",
+    "summary": "Der KI-Tintenabdruck wird ab sofort automatisch gespeichert, direkt auf der reinweißen Erinnerungskarte übernommen und nicht mehr versehentlich neu erstellt. Zusätzlich stellt sich der Kamera-Zoom beim Abnehmen automatisch auf die Fingerkuppe ein.",
+    "highlights": [
+      "KI-Tintenabdruck automatisch gespeichert: Einmal erstellte KI-Tintenabdrücke bleiben lokal und in der Cloud erhalten und gehen beim Neu-Laden oder Synchronisieren nicht mehr verloren.",
+      "Kein ungewolltes Neu-Erzeugen: Ein erneuter Klick auf die Vorlage „Tintenabdruck“ zeigt direkt den gespeicherten Abdruck, ohne ihn erneut berechnen zu lassen.",
+      "Weiße Erinnerungskarte mit KI-Tintenabdruck: Sobald ein KI-Tintenabdruck vorhanden ist, wird er automatisch auf reinweißem Grund in die Erinnerungskarte übernommen.",
+      "Automatischer Kamera-Zoom im Außenteam: Die Kamera wählt beim Abnehmen automatisch einen passenden Zoom, damit die Fingerkuppe gut sichtbar im Zielrahmen liegt.",
+      "Vollständiger Versionsverlauf: Alle Neuerungen jeder Version stehen jetzt übersichtlich und verständlich zum Nachlesen bereit."
+    ]
+  },
+  {
+    "version": "1.0.2",
+    "date": "2026-12-28",
+    "title": "Saubere Android-Statusleiste & stabilere App-Erstellung",
+    "summary": "Darstellungsfehler unter der Smartphone-Statusleiste wurden behoben und der automatische App-Bau noch zuverlässiger gemacht.",
+    "highlights": [
+      "Freie Kopfzeile unter der Statusleiste: Auf Android-Smartphones liegen Titel, Zurück-Taste und Symbole jetzt sauber unterhalb der Uhrzeit und Akkustand-Anzeige.",
+      "Zuverlässigere App-Updates: Die Erstellung neuer Android- und Büro-Ausgaben läuft spürbar stabiler."
+    ]
+  },
+  {
+    "version": "1.0.1",
+    "date": "2026-12-28",
+    "title": "Team-Verknüpfung bleibt nach Updates sicher erhalten",
+    "summary": "Bestehende Team-Mitgliedschaften werden nach einem App-Update oder Gerätewechsel zuverlässig wiedererkannt, und ein erneuter Beitritt per Team-ID funktioniert reibungslos.",
+    "highlights": [
+      "Team bleibt verbunden: Nach dem Aktualisieren der App bleibt Ihr Team automatisch geladen, ohne dass Sie neu beitreten müssen.",
+      "Einfacher Beitritt per Team-ID: Kolleginnen und Kollegen können jederzeit schnell über die Team-ID in das gemeinsame Team wechseln."
+    ]
+  },
+  {
     "version": "1.0.0",
     "date": "2026-12-27",
     "title": "Erste Vollversion – Startausgabe 1.0",

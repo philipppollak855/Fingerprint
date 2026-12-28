@@ -119,3 +119,31 @@ test('resolveFocusedPhotoIndex keeps index 1 locked on photo 2 across updates', 
   assert.equal(resolveFocusedPhotoIndex(photos, 'nonexistent'), 0);
   assert.equal(resolveFocusedPhotoIndex(photos, null), 0);
 });
+
+test('mergeCloudCasePhotosPreservingLocal NEVER wipes local aiInkPrintDataUrl on Firestore snapshot echo and hydrates from cloud when missing locally', () => {
+  const localInk = 'data:image/jpeg;base64,LOCAL_AI_INK_PRINT_DATA';
+  const cloudInk = 'data:image/jpeg;base64,CLOUD_AI_INK_PRINT_DATA';
+
+  const merged = mergeCloudCasePhotosPreservingLocal({
+    localPhotos: [
+      makePhoto('photo-1', true, {
+        templateId: 'ink-handprint',
+        selectedTemplates: ['classic-white', 'ink-handprint'],
+        aiInkPrintDataUrl: localInk,
+      }),
+      makePhoto('photo-2', true),
+    ],
+    cloudPhotos: [
+      makePhoto('photo-1', true), // Cloud echo does NOT carry aiInkPrintDataUrl yet
+      makePhoto('photo-2', true, { aiInkPrintDataUrl: cloudInk }),
+    ],
+    protectCaseLocally: false,
+    locallyEditedPhotoIds: new Set(),
+  });
+
+  assert.equal(merged.photos[0].aiInkPrintDataUrl, localInk);
+  assert.equal(merged.photos[0].exportInkJpgDataUrl, localInk);
+  assert.equal(merged.photos[1].aiInkPrintDataUrl, cloudInk);
+  assert.equal(merged.photos[1].exportInkJpgDataUrl, cloudInk);
+});
+

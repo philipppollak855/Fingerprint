@@ -59,3 +59,38 @@ export function getTemplateShortLabel(id: StyleTemplateId): string {
   if (id === 'ink-handprint') return 'Tintenabdruck';
   return 'Karte';
 }
+
+/**
+ * Determines whether clicking a template should automatically trigger Gemini AI ink generation.
+ * Never regenerates if an AI ink print already exists, if generation is already in flight,
+ * or if the user simply clicked an already-selected template again.
+ */
+export function shouldAutoGenerateAiInk(params: {
+  templateId: StyleTemplateId;
+  wasSelected: boolean;
+  hasExistingAiInk: boolean;
+  isAlreadyRunning: boolean;
+  hasSvg: boolean;
+}): boolean {
+  return (
+    params.templateId === 'ink-handprint' &&
+    !params.wasSelected &&
+    !params.hasExistingAiInk &&
+    !params.isAlreadyRunning &&
+    params.hasSvg
+  );
+}
+
+/**
+ * Resolves the effective AI ink print URL without letting stale closures wipe a newly saved print.
+ * Passing `null` explicitly clears it; `undefined` preserves photo or cached values.
+ */
+export function resolveEffectiveAiInk(
+  aiInkOverride: string | null | undefined,
+  photoAiInk?: string,
+  cachedAiInk?: string,
+): string | undefined {
+  if (aiInkOverride === null) return undefined;
+  return aiInkOverride || photoAiInk || cachedAiInk || undefined;
+}
+

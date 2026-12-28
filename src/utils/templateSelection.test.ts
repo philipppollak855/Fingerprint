@@ -98,3 +98,82 @@ test('collectCaseExportFiles exports all selected templates or a custom subset f
     true,
   );
 });
+
+test('shouldAutoGenerateAiInk triggers only once for a fresh ink-handprint without existing AI print', async () => {
+  const { shouldAutoGenerateAiInk, resolveEffectiveAiInk } = await import('./templateSelection');
+
+  // Fresh first selection with SVG -> auto-generate
+  assert.equal(
+    shouldAutoGenerateAiInk({
+      templateId: 'ink-handprint',
+      wasSelected: false,
+      hasExistingAiInk: false,
+      isAlreadyRunning: false,
+      hasSvg: true,
+    }),
+    true,
+  );
+
+  // Already has a saved AI ink print -> NEVER auto-regenerate (even if toggled off and back on)
+  assert.equal(
+    shouldAutoGenerateAiInk({
+      templateId: 'ink-handprint',
+      wasSelected: false,
+      hasExistingAiInk: true,
+      isAlreadyRunning: false,
+      hasSvg: true,
+    }),
+    false,
+  );
+
+  // Clicking an already-selected Tintenabdruck template again -> NEVER auto-regenerate
+  assert.equal(
+    shouldAutoGenerateAiInk({
+      templateId: 'ink-handprint',
+      wasSelected: true,
+      hasExistingAiInk: false,
+      isAlreadyRunning: false,
+      hasSvg: true,
+    }),
+    false,
+  );
+
+  // Already running -> NEVER trigger duplicate request
+  assert.equal(
+    shouldAutoGenerateAiInk({
+      templateId: 'ink-handprint',
+      wasSelected: false,
+      hasExistingAiInk: false,
+      isAlreadyRunning: true,
+      hasSvg: true,
+    }),
+    false,
+  );
+
+  // Other templates -> never auto-generate AI ink
+  assert.equal(
+    shouldAutoGenerateAiInk({
+      templateId: 'memorial-card',
+      wasSelected: false,
+      hasExistingAiInk: false,
+      isAlreadyRunning: false,
+      hasSvg: true,
+    }),
+    false,
+  );
+
+  // resolveEffectiveAiInk preserves cached AI ink against stale photo closures
+  assert.equal(
+    resolveEffectiveAiInk(undefined, undefined, 'data:image/png;base64,CACHED'),
+    'data:image/png;base64,CACHED',
+  );
+  assert.equal(
+    resolveEffectiveAiInk('data:image/png;base64,NEW', 'data:image/png;base64,OLD', 'data:image/png;base64,CACHED'),
+    'data:image/png;base64,NEW',
+  );
+  assert.equal(
+    resolveEffectiveAiInk(null, 'data:image/png;base64,OLD', 'data:image/png;base64,CACHED'),
+    undefined,
+  );
+});
+
