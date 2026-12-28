@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -15,7 +16,7 @@ import {
   type Timestamp,
   type Unsubscribe,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   TeamDirectoryEntry,
   TeamInfo,
@@ -28,15 +29,31 @@ import type {
 } from '../types';
 import {
   buildTeamInviteId,
+  classifyMembershipVerificationResult,
   generateTeamCode,
   generateUserCode,
   isValidTeamCode,
   isValidUserCode,
   normalizeTeamCode,
   normalizeUserCode,
+  resolveJoinByTeamCodePlan,
   shouldTreatSnapshotAsMembershipLoss,
 } from '../utils/teamLogic';
 import { sanitizeFirestoreId } from './firebaseSyncService';
+
+async function ensureFreshVerifiedToken(user: User | null | undefined): Promise<void> {
+  if (!user) return;
+  try {
+    await user.getIdToken(true);
+  } catch {
+    // Non-fatal if temporarily offline
+  }
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const msg = String((err as { message?: string })?.message ?? err ?? '').toLowerCase();
+  return msg.includes('permission') || msg.includes('insufficient') || msg.includes('unauthenticated');
+}
 
 function tsToIso(val: unknown): string {
   if (val && typeof val === 'object' && 'toDate' in val && typeof (val as Timestamp).toDate === 'function') {
@@ -135,9 +152,27 @@ export async function ensureUserProfile(user: User): Promise<UserProfile> {
 
   let snap;
   try {
-    snap = await getDoc(profileRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, profilePath);
+    snap = await getDocFromServer(profileRef);
+  } catch (firstErr) {
+    if (isPermissionDeniedError(firstErr)) {
+      await ensureFreshVerifiedToken(user);
+      try {
+        snap = await getDocFromServer(profileRef);
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.GET, profilePath);
+      }
+    } else {
+      // Offline fallback: read from local cache ONLY if already present (never create a blank profile offline)
+      try {
+        const cached = await getDoc(profileRef);
+        if (cached.exists()) {
+          return parseUserProfile(user.uid, cached.data() as Record<string, unknown>);
+        }
+      } catch {
+        // Ignore cache error and surface original network error
+      }
+      handleFirestoreError(firstErr, OperationType.GET, profilePath);
+    }
   }
 
   if (snap.exists()) {
@@ -436,47 +471,134 @@ export async function rotateTeamCode(team: TeamInfo, leaderUid: string): Promise
   }
 }
 
+export interface JoinTeamByCodeResult extends TeamDirectoryEntry {
+  restoredRole: 'leader' | 'member';
+  alreadyMember: boolean;
+}
+
 /**
- * Colleague joins a team directly using its active shareable Team-ID (`TM-XXXX-XXXX`).
+ * Colleague joins a team directly using its active shareable Team-ID (`TM-XXXX-XXXX`),
+ * or cleanly re-links their profile if their `/teams/{teamId}/members/{uid}` doc already exists
+ * (e.g. after a profile desync) without triggering `allow update` PERMISSION_DENIED.
  */
 export async function joinTeamByCode(
   user: User,
   profile: UserProfile,
   rawTeamCode: string,
-): Promise<TeamDirectoryEntry> {
-  if (profile.teamId) {
-    throw new Error('Sie gehören bereits einem Team an. Bitte verlassen Sie zuerst Ihr aktuelles Team.');
-  }
+): Promise<JoinTeamByCodeResult> {
   const code = normalizeTeamCode(rawTeamCode);
   if (!code || !isValidTeamCode(code)) {
     throw new Error('Ungültige Team-ID. Erwartetes Format: TM-XXXX-XXXX.');
   }
+
+  // Ensure the Firebase Auth ID token is fresh & verified right after sign-in or app update
+  await ensureFreshVerifiedToken(user);
+
+  const activeProfile =
+    isValidUserCode(profile.userCode) && profile.displayName.trim().length > 0
+      ? profile
+      : await ensureUserProfile(user);
 
   const entry = await lookupTeamByCode(code);
   if (!entry || !entry.teamId) {
     throw new Error(`Kein aktives Team mit der Team-ID ${code} gefunden. Bitte ID beim Teamleader prüfen.`);
   }
 
+  if (activeProfile.teamId && activeProfile.teamId !== entry.teamId) {
+    throw new Error('Sie gehören bereits einem anderen Team an. Bitte verlassen Sie zuerst Ihr aktuelles Team.');
+  }
+
+  const memberRef = doc(db, 'teams', entry.teamId, 'members', user.uid);
+  const profileRef = doc(db, 'userProfiles', user.uid);
   const memberPath = `teams/${entry.teamId}/members/${user.uid}`;
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'teams', entry.teamId, 'members', user.uid), {
-    uid: user.uid,
-    userCode: profile.userCode,
-    displayName: profile.displayName,
-    role: 'member',
-    joinedViaCode: code,
-    joinedAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+
+  // Check authoritative server membership FIRST (`allow get` allows own memberUid even when not a member)
+  let existingMemberExists = false;
+  let existingMemberRole: TeamRole | null = null;
+  try {
+    const memberSnap = await getDocFromServer(memberRef);
+    if (memberSnap.exists()) {
+      existingMemberExists = true;
+      const rawRole = memberSnap.data()?.role;
+      existingMemberRole = rawRole === 'leader' ? 'leader' : 'member';
+    }
+  } catch (checkErr) {
+    if (isPermissionDeniedError(checkErr)) {
+      await ensureFreshVerifiedToken(user);
+      try {
+        const retrySnap = await getDocFromServer(memberRef);
+        if (retrySnap.exists()) {
+          existingMemberExists = true;
+          const rawRole = retrySnap.data()?.role;
+          existingMemberRole = rawRole === 'leader' ? 'leader' : 'member';
+        }
+      } catch {
+        // Continue to standard join path
+      }
+    }
+  }
+
+  const plan = resolveJoinByTeamCodePlan({
+    existingMemberExists,
+    existingMemberRole,
+    teamLeaderUid: entry.leaderUid,
+    currentUid: user.uid,
   });
-  batch.update(doc(db, 'userProfiles', user.uid), {
+
+  if (plan.mode === 'relink_existing_member') {
+    // User is ALREADY in `/teams/{teamId}/members/{uid}`!
+    // Update ONLY `userProfiles/{uid}` so we never violate `members` `allow update` rules.
+    try {
+      await updateDoc(profileRef, {
+        teamId: entry.teamId,
+        teamRole: plan.targetRole,
+        updatedAt: serverTimestamp(),
+      });
+      return {
+        ...entry,
+        restoredRole: plan.targetRole,
+        alreadyMember: true,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `userProfiles/${user.uid}`);
+    }
+  }
+
+  const safeDisplayName = activeProfile.displayName.trim().slice(0, 80) || clampDisplayName(user);
+  const batch = writeBatch(db);
+  if (plan.mode === 'restore_leader_member') {
+    batch.set(memberRef, {
+      uid: user.uid,
+      userCode: activeProfile.userCode,
+      displayName: safeDisplayName,
+      role: 'leader',
+      joinedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else {
+    batch.set(memberRef, {
+      uid: user.uid,
+      userCode: activeProfile.userCode,
+      displayName: safeDisplayName,
+      role: 'member',
+      joinedViaCode: code,
+      joinedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  batch.update(profileRef, {
     teamId: entry.teamId,
-    teamRole: 'member',
+    teamRole: plan.targetRole,
     updatedAt: serverTimestamp(),
   });
 
   try {
     await batch.commit();
-    return entry;
+    return {
+      ...entry,
+      restoredRole: plan.targetRole,
+      alreadyMember: false,
+    };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, memberPath);
   }
@@ -615,32 +737,52 @@ export async function acceptTeamInvite(
   user: User,
   profile: UserProfile,
   invite: TeamInvite,
-): Promise<void> {
-  if (profile.teamId) {
+): Promise<'leader' | 'member'> {
+  if (profile.teamId && profile.teamId !== invite.teamId) {
     throw new Error('Bitte verlassen Sie zuerst Ihr aktuelles Team, bevor Sie einer neuen Einladung beitreten.');
   }
+  await ensureFreshVerifiedToken(user);
+
   const invitePath = `teamInvites/${invite.id}`;
+  const memberRef = doc(db, 'teams', invite.teamId, 'members', user.uid);
+  const profileRef = doc(db, 'userProfiles', user.uid);
+
+  let existingRole: 'leader' | 'member' | null = null;
+  try {
+    const existingMemberSnap = await getDocFromServer(memberRef);
+    if (existingMemberSnap.exists()) {
+      existingRole = existingMemberSnap.data()?.role === 'leader' ? 'leader' : 'member';
+    }
+  } catch {
+    // Proceed with standard create path
+  }
+
+  const targetRole: 'leader' | 'member' = existingRole ?? 'member';
+  const safeDisplayName = profile.displayName.trim().slice(0, 80) || clampDisplayName(user);
   const batch = writeBatch(db);
   batch.update(doc(db, 'teamInvites', invite.id), {
     status: 'accepted',
     updatedAt: serverTimestamp(),
   });
-  batch.set(doc(db, 'teams', invite.teamId, 'members', user.uid), {
-    uid: user.uid,
-    userCode: profile.userCode,
-    displayName: profile.displayName,
-    role: 'member',
-    joinedAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  });
-  batch.update(doc(db, 'userProfiles', user.uid), {
+  if (!existingRole) {
+    batch.set(memberRef, {
+      uid: user.uid,
+      userCode: profile.userCode,
+      displayName: safeDisplayName,
+      role: 'member',
+      joinedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+  batch.update(profileRef, {
     teamId: invite.teamId,
-    teamRole: 'member',
+    teamRole: targetRole,
     updatedAt: serverTimestamp(),
   });
 
   try {
     await batch.commit();
+    return targetRole;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, invitePath);
   }
@@ -897,10 +1039,64 @@ export function subscribeOutgoingTeamInvites(
 }
 
 /**
+ * Self-healing startup check: if `userProfiles/{uid}.teamId` was previously cleared
+ * while `/teams/{candidateTeamId}/members/{uid}` STILL exists on the server, restores
+ * the profile pointer automatically.
+ */
+export async function recoverPersistedTeamMembership(
+  user: User,
+  candidateTeamId: string,
+): Promise<
+  | { status: 'restored'; teamId: string; role: 'leader' | 'member' }
+  | { status: 'absent' }
+  | { status: 'unavailable' }
+> {
+  const cleanTeamId = candidateTeamId.trim();
+  if (!cleanTeamId) return { status: 'absent' };
+
+  const memberRef = doc(db, 'teams', cleanTeamId, 'members', user.uid);
+  try {
+    const memberSnap = await getDocFromServer(memberRef);
+    if (memberSnap.metadata.fromCache) return { status: 'unavailable' };
+    if (!memberSnap.exists()) return { status: 'absent' };
+    const role: 'leader' | 'member' = memberSnap.data()?.role === 'leader' ? 'leader' : 'member';
+    await updateDoc(doc(db, 'userProfiles', user.uid), {
+      teamId: cleanTeamId,
+      teamRole: role,
+      updatedAt: serverTimestamp(),
+    });
+    return { status: 'restored', teamId: cleanTeamId, role };
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      await ensureFreshVerifiedToken(user);
+      try {
+        const retrySnap = await getDocFromServer(memberRef);
+        if (retrySnap.metadata.fromCache) return { status: 'unavailable' };
+        if (!retrySnap.exists()) return { status: 'absent' };
+        const role: 'leader' | 'member' = retrySnap.data()?.role === 'leader' ? 'leader' : 'member';
+        await updateDoc(doc(db, 'userProfiles', user.uid), {
+          teamId: cleanTeamId,
+          teamRole: role,
+          updatedAt: serverTimestamp(),
+        });
+        return { status: 'restored', teamId: cleanTeamId, role };
+      } catch {
+        return { status: 'unavailable' };
+      }
+    }
+    return { status: 'unavailable' };
+  }
+}
+
+/**
  * Live-subscribes to a team document + its members subcollection.
- * Ignores initial empty local-cache snapshots (`fromCache: true`) and double-checks
- * with a direct server `getDoc` before ever reporting membership loss so a newly
- * created or joined team is NEVER wiped by a Firestore cache/propagation race.
+ *
+ * CRITICAL PERSISTENCE GUARANTEES (survives app updates, token refreshes, and offline restarts):
+ * 1. NEVER treats a `permission-denied`, `unauthenticated`, offline, or cached error as
+ *    membership loss — refreshes the Firebase Auth token and re-attaches listeners instead.
+ * 2. ALWAYS verifies absence with TWO consecutive authoritative `getDocFromServer` checks
+ *    against `/teams/{teamId}/members/{currentUid}` (which `firestore.rules` explicitly allows
+ *    the user to `get` even after removal) before ever calling `onMembershipLost()`.
  */
 export function subscribeTeamDetails(
   teamId: string,
@@ -912,110 +1108,197 @@ export function subscribeTeamDetails(
   let active = true;
   let verifyingLoss = false;
   let reportedLoss = false;
+  let reconnectAttempts = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let unsubTeam: Unsubscribe | null = null;
+  let unsubMembers: Unsubscribe | null = null;
 
-  const verifyMembershipLossBeforeReporting = async () => {
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (!active || reportedLoss) return;
+    if (reconnectAttempts >= 4) return;
+    reconnectAttempts++;
+    clearReconnectTimer();
+    const delayMs = reconnectAttempts === 1 ? 1500 : reconnectAttempts === 2 ? 3500 : 7000;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!active || reportedLoss) return;
+      void ensureFreshVerifiedToken(auth.currentUser).finally(() => {
+        if (!active || reportedLoss) return;
+        attachListeners();
+      });
+    }, delayMs);
+  };
+
+  const verifyMembershipLossBeforeReporting = async (triggeredByAuthError = false) => {
     if (!active || verifyingLoss || reportedLoss) return;
     verifyingLoss = true;
     try {
-      // Check own membership document directly first (allowed by rules even if team query raced)
-      const memberSnap = await getDoc(doc(db, 'teams', teamId, 'members', currentUid));
-      if (!active) return;
-
-      if (memberSnap.exists()) {
-        // User IS still a member! Hydrate team doc directly instead of falsely revoking.
-        const teamSnap = await getDoc(doc(db, 'teams', teamId));
+      if (triggeredByAuthError) {
+        await ensureFreshVerifiedToken(auth.currentUser);
         if (!active) return;
-        if (teamSnap.exists()) {
-          onTeamUpdate(parseTeamInfo(teamSnap.id, teamSnap.data() as Record<string, unknown>));
-          return;
-        }
       }
 
-      // Confirmed absent on server: genuine removal or team dissolution
-      reportedLoss = true;
-      onTeamUpdate(null);
-      onMembersUpdate([]);
-      onMembershipLost();
-    } catch (err) {
+      const memberRef = doc(db, 'teams', teamId, 'members', currentUid);
+      const memberSnap = await getDocFromServer(memberRef);
       if (!active) return;
-      const msg = String((err as { message?: string })?.message ?? '').toLowerCase();
-      if (msg.includes('permission') || msg.includes('insufficient')) {
+
+      let teamSnap: Awaited<ReturnType<typeof getDocFromServer>> | null = null;
+      if (memberSnap.exists()) {
+        try {
+          teamSnap = await getDocFromServer(doc(db, 'teams', teamId));
+        } catch {
+          teamSnap = null;
+        }
+      }
+      if (!active) return;
+
+      const outcome = classifyMembershipVerificationResult({
+        status: 'ok',
+        memberExists: memberSnap.exists(),
+        fromCache: memberSnap.metadata.fromCache,
+        teamExists: teamSnap ? teamSnap.exists() : undefined,
+        teamFromCache: teamSnap ? teamSnap.metadata.fromCache : undefined,
+      });
+
+      if (outcome === 'confirmed_member') {
+        reconnectAttempts = 0;
+        if (teamSnap && teamSnap.exists()) {
+          onTeamUpdate(parseTeamInfo(teamSnap.id, teamSnap.data() as Record<string, unknown>));
+        }
+        // Re-attach live listeners if an auth/permission error had terminated them
+        if (triggeredByAuthError) {
+          attachListeners();
+        }
+        return;
+      }
+
+      if (outcome === 'transient_retry') {
+        scheduleReconnect();
+        return;
+      }
+
+      // Double-confirm genuine server absence after a short pause so a transient blip can NEVER wipe a team link
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (!active || reportedLoss) return;
+
+      const confirmSnap = await getDocFromServer(memberRef);
+      if (!active || reportedLoss) return;
+
+      const secondOutcome = classifyMembershipVerificationResult({
+        status: 'ok',
+        memberExists: confirmSnap.exists(),
+        fromCache: confirmSnap.metadata.fromCache,
+      });
+
+      if (secondOutcome === 'confirmed_removed') {
         reportedLoss = true;
+        clearReconnectTimer();
         onTeamUpdate(null);
         onMembersUpdate([]);
         onMembershipLost();
+      } else {
+        scheduleReconnect();
       }
-      // Transient offline / network errors are ignored so team state stays intact
+    } catch (err) {
+      if (!active) return;
+      const errOutcome = classifyMembershipVerificationResult({
+        status: 'error',
+        errorMessage: String((err as { message?: string })?.message ?? err ?? ''),
+      });
+      // NEVER wipe team membership on permission-denied / token refresh / offline errors!
+      if (errOutcome === 'transient_retry') {
+        scheduleReconnect();
+      }
     } finally {
       verifyingLoss = false;
     }
   };
 
-  const unsubTeam = onSnapshot(
-    doc(db, 'teams', teamId),
-    (snap) => {
-      if (!active) return;
-      if (!snap.exists()) {
-        if (
-          shouldTreatSnapshotAsMembershipLoss({
-            fromCache: snap.metadata.fromCache,
-            hasPendingWrites: snap.metadata.hasPendingWrites,
-            isPresent: false,
-          })
-        ) {
-          void verifyMembershipLossBeforeReporting();
-        }
-        return;
-      }
-      onTeamUpdate(parseTeamInfo(snap.id, snap.data() as Record<string, unknown>));
-    },
-    (error) => {
-      if (!active) return;
-      const msg = String(error?.message ?? '').toLowerCase();
-      if (msg.includes('permission') || msg.includes('insufficient')) {
-        void verifyMembershipLossBeforeReporting();
-      }
-    },
-  );
+  const attachListeners = () => {
+    if (!active || reportedLoss) return;
+    unsubTeam?.();
+    unsubMembers?.();
 
-  const unsubMembers = onSnapshot(
-    query(collection(db, 'teams', teamId, 'members'), limit(50)),
-    (snap) => {
-      if (!active) return;
-      const members = snap.docs
-        .map((d) => parseTeamMember(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => {
-          if (a.role !== b.role) return a.role === 'leader' ? -1 : 1;
-          return a.displayName.localeCompare(b.displayName, 'de');
-        });
-      const stillMember = members.some((m) => m.uid === currentUid);
-      if (!stillMember) {
-        if (
-          shouldTreatSnapshotAsMembershipLoss({
-            fromCache: snap.metadata.fromCache,
-            hasPendingWrites: snap.metadata.hasPendingWrites,
-            isPresent: false,
-          })
-        ) {
-          void verifyMembershipLossBeforeReporting();
+    unsubTeam = onSnapshot(
+      doc(db, 'teams', teamId),
+      (snap) => {
+        if (!active) return;
+        reconnectAttempts = 0;
+        if (!snap.exists()) {
+          if (
+            shouldTreatSnapshotAsMembershipLoss({
+              fromCache: snap.metadata.fromCache,
+              hasPendingWrites: snap.metadata.hasPendingWrites,
+              isPresent: false,
+            })
+          ) {
+            void verifyMembershipLossBeforeReporting(false);
+          }
+          return;
         }
-        return;
-      }
-      onMembersUpdate(members);
-    },
-    (error) => {
-      if (!active) return;
-      const msg = String(error?.message ?? '').toLowerCase();
-      if (msg.includes('permission') || msg.includes('insufficient')) {
-        void verifyMembershipLossBeforeReporting();
-      }
-    },
-  );
+        onTeamUpdate(parseTeamInfo(snap.id, snap.data() as Record<string, unknown>));
+      },
+      (error) => {
+        if (!active) return;
+        if (isPermissionDeniedError(error)) {
+          void verifyMembershipLossBeforeReporting(true);
+        } else {
+          scheduleReconnect();
+        }
+      },
+    );
+
+    unsubMembers = onSnapshot(
+      query(collection(db, 'teams', teamId, 'members'), limit(50)),
+      (snap) => {
+        if (!active) return;
+        reconnectAttempts = 0;
+        const members = snap.docs
+          .map((d) => parseTeamMember(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => {
+            if (a.role !== b.role) return a.role === 'leader' ? -1 : 1;
+            return a.displayName.localeCompare(b.displayName, 'de');
+          });
+        const stillMember = members.some((m) => m.uid === currentUid);
+        if (!stillMember) {
+          if (
+            shouldTreatSnapshotAsMembershipLoss({
+              fromCache: snap.metadata.fromCache,
+              hasPendingWrites: snap.metadata.hasPendingWrites,
+              isPresent: false,
+            })
+          ) {
+            void verifyMembershipLossBeforeReporting(false);
+          }
+          return;
+        }
+        onMembersUpdate(members);
+      },
+      (error) => {
+        if (!active) return;
+        if (isPermissionDeniedError(error)) {
+          void verifyMembershipLossBeforeReporting(true);
+        } else {
+          scheduleReconnect();
+        }
+      },
+    );
+  };
+
+  attachListeners();
 
   return () => {
     active = false;
-    unsubTeam();
-    unsubMembers();
+    clearReconnectTimer();
+    unsubTeam?.();
+    unsubMembers?.();
   };
 }
 

@@ -6,6 +6,7 @@ import {
   buildUserScopedStorageKey,
   canUserAccessCase,
   canUserDeleteCase,
+  classifyMembershipVerificationResult,
   generateTeamCode,
   generateUserCode,
   isValidTeamCode,
@@ -14,6 +15,7 @@ import {
   mergeOwnedAndTeamCases,
   normalizeTeamCode,
   normalizeUserCode,
+  resolveJoinByTeamCodePlan,
   shouldIgnoreStaleEmptyProfileTeamId,
   shouldTreatSnapshotAsMembershipLoss,
   TEAM_JOIN_GRACE_MS,
@@ -174,3 +176,98 @@ test('Firestore membership-loss and team-join grace guards prevent newly created
     false,
   );
 });
+
+test('classifyMembershipVerificationResult NEVER revokes team membership on permission-denied or cached reads after app update', () => {
+  // Permission-denied during token refresh after app update MUST retry, NEVER wipe teamId
+  assert.equal(
+    classifyMembershipVerificationResult({
+      status: 'error',
+      errorMessage: 'Missing or insufficient permissions.',
+    }),
+    'transient_retry',
+  );
+  // Offline / network errors MUST retry
+  assert.equal(
+    classifyMembershipVerificationResult({
+      status: 'error',
+      errorMessage: 'Failed to get document because the client is offline.',
+    }),
+    'transient_retry',
+  );
+  // Stale cached empty snapshot MUST retry, NEVER wipe teamId
+  assert.equal(
+    classifyMembershipVerificationResult({
+      status: 'ok',
+      memberExists: false,
+      fromCache: true,
+    }),
+    'transient_retry',
+  );
+  // Confirmed server member stays confirmed
+  assert.equal(
+    classifyMembershipVerificationResult({
+      status: 'ok',
+      memberExists: true,
+      fromCache: false,
+      teamExists: true,
+      teamFromCache: false,
+    }),
+    'confirmed_member',
+  );
+  // ONLY an authoritative non-cached server response saying memberExists=false confirms removal
+  assert.equal(
+    classifyMembershipVerificationResult({
+      status: 'ok',
+      memberExists: false,
+      fromCache: false,
+    }),
+    'confirmed_removed',
+  );
+});
+
+test('resolveJoinByTeamCodePlan re-links existing members/leaders without triggering allow-update PERMISSION_DENIED', () => {
+  // Already in members subcollection as leader (profile pointer was cleared) -> relink ONLY profile as leader
+  assert.deepEqual(
+    resolveJoinByTeamCodePlan({
+      existingMemberExists: true,
+      existingMemberRole: 'leader',
+      teamLeaderUid: 'uid-leader',
+      currentUid: 'uid-leader',
+    }),
+    { mode: 'relink_existing_member', targetRole: 'leader' },
+  );
+
+  // Already in members subcollection as member -> relink ONLY profile as member
+  assert.deepEqual(
+    resolveJoinByTeamCodePlan({
+      existingMemberExists: true,
+      existingMemberRole: 'member',
+      teamLeaderUid: 'uid-leader',
+      currentUid: 'uid-colleague',
+    }),
+    { mode: 'relink_existing_member', targetRole: 'member' },
+  );
+
+  // Leader whose member doc was somehow missing -> restore via Action 1 as leader
+  assert.deepEqual(
+    resolveJoinByTeamCodePlan({
+      existingMemberExists: false,
+      existingMemberRole: null,
+      teamLeaderUid: 'uid-leader',
+      currentUid: 'uid-leader',
+    }),
+    { mode: 'restore_leader_member', targetRole: 'leader' },
+  );
+
+  // Brand-new colleague joining via Team-ID -> create member via Action 3
+  assert.deepEqual(
+    resolveJoinByTeamCodePlan({
+      existingMemberExists: false,
+      existingMemberRole: null,
+      teamLeaderUid: 'uid-leader',
+      currentUid: 'uid-new',
+    }),
+    { mode: 'create_new_member', targetRole: 'member' },
+  );
+});
+

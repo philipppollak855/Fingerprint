@@ -236,3 +236,77 @@ export function shouldTreatSnapshotAsMembershipLoss(params: {
   return true;
 }
 
+export type MembershipVerificationOutcome =
+  | 'confirmed_member'
+  | 'confirmed_removed'
+  | 'transient_retry';
+
+export type MembershipVerificationInput =
+  | {
+      status: 'ok';
+      memberExists: boolean;
+      fromCache: boolean;
+      teamExists?: boolean;
+      teamFromCache?: boolean;
+    }
+  | {
+      status: 'error';
+      errorMessage: string;
+    };
+
+/**
+ * Classifies a direct server verification check of `/teams/{teamId}/members/{uid}`.
+ *
+ * CRITICAL INVARIANT:
+ * `firestore.rules` explicitly allows a user to `get` their OWN member document
+ * (`request.auth.uid == memberUid`) even AFTER removal. Therefore:
+ * - Genuine removal ALWAYS succeeds with `{ status: 'ok', memberExists: false, fromCache: false }`.
+ * - Any error (including `permission-denied` from a stale/refreshing ID token after an app update)
+ *   or any cached snapshot MUST return `'transient_retry'` and NEVER wipe `userProfiles/{uid}.teamId`.
+ */
+export function classifyMembershipVerificationResult(
+  input: MembershipVerificationInput,
+): MembershipVerificationOutcome {
+  if (input.status === 'error') {
+    return 'transient_retry';
+  }
+  if (input.fromCache) {
+    return 'transient_retry';
+  }
+  if (!input.memberExists) {
+    return 'confirmed_removed';
+  }
+  if (input.teamExists === false) {
+    return input.teamFromCache ? 'transient_retry' : 'transient_retry';
+  }
+  return 'confirmed_member';
+}
+
+export type TeamCodeJoinPlan =
+  | { mode: 'relink_existing_member'; targetRole: 'leader' | 'member' }
+  | { mode: 'restore_leader_member'; targetRole: 'leader' }
+  | { mode: 'create_new_member'; targetRole: 'member' };
+
+/**
+ * Determines the exact Firestore write plan when joining or re-linking via Team-ID (`TM-XXXX-XXXX`).
+ * Prevents `PERMISSION_DENIED` caused by attempting `set()` on an already-existing member doc
+ * (which Firestore evaluates against `allow update` instead of `allow create`).
+ */
+export function resolveJoinByTeamCodePlan(params: {
+  existingMemberExists: boolean;
+  existingMemberRole?: TeamRole | null;
+  teamLeaderUid?: string | null;
+  currentUid: string;
+}): TeamCodeJoinPlan {
+  if (params.existingMemberExists) {
+    const targetRole: 'leader' | 'member' =
+      params.existingMemberRole === 'leader' || params.teamLeaderUid === params.currentUid
+        ? 'leader'
+        : 'member';
+    return { mode: 'relink_existing_member', targetRole };
+  }
+  if (params.teamLeaderUid && params.teamLeaderUid === params.currentUid) {
+    return { mode: 'restore_leader_member', targetRole: 'leader' };
+  }
+  return { mode: 'create_new_member', targetRole: 'member' };
+}
