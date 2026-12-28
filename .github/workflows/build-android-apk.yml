@@ -41,6 +41,16 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Gradle-Abhängigkeiten & Wrapper cachen
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-v1-${{ hashFiles('package-lock.json', 'package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-v1-
+
       - name: Konsistenten Signatur-Keystore für nahtlose App-Updates cachen
         uses: actions/cache@v4
         with:
@@ -148,12 +158,23 @@ jobs:
             fs.writeFileSync(gradlePath, g, 'utf8');
           "
           npx cap sync android
+          node scripts/configure-android-mirrors.mjs
 
       - name: Android APK kompilieren (Gradle)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ATTEMPT=1
+          MAX_ATTEMPTS=3
+          until ./gradlew assembleDebug --no-daemon --max-workers=2; do
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              echo "Gradle-Build nach ${MAX_ATTEMPTS} Versuchen fehlgeschlagen."
+              exit 1
+            fi
+            echo "Gradle-Build fehlgeschlagen (Versuch ${ATTEMPT}/${MAX_ATTEMPTS}) – neuer Versuch in 15 Sekunden..."
+            ATTEMPT=$((ATTEMPT + 1))
+            sleep 15
+          done
 
       - name: APK-Datei benennen, Signatur prüfen & Update-Manifest + Versionsverlauf erstellen
         env:
