@@ -57,6 +57,7 @@ import {
   deleteCaseFromCloud,
   fetchCloudCasesOnce,
   formatCloudSyncError,
+  isQuotaExhaustedError,
   loadCloudUserSettings,
   renameCaseInCloud,
   saveCloudUserSettings,
@@ -565,7 +566,10 @@ export function DesktopOfficeApp({
           knownCloudIdsRef.current.add(cid);
         })
         .catch((err) => {
-          dirtyCloudCaseIdsRef.current.add(cid);
+          // Do not re-queue automatic retries when daily Firestore quota is exhausted (429)
+          if (!isQuotaExhaustedError(err)) {
+            dirtyCloudCaseIdsRef.current.add(cid);
+          }
           setIncomingBanner(
             `Cloud-Übertragung für „${formatDisplayName(target)}“ fehlgeschlagen: ${formatCloudSyncError(err)}`,
           );
@@ -635,7 +639,7 @@ export function DesktopOfficeApp({
                 syncCaseToCloudImmediately(target, user);
               }
             }
-          }, 900)
+          }, 2500)
         : null;
 
     return () => {

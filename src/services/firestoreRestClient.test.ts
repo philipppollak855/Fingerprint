@@ -264,4 +264,38 @@ describe('firestoreRestClient', () => {
       },
     );
   });
+
+  it('restCommitWrites marks HTTP 429 RESOURCE_EXHAUSTED as non-retryable to avoid wasting quota', async () => {
+    const write = buildCreateOrReplaceWrite({
+      docPath: 'cases/FA-2026-109-6HK',
+      data: { ownerId: 'u1' },
+      target: TEST_TARGET,
+    });
+    const mock429: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded.' },
+        }),
+        { status: 429 },
+      );
+
+    await assert.rejects(
+      () =>
+        restCommitWrites({
+          writes: [write],
+          idToken: 'tok',
+          path: 'cases/FA-2026-109-6HK',
+          operation: 'CREATE',
+          target: TEST_TARGET,
+          fetchImpl: mock429,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof FirestoreRestError);
+        assert.equal(err.httpStatus, 429);
+        assert.equal(err.firestoreStatus, 'RESOURCE_EXHAUSTED');
+        assert.equal(isRetryableRestError(err), false);
+        return true;
+      },
+    );
+  });
 });

@@ -58,6 +58,14 @@ import {
   restGetDocument,
   restListCasePhotoIds,
 } from './firestoreRestClient';
+import {
+  buildPhotoCloudSyncSignature,
+  hasCaseHeaderCloudChanges,
+  hasPhotoCloudMetadataChanges,
+  isQuotaExhaustedError,
+} from '../utils/cloudQuotaGuard';
+
+export { isQuotaExhaustedError };
 
 export interface TeamSyncContext {
   teamId?: string;
@@ -67,6 +75,8 @@ export interface TeamSyncContext {
 
 /** Tracks the last local aiInkPrintDataUrl already uploaded per case/photo so slider edits never re-upload the image. */
 const syncedAiInkByPhotoKey = new Map<string, string>();
+/** Tracks the last cloud-synced metadata signature per case/photo so unchanged photos skip both getDoc and updateDoc. */
+const syncedPhotoSignatureByKey = new Map<string, string>();
 
 /**
  * Ensures every Firestore document ID strictly matches `^[a-zA-Z0-9_\-]+$` (1..128 chars)
@@ -117,7 +127,7 @@ export function formatCloudSyncError(err: unknown): string {
     lower.includes('quota') ||
     lower.includes('resource-exhausted')
   ) {
-    return `Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.${suffix}`;
+    return `Tageslimit der kostenlosen Cloud-Datenbank erreicht (Reset morgen ca. 09:00 Uhr MEZ). Nutzen Sie solange „Übergabe-Paket (ZIP)“ oder upgraden Sie die Datenbank.${suffix}`;
   }
   if (
     restStatus === 'TIMEOUT' ||
@@ -146,14 +156,14 @@ export function formatCloudSyncError(err: unknown): string {
 
 /**
  * Compresses an original fingerprint photo Data URL so it stays crystal-clear for
- * 1:1 papillary ridge extraction (up to 1200px) while guaranteed <= 340 KB
- * (fast & reliable over mobile cellular and well inside Firestore's 750 KB rule / 1 MB doc limit).
+ * 1:1 papillary ridge extraction (up to 1100px) while guaranteed <= 210 KB
+ * (~38% fewer Firestore Enterprise 1 KiB write & 4 KiB read units, fast over mobile cellular).
  * Never returns an empty `'data:,'` canvas allocation failure or a corrupted truncated string.
  */
 export async function compressDataUrlForCloud(
   dataUrl: string,
-  maxDim = 1200,
-  maxChars = 340000,
+  maxDim = 1100,
+  maxChars = 210000,
 ): Promise<string> {
   const trimmed = (dataUrl || '').trim();
   if (!isUsableCloudImageDataUrl(trimmed)) {
@@ -968,13 +978,29 @@ export async function upsertDesktopCaseToCloud(
   }
 
   const existingStatus = snap.exists() ? (snap.data()?.status as CaseStatus | undefined) : undefined;
-  if (
+  const shouldCommitFinalHeader =
     shouldCommitDesktopCaseAfterPhotos({
       existedBefore: snap.exists(),
       existingStatus,
       needsInitialFinalCommit: initialHeader.needsFinalCommit,
-    })
-  ) {
+    }) &&
+    (!snap.exists() ||
+      hasCaseHeaderCloudChanges({
+        existingData: snap.data() as Record<string, unknown> | undefined,
+        incoming: {
+          status: caseItem.status,
+          photoCount: targetPhotoCount,
+          usbSaved: typeof caseItem.usbSaved === 'boolean' ? caseItem.usbSaved : undefined,
+          archiveSaved:
+            typeof caseItem.archiveSaved === 'boolean' ? caseItem.archiveSaved : undefined,
+          handoverCompletedAt: caseItem.handoverCompletedAt
+            ? clampStr(caseItem.handoverCompletedAt, 40)
+            : undefined,
+          notes: caseItem.notes ? clampStr(caseItem.notes, 500) : undefined,
+        },
+      }));
+
+  if (shouldCommitFinalHeader) {
     try {
       await updateDoc(caseRef, baseFields);
     } catch (error) {
@@ -992,6 +1018,14 @@ export async function upsertPhotoToCloud(
   const photoDocId = sanitizeFirestoreId(photo.id, 'photo');
   const photoPath = `cases/${caseDocId}/photos/${photoDocId}`;
   const photoRef = doc(db, 'cases', caseDocId, 'photos', photoDocId);
+  const inkCacheKey = `${caseDocId}/${photoDocId}`;
+
+  // Fast-path: if this photo's mutable fields already match our last cloud-synced signature,
+  // skip BOTH getDoc (~60–85 read units) AND updateDoc (~210–515 write units).
+  const currentSignature = buildPhotoCloudSyncSignature(photo);
+  if (syncedPhotoSignatureByKey.get(inkCacheKey) === currentSignature) {
+    return;
+  }
 
   let snap;
   try {
@@ -1000,36 +1034,41 @@ export async function upsertPhotoToCloud(
     handleFirestoreError(error, OperationType.GET, photoPath);
   }
 
+  const cleanFineTune = sanitizeFineTune(photo.fineTune);
+  const cleanMask = sanitizeMask(photo.fingertipMask);
+  const cleanAiNote =
+    typeof photo.aiQualityNote === 'string' && photo.aiQualityNote.trim()
+      ? clampStr(photo.aiQualityNote, 240)
+      : undefined;
+
   const optionalUpdate: Record<string, unknown> = {
     selectedForProcessing: Boolean(photo.selectedForProcessing),
-    fineTune: sanitizeFineTune(photo.fineTune),
+    fineTune: cleanFineTune,
     updatedAt: serverTimestamp(),
   };
   if (photo.templateId) optionalUpdate.templateId = photo.templateId;
   if (photo.processedMode) optionalUpdate.processedMode = photo.processedMode;
-  const cleanMask = sanitizeMask(photo.fingertipMask);
   if (cleanMask) optionalUpdate.fingertipMask = cleanMask;
-  if (typeof photo.aiQualityNote === 'string' && photo.aiQualityNote.trim()) {
-    optionalUpdate.aiQualityNote = clampStr(photo.aiQualityNote, 240);
-  }
+  if (cleanAiNote) optionalUpdate.aiQualityNote = cleanAiNote;
   if (typeof photo.approvedForHandover === 'boolean') {
     optionalUpdate.approvedForHandover = photo.approvedForHandover;
   }
 
-  const inkCacheKey = `${caseDocId}/${photoDocId}`;
   const existingCloudInk =
     snap.exists() && typeof snap.data()?.aiInkPrintDataUrl === 'string'
       ? (snap.data()?.aiInkPrintDataUrl as string)
       : '';
   let uploadedInkSource: string | null = null;
+  let incomingCompressedInk: string | undefined;
   if (
     typeof photo.aiInkPrintDataUrl === 'string' &&
     photo.aiInkPrintDataUrl.length >= 20 &&
     (!existingCloudInk || syncedAiInkByPhotoKey.get(inkCacheKey) !== photo.aiInkPrintDataUrl)
   ) {
-    const compressedInk = await compressDataUrlForCloud(photo.aiInkPrintDataUrl, 1024, 175000);
+    const compressedInk = await compressDataUrlForCloud(photo.aiInkPrintDataUrl, 960, 115000);
     if (compressedInk.length >= 20 && compressedInk.length <= 180000) {
       optionalUpdate.aiInkPrintDataUrl = compressedInk;
+      incomingCompressedInk = compressedInk;
       uploadedInkSource = photo.aiInkPrintDataUrl;
     }
   }
@@ -1052,6 +1091,7 @@ export async function upsertPhotoToCloud(
       if (uploadedInkSource) {
         syncedAiInkByPhotoKey.set(inkCacheKey, uploadedInkSource);
       }
+      syncedPhotoSignatureByKey.set(inkCacheKey, currentSignature);
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, photoPath);
     }
@@ -1063,6 +1103,26 @@ export async function upsertPhotoToCloud(
       (existingData?.captureGroupId !== seriesFields.captureGroupId ||
         existingData?.seriesRole !== seriesFields.seriesRole ||
         existingData?.seriesIndex !== seriesFields.seriesIndex);
+    const metadataChanged = hasPhotoCloudMetadataChanges({
+      existingData,
+      incoming: {
+        selectedForProcessing: Boolean(photo.selectedForProcessing),
+        fineTune: cleanFineTune,
+        templateId: photo.templateId,
+        processedMode: photo.processedMode,
+        fingertipMask: cleanMask,
+        aiQualityNote: cleanAiNote,
+        approvedForHandover:
+          typeof photo.approvedForHandover === 'boolean' ? photo.approvedForHandover : undefined,
+        aiInkPrintDataUrl: incomingCompressedInk,
+      },
+    });
+
+    if (!seriesChanged && !metadataChanged) {
+      syncedPhotoSignatureByKey.set(inkCacheKey, currentSignature);
+      return;
+    }
+
     try {
       if (seriesChanged) {
         const groupingUpdate: Record<string, unknown> = {
@@ -1080,10 +1140,13 @@ export async function upsertPhotoToCloud(
         }
         await updateDoc(photoRef, groupingUpdate);
       }
-      await updateDoc(photoRef, optionalUpdate);
+      if (metadataChanged) {
+        await updateDoc(photoRef, optionalUpdate);
+      }
       if (uploadedInkSource) {
         syncedAiInkByPhotoKey.set(inkCacheKey, uploadedInkSource);
       }
+      syncedPhotoSignatureByKey.set(inkCacheKey, currentSignature);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, photoPath);
     }
@@ -1245,7 +1308,7 @@ export async function fetchCloudCasePhotos(
         isHardCaseSeries: typeof d.isHardCaseSeries === 'boolean' ? d.isHardCaseSeries : undefined,
         sensorMode: typeof d.sensorMode === 'string' ? d.sensorMode : undefined,
       });
-      photos.push({
+      const mappedPhoto: FingerprintPhoto = {
         id: docSnap.id,
         label: String(d.label || 'Fingerabdruck'),
         capturedAt: String(d.capturedAt || new Date().toISOString().slice(0, 10)),
@@ -1277,7 +1340,12 @@ export async function fetchCloudCasePhotos(
         ...(typeof rawSeries.sensorMode === 'string'
           ? { sensorMode: rawSeries.sensorMode as SeriesSensorMode }
           : {}),
-      });
+      };
+      syncedPhotoSignatureByKey.set(
+        `${caseDocId}/${docSnap.id}`,
+        buildPhotoCloudSyncSignature(mappedPhoto),
+      );
+      photos.push(mappedPhoto);
     });
     return photos;
   } catch (error) {

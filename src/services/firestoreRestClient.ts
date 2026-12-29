@@ -257,7 +257,13 @@ export function isPermissionOrAuthRestError(err: unknown): boolean {
 
 export function isRetryableRestError(err: unknown): boolean {
   if (err instanceof FirestoreRestError) {
-    if (err.firestoreStatus === 'CANCELLED') return false;
+    if (
+      err.firestoreStatus === 'CANCELLED' ||
+      err.firestoreStatus === 'RESOURCE_EXHAUSTED' ||
+      err.httpStatus === 429
+    ) {
+      return false;
+    }
     return (
       err.firestoreStatus === 'TIMEOUT' ||
       err.firestoreStatus === 'UNAVAILABLE' ||
@@ -265,7 +271,6 @@ export function isRetryableRestError(err: unknown): boolean {
       err.firestoreStatus === 'ABORTED' ||
       err.firestoreStatus === 'NETWORK_ERROR' ||
       err.httpStatus === 408 ||
-      err.httpStatus === 429 ||
       err.httpStatus >= 500
     );
   }

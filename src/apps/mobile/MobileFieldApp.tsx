@@ -19,6 +19,7 @@ import type { User } from 'firebase/auth';
 import {
   deleteCaseFromCloud,
   formatCloudSyncError,
+  isQuotaExhaustedError,
   uploadFieldCaseToCloud,
 } from '../../services/firebaseSyncService';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
@@ -117,6 +118,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   const exitHintTimerRef = useRef<number | null>(null);
   const syncInFlightRef = useRef<Set<string>>(new Set());
   const syncAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const quotaExhaustedSessionRef = useRef<boolean>(false);
 
   const casesRef = useRef<FieldCase[]>(cases);
   const settingsRef = useRef<FieldSettings>(settings);
@@ -344,6 +346,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           'Gesamtübertragung',
         );
         setSyncProgressMap((prev) => ({ ...prev, [caseId]: 100 }));
+        quotaExhaustedSessionRef.current = false;
         const syncedAt = new Date().toISOString();
         setCases((prev) =>
           prev.map((c) =>
@@ -360,6 +363,9 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
       } catch (err) {
         abortController.abort();
+        if (isQuotaExhaustedError(err)) {
+          quotaExhaustedSessionRef.current = true;
+        }
         console.warn('[CloudSync] Fall-Übertragung abgebrochen:', err);
         setCases((prev) =>
           prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
@@ -392,6 +398,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         (c) => c.syncStatus === 'local_saved' && c.captures.length > 0,
       );
       for (const item of pending) {
+        if (quotaExhaustedSessionRef.current) break;
         await runSyncForCase(item.caseId, overrideUser);
       }
     },
@@ -403,6 +410,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       const signedInUser = await signInWithGoogle();
       if (!signedInUser) return;
       userRef.current = signedInUser;
+      quotaExhaustedSessionRef.current = false;
       if (caseId) {
         await runSyncForCase(caseId, signedInUser);
       } else {
@@ -415,7 +423,11 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   // Auto-sync when browser reconnects online and autoSyncOnWifi is enabled
   useEffect(() => {
     const handleOnline = () => {
-      if (settingsRef.current.autoSyncOnWifi && userRef.current) {
+      if (
+        settingsRef.current.autoSyncOnWifi &&
+        userRef.current &&
+        !quotaExhaustedSessionRef.current
+      ) {
         void syncAllPending(userRef.current);
       }
     };
@@ -426,7 +438,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   // Auto-sync pending captures once user signs into Cloud Sync AND team context has settled
   useEffect(() => {
     if (!hydrated || !user || profileLoading || teamLoading) return;
-    if (settingsRef.current.autoSyncOnWifi) {
+    if (settingsRef.current.autoSyncOnWifi && !quotaExhaustedSessionRef.current) {
       void syncAllPending(user);
     }
   }, [hydrated, user, profileLoading, teamLoading, syncAllPending]);
