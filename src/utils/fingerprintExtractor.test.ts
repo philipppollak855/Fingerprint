@@ -980,6 +980,261 @@ test('Finger outer contour masking: bright skin on black background with ridge-f
   );
 });
 
+test('Paket 1: wood background + long finger with middle phalanx trims phalanx, excludes wood (<2%), and leaves 0 black contour lines', () => {
+  const width = 260;
+  const height = 360;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const cx = width * 0.5;
+  const apexY = 34;
+  const fingerHalfW = 54; // finger width W ≈ 108 px -> 1.32 * W ≈ 143 px -> pad ends around y ≈ 177
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 4;
+      const dx = x - cx;
+      // Rounded fingertip dome at top (y in [apexY .. apexY + fingerHalfW]), then straight finger shaft down to bottom edge
+      let inFinger = false;
+      let edgeDistPx = 999;
+      if (y >= apexY) {
+        if (y < apexY + fingerHalfW) {
+          const dy = y - (apexY + fingerHalfW);
+          const rad = Math.hypot(dx, dy);
+          inFinger = rad <= fingerHalfW;
+          edgeDistPx = Math.abs(rad - fingerHalfW);
+        } else {
+          inFinger = Math.abs(dx) <= fingerHalfW;
+          edgeDistPx = Math.abs(Math.abs(dx) - fingerHalfW);
+        }
+      }
+
+      if (inFinger) {
+        // Papillary ridges in upper fingertip pad; smooth skin with subtle joint crease on lower middle phalanx
+        const padProgress = (y - apexY) / (fingerHalfW * 2);
+        let ridge = 0;
+        if (padProgress > 0.12 && padProgress < 1.15 && edgeDistPx > 8) {
+          const rDist = Math.hypot(dx * 1.08, (y - (apexY + fingerHalfW * 1.1)) * 0.92);
+          ridge = Math.sin((rDist * 2 * Math.PI) / 6.2) * 15;
+        }
+        rgba[p] = Math.max(0, Math.min(255, Math.round(196 + ridge * 0.55)));
+        rgba[p + 1] = Math.max(0, Math.min(255, Math.round(148 + ridge)));
+        rgba[p + 2] = Math.max(0, Math.min(255, Math.round(128 + ridge)));
+      } else {
+        // Warm brown wood desk background (historically triggered skin-like YCbCr false positives!)
+        const grain = Math.sin(y * 0.14 + Math.sin(x * 0.04) * 2.0) * 6;
+        rgba[p] = Math.round(118 + grain);
+        rgba[p + 1] = Math.round(78 + grain * 0.7);
+        rgba[p + 2] = Math.round(52 + grain * 0.5);
+      }
+      rgba[p + 3] = 255;
+    }
+  }
+
+  const field = computeForensicRidgeField({
+    rgba,
+    width,
+    height,
+    suppressCreases: true,
+  });
+  const extracted = extractForensicRidges({
+    rgba,
+    width,
+    height,
+    fineTune: DEFAULT_FINE_TUNE,
+  });
+  const overlay = renderConfidenceOverlayRgba(field);
+
+  let woodTotal = 0;
+  let woodOverlayHit = 0;
+  let woodInkHit = 0;
+  let edgeDarkContour = 0;
+  let lowerPhalanxOverlay = 0;
+  let lowerPhalanxTotal = 0;
+  let padCoreInk = 0;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = y * width + x;
+      const dx = x - cx;
+      const inFinger =
+        y >= apexY &&
+        (y < apexY + fingerHalfW
+          ? Math.hypot(dx, y - (apexY + fingerHalfW)) <= fingerHalfW
+          : Math.abs(dx) <= fingerHalfW);
+      const edgeDist =
+        y < apexY
+          ? Math.hypot(dx, y - apexY)
+          : y < apexY + fingerHalfW
+            ? Math.abs(Math.hypot(dx, y - (apexY + fingerHalfW)) - fingerHalfW)
+            : Math.abs(Math.abs(dx) - fingerHalfW);
+
+      const a = extracted.alpha[idx];
+      const ovA = overlay[idx * 4 + 3];
+
+      if (!inFinger && edgeDist > 6) {
+        woodTotal++;
+        if (ovA > 20) woodOverlayHit++;
+        if (a > 20) woodInkHit++;
+      }
+      if (edgeDist <= 3 && y >= apexY + 8 && y <= apexY + 170) {
+        if (a > 25) edgeDarkContour++;
+      }
+      // Deep middle phalanx zone (well below apex + 1.55 * W ≈ 201 px)
+      if (inFinger && y >= apexY + 185 && Math.abs(dx) < fingerHalfW - 8) {
+        lowerPhalanxTotal++;
+        if (ovA > 20 || a > 20) lowerPhalanxOverlay++;
+      }
+      // Upper fingertip pad core
+      if (inFinger && y >= apexY + 25 && y <= apexY + 135 && Math.abs(dx) < fingerHalfW - 14) {
+        if (a > 100) padCoreInk++;
+      }
+    }
+  }
+
+  assert.ok(
+    woodOverlayHit / Math.max(1, woodTotal) < 0.02,
+    `Expected <2% Prüf-Bereiche overlay on wood background, got ${((woodOverlayHit / woodTotal) * 100).toFixed(2)}%`,
+  );
+  assert.ok(
+    woodInkHit / Math.max(1, woodTotal) < 0.02,
+    `Expected <2% ink leakage on wood background, got ${((woodInkHit / woodTotal) * 100).toFixed(2)}%`,
+  );
+  assert.equal(
+    edgeDarkContour,
+    0,
+    `Expected 0 black outer contour outline pixels on skin/wood edge, got ${edgeDarkContour}`,
+  );
+  assert.ok(
+    lowerPhalanxOverlay / Math.max(1, lowerPhalanxTotal) < 0.05,
+    `Expected lower middle phalanx trimmed (<5% leakage), got ${((lowerPhalanxOverlay / Math.max(1, lowerPhalanxTotal)) * 100).toFixed(1)}%`,
+  );
+  assert.ok(
+    padCoreInk > 450,
+    `Expected crisp ridges preserved inside fingertip pad (>450 ink pixels), got ${padCoreInk}`,
+  );
+});
+
+test('Paket 1: bright flash-lit fingertip (Y > 242) with crisp ridge troughs is preserved and not rejected as glare', () => {
+  const width = 220;
+  const height = 280;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const cx = width * 0.5;
+  const cy = height * 0.52;
+  const rx = width * 0.30;
+  const ry = height * 0.36;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 4;
+      const nx = (x - cx) / rx;
+      const ny = (y - cy) / ry;
+      if (nx * nx + ny * ny <= 1.0) {
+        // Bright flash-lit skin: ridge crests at RGB(248, 243, 238) (Y≈244), troughs down to RGB(224, 214, 206)
+        const rDist = Math.hypot((x - cx) * 1.05, (y - cy) * 0.92);
+        const wave = Math.sin((rDist * 2 * Math.PI) / 6.5); // [-1..1]
+        const trough = (1 - wave) * 0.5; // [0..1]
+        rgba[p] = Math.round(249 - trough * 24);
+        rgba[p + 1] = Math.round(244 - trough * 28);
+        rgba[p + 2] = Math.round(238 - trough * 30);
+      } else {
+        rgba[p] = 28;
+        rgba[p + 1] = 28;
+        rgba[p + 2] = 32;
+      }
+      rgba[p + 3] = 255;
+    }
+  }
+
+  const field = computeForensicRidgeField({
+    rgba,
+    width,
+    height,
+    suppressCreases: true,
+  });
+
+  assert.ok(
+    field.diagnostics.clippedPercent <= 5,
+    `Bright flash-lit skin with intact ridge troughs must NOT trigger false glare clipping (<=5%), got ${field.diagnostics.clippedPercent}%`,
+  );
+  assert.ok(
+    field.diagnostics.readablePercent >= 60,
+    `Expected bright flash-lit fingertip to remain well-readable (>=60%), got ${field.diagnostics.readablePercent}%`,
+  );
+});
+
+test('Paket 3: live channel switching (green vs blue vs inkpad) updates selectedChannel, diagnostics, and Prüf-Bereiche overlay', () => {
+  const width = 180;
+  const height = 220;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const mask = { cx: 0.5, cy: 0.5, rx: 0.34, ry: 0.38, angleDeg: 0 };
+
+  // Construct synthetic skin where Green has clear ridges across the whole pad,
+  // while Blue only carries ridges on the left half and is flat/noisy on the right half
+  let seed = 4242;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const noise = (((seed >>> 22) & 0xff) / 255 - 0.5) * 18;
+      const p = (y * width + x) * 4;
+      const ridge = Math.sin((x * 2 * Math.PI) / 6.5) * 16;
+      rgba[p] = 210;
+      rgba[p + 1] = Math.max(0, Math.min(255, Math.round(145 + ridge)));
+      rgba[p + 2] =
+        x < width * 0.48
+          ? Math.max(0, Math.min(255, Math.round(135 + ridge)))
+          : Math.max(0, Math.min(255, Math.round(135 + noise)));
+      rgba[p + 3] = 255;
+    }
+  }
+
+  const greenField = computeForensicRidgeField({
+    rgba,
+    width,
+    height,
+    explicitMask: mask,
+    channelMode: 'green',
+  });
+  const blueField = computeForensicRidgeField({
+    rgba,
+    width,
+    height,
+    explicitMask: mask,
+    channelMode: 'blue',
+  });
+  const inkpadField = computeForensicRidgeField({
+    rgba,
+    width,
+    height,
+    explicitMask: mask,
+    inkpadMode: true,
+  });
+
+  assert.equal(greenField.diagnostics.selectedChannel, 'green');
+  assert.equal(blueField.diagnostics.selectedChannel, 'blue');
+  assert.equal(inkpadField.diagnostics.captureProfile, 'inkpad');
+  assert.ok(
+    greenField.diagnostics.readablePercent > blueField.diagnostics.readablePercent + 10,
+    `Expected Green channel (${greenField.diagnostics.readablePercent}%) to visibly outperform half-noisy Blue channel (${blueField.diagnostics.readablePercent}%)`,
+  );
+
+  const greenOverlay = renderConfidenceOverlayRgba(greenField);
+  const blueOverlay = renderConfidenceOverlayRgba(blueField);
+  let diffPixels = 0;
+  for (let i = 0; i < greenOverlay.length; i += 4) {
+    if (
+      greenOverlay[i] !== blueOverlay[i] ||
+      greenOverlay[i + 1] !== blueOverlay[i + 1] ||
+      greenOverlay[i + 3] !== blueOverlay[i + 3]
+    ) {
+      diffPixels++;
+    }
+  }
+  assert.ok(
+    diffPixels > 400,
+    `Expected Prüf-Bereiche overlay to update visibly when switching channels (>400 differing pixels), got ${diffPixels}`,
+  );
+});
+
+
 
 
 

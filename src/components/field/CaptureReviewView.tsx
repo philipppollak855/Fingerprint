@@ -7,6 +7,7 @@ import {
   Eye,
   ImagePlus,
   Layers,
+  Loader2,
   Plus,
   RotateCcw,
   ShieldCheck,
@@ -27,7 +28,7 @@ interface CaptureReviewViewProps {
   series?: RawCapturedShot[] | null;
   onRemoveSeriesShot?: (index: number) => void;
   onRetake: () => void;
-  onReplaceShot?: (nextShot: RawCapturedShot) => void;
+  onReplaceShot?: (nextShot: RawCapturedShot, seriesIndex?: number) => void;
   onSaveAndNextFinger: (meta: {
     fingerType?: FingerType;
     fingerSide?: FingerSide;
@@ -74,24 +75,30 @@ export function CaptureReviewView({
     : 0;
   const activeShot = isSeries && series ? series[safeSeriesIdx] ?? shot : shot;
 
-  const [viewMode, setViewMode] = useState<'contrast' | 'confidence' | 'original'>('contrast');
-  const [channelMode, setChannelMode] = useState<RidgeChannelMode>('auto');
+  // Two base views ('contrast' = Linien, 'original' = Original) + independent Prüf-Bereiche overlay toggle
+  const [baseView, setBaseView] = useState<'contrast' | 'original'>('contrast');
+  const [showConfidenceOverlay, setShowConfidenceOverlay] = useState<boolean>(false);
+  const [channelMode, setChannelMode] = useState<RidgeChannelMode>(
+    activeShot.selectedChannelMode ?? 'auto',
+  );
   const [inkpadMode, setInkpadMode] = useState<boolean>(activeShot.captureSource === 'inkpad');
   const [activePreviewUrl, setActivePreviewUrl] = useState<string>(activeShot.contrastPreviewDataUrl);
   const [activeConfidenceUrl, setActiveConfidenceUrl] = useState<string | undefined>(
     activeShot.confidenceOverlayDataUrl,
   );
   const [activeDiagnostics, setActiveDiagnostics] = useState(activeShot.diagnostics);
+  const [isRecomputing, setIsRecomputing] = useState(false);
   const [fingerType, setFingerType] = useState<FingerType | undefined>(undefined);
   const [fingerSide, setFingerSide] = useState<FingerSide | undefined>(undefined);
   const inkPadInputRef = useRef<HTMLInputElement>(null);
+  const recomputeReqRef = useRef(0);
 
   useEffect(() => {
     setActivePreviewUrl(activeShot.contrastPreviewDataUrl);
     setActiveConfidenceUrl(activeShot.confidenceOverlayDataUrl);
     setActiveDiagnostics(activeShot.diagnostics);
     setInkpadMode(activeShot.captureSource === 'inkpad');
-    setChannelMode('auto');
+    setChannelMode(activeShot.selectedChannelMode ?? 'auto');
   }, [activeShot]);
 
   useEffect(() => {
@@ -100,46 +107,61 @@ export function CaptureReviewView({
     }
   }, [isSeries, series, selectedSeriesIdx]);
 
-  async function handleChannelChange(nextMode: RidgeChannelMode) {
+  async function recomputeWithChannel(nextMode: RidgeChannelMode, nextInkpad: boolean) {
+    const reqId = ++recomputeReqRef.current;
     setChannelMode(nextMode);
+    setInkpadMode(nextInkpad);
+
+    // Show brief loading spinner only if computation takes > 100 ms
+    const spinnerTimer = window.setTimeout(() => {
+      if (recomputeReqRef.current === reqId) {
+        setIsRecomputing(true);
+      }
+    }, 100);
+
     try {
       const updated = await createContrastPreviewDataUrl(activeShot.originalDataUrl, 68, 'normal', {
-        channelMode: nextMode,
-        inkpadMode,
+        channelMode: nextInkpad ? 'auto' : nextMode,
+        inkpadMode: nextInkpad,
       });
+      if (recomputeReqRef.current !== reqId) return;
+
       setActivePreviewUrl(updated.previewDataUrl);
       setActiveConfidenceUrl(updated.confidenceOverlayDataUrl);
       setActiveDiagnostics(updated.diagnostics);
+
+      onReplaceShot?.(
+        {
+          ...activeShot,
+          contrastPreviewDataUrl: updated.previewDataUrl,
+          confidenceOverlayDataUrl: updated.confidenceOverlayDataUrl,
+          qualityScore: updated.qualityScore,
+          qualityLabel: updated.qualityLabel,
+          qualityLevel: updated.qualityLevel,
+          highlightClippingDetected: updated.highlightClippingDetected,
+          diagnostics: updated.diagnostics,
+          captureSource: nextInkpad ? 'inkpad' : 'skin',
+          selectedChannelMode: nextInkpad ? 'auto' : nextMode,
+        },
+        isSeries ? safeSeriesIdx : undefined,
+      );
     } catch {
       // keep existing preview on error
+    } finally {
+      window.clearTimeout(spinnerTimer);
+      if (recomputeReqRef.current === reqId) {
+        setIsRecomputing(false);
+      }
     }
   }
 
-  async function handleToggleInkpadMode() {
+  function handleChannelChange(nextMode: RidgeChannelMode) {
+    void recomputeWithChannel(nextMode, false);
+  }
+
+  function handleToggleInkpadMode() {
     const nextInkpad = !inkpadMode;
-    setInkpadMode(nextInkpad);
-    try {
-      const updated = await createContrastPreviewDataUrl(activeShot.originalDataUrl, 68, 'normal', {
-        channelMode: nextInkpad ? 'auto' : channelMode,
-        inkpadMode: nextInkpad,
-      });
-      setActivePreviewUrl(updated.previewDataUrl);
-      setActiveConfidenceUrl(updated.confidenceOverlayDataUrl);
-      setActiveDiagnostics(updated.diagnostics);
-      onReplaceShot?.({
-        ...activeShot,
-        contrastPreviewDataUrl: updated.previewDataUrl,
-        confidenceOverlayDataUrl: updated.confidenceOverlayDataUrl,
-        qualityScore: updated.qualityScore,
-        qualityLabel: updated.qualityLabel,
-        qualityLevel: updated.qualityLevel,
-        highlightClippingDetected: updated.highlightClippingDetected,
-        diagnostics: updated.diagnostics,
-        captureSource: nextInkpad ? 'inkpad' : 'skin',
-      });
-    } catch {
-      // keep existing preview on error
-    }
+    void recomputeWithChannel(nextInkpad ? 'auto' : channelMode, nextInkpad);
   }
 
   async function handleImportInkPadPhoto(files: FileList | null) {
@@ -156,6 +178,7 @@ export function CaptureReviewView({
           inkpadMode: true,
         });
         setInkpadMode(true);
+        setChannelMode('auto');
         onReplaceShot({
           originalDataUrl: dataUrl,
           contrastPreviewDataUrl: preview.previewDataUrl,
@@ -166,6 +189,7 @@ export function CaptureReviewView({
           highlightClippingDetected: preview.highlightClippingDetected,
           diagnostics: preview.diagnostics,
           captureSource: 'inkpad',
+          selectedChannelMode: 'auto',
           width: preview.width,
           height: preview.height,
         });
@@ -329,31 +353,42 @@ export function CaptureReviewView({
         <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white shadow-xs lg:flex-none lg:rounded-3xl">
           <div className="relative flex-1 min-h-0 w-full bg-[#151615] lg:aspect-[4/4.2] lg:max-h-[420px]">
             <img
+              data-testid="review-stage-base-img"
               src={
-                viewMode === 'contrast' && activePreviewUrl
+                baseView === 'contrast' && activePreviewUrl
                   ? activePreviewUrl
                   : activeShot.originalDataUrl
               }
               alt={`Aufgenommener Fingerabdruck (${
-                viewMode === 'contrast'
-                  ? 'Linien-Vorschau'
-                  : viewMode === 'confidence'
-                    ? 'Prüf-Karte'
-                    : 'Original'
+                baseView === 'contrast' ? 'Linien-Vorschau' : 'Original'
               })`}
               referrerPolicy="no-referrer"
               className="h-full w-full object-contain"
             />
-            {viewMode === 'confidence' && activeConfidenceUrl && (
+            {showConfidenceOverlay && activeConfidenceUrl && (
               <img
+                data-testid="review-confidence-overlay-img"
                 src={activeConfidenceUrl}
-                alt="Lesbarkeits-Karte: Grün für echte Hautlinien, Rot für Glanz oder fehlende Bereiche"
+                alt="Prüf-Bereiche: Grün für echte Hautlinien, Gelb für Falten, Rot für Glanz oder fehlende Bereiche"
                 className="pointer-events-none absolute inset-0 h-full w-full object-contain"
               />
             )}
 
-            {/* Compact legend overlay when Prüf-Karte is active */}
-            {viewMode === 'confidence' && (
+            {/* Brief loading indicator when channel recalculation takes > 100 ms */}
+            {isRecomputing && (
+              <div
+                data-testid="review-channel-loading"
+                className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/25 backdrop-blur-[1px]"
+              >
+                <div className="inline-flex items-center gap-2 rounded-full bg-black/80 px-3 py-1.5 text-xs font-medium text-white">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>Kanal wird berechnet…</span>
+                </div>
+              </div>
+            )}
+
+            {/* Compact legend overlay when Prüf-Bereiche is active */}
+            {showConfidenceOverlay && (
               <div
                 data-testid="review-confidence-legend"
                 className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-black/75 px-3 py-1 text-[11px] font-medium text-white backdrop-blur-md whitespace-nowrap"
@@ -371,7 +406,10 @@ export function CaptureReviewView({
                   <span>Glanz/Leer</span>
                 </span>
                 {activeDiagnostics && (
-                  <span className="border-l border-white/25 pl-2 font-semibold tabular-nums">
+                  <span
+                    data-testid="review-live-diagnostics"
+                    className="border-l border-white/25 pl-2 font-semibold tabular-nums"
+                  >
                     {activeDiagnostics.readablePercent} % · Kern {activeDiagnostics.largestCorePercent} %
                   </span>
                 )}
@@ -379,137 +417,156 @@ export function CaptureReviewView({
             )}
           </div>
 
+          {/* Base View Tabs (Linien | Original) + Independent Prüf-Bereiche Overlay Toggle */}
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#EFEBE2] px-3 py-2 lg:px-4 lg:py-3">
             {isPoor ? (
               <div
                 role="alert"
-                className="flex items-center gap-1.5 min-w-0 text-xs font-semibold text-[#9A3412] lg:text-sm"
+                className="flex items-start gap-1.5 min-w-0 text-xs font-semibold text-[#9A3412] lg:text-sm"
               >
-                <AlertTriangle className="h-4 w-4 shrink-0 text-[#C2410C]" aria-hidden="true" />
-                <span className="truncate">{activeShot.qualityLabel}</span>
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#C2410C]" aria-hidden="true" />
+                <span className="leading-snug">{activeShot.qualityLabel}</span>
               </div>
             ) : (
-              <div className="flex items-center gap-1.5 min-w-0 text-xs font-semibold text-[#225838] lg:text-sm">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2E7D4B]" aria-hidden="true" />
-                <span className="truncate">
+              <div className="flex items-start gap-1.5 min-w-0 text-xs font-semibold text-[#225838] lg:text-sm">
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#2E7D4B]" aria-hidden="true" />
+                <span className="leading-snug">
                   {isSeries ? `Serie bereit (${series?.length} Winkel)` : activeShot.qualityLabel}
                 </span>
               </div>
             )}
 
-            <div
-              role="tablist"
-              aria-label="Vorschaumodus"
-              className="inline-flex shrink-0 rounded-xl bg-[#F2EFE8] p-0.5 lg:p-1"
-            >
-              <button
-                type="button"
-                role="tab"
-                data-testid="review-tab-contrast"
-                aria-selected={viewMode === 'contrast'}
-                onClick={() => setViewMode('contrast')}
-                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
-                  viewMode === 'contrast'
-                    ? 'bg-white text-[#23221F] shadow-xs'
-                    : 'text-[#615D56]'
-                }`}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <div
+                role="tablist"
+                aria-label="Basisansicht"
+                className="inline-flex shrink-0 rounded-xl bg-[#F2EFE8] p-0.5 lg:p-1"
               >
-                <Contrast className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Linien</span>
-              </button>
-              {activeConfidenceUrl && (
                 <button
                   type="button"
                   role="tab"
-                  data-testid="review-tab-confidence"
-                  aria-selected={viewMode === 'confidence'}
-                  onClick={() => setViewMode('confidence')}
-                  className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
-                    viewMode === 'confidence'
+                  data-testid="review-tab-contrast"
+                  aria-selected={baseView === 'contrast'}
+                  onClick={() => setBaseView('contrast')}
+                  className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
+                    baseView === 'contrast'
                       ? 'bg-white text-[#23221F] shadow-xs'
                       : 'text-[#615D56]'
                   }`}
                 >
+                  <Contrast className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Linien</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="review-tab-original"
+                  aria-selected={baseView === 'original'}
+                  onClick={() => setBaseView('original')}
+                  className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
+                    baseView === 'original'
+                      ? 'bg-white text-[#23221F] shadow-xs'
+                      : 'text-[#615D56]'
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Original</span>
+                </button>
+              </div>
+
+              {activeConfidenceUrl && (
+                <button
+                  type="button"
+                  data-testid="review-toggle-confidence"
+                  aria-pressed={showConfidenceOverlay}
+                  onClick={() => setShowConfidenceOverlay((v) => !v)}
+                  className={`inline-flex min-h-[34px] items-center gap-1 rounded-xl border px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[38px] lg:px-3 lg:text-xs ${
+                    showConfidenceOverlay
+                      ? 'border-[#2D4D3F] bg-[#4A6B5D] text-white shadow-xs'
+                      : 'border-[#DDD7CA] bg-white text-[#3E3C37] hover:bg-[#F5F2EB]'
+                  }`}
+                >
                   <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Prüf-Karte</span>
+                  <span>Prüf-Bereiche</span>
                 </button>
               )}
-              <button
-                type="button"
-                role="tab"
-                data-testid="review-tab-original"
-                aria-selected={viewMode === 'original'}
-                onClick={() => setViewMode('original')}
-                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
-                  viewMode === 'original'
-                    ? 'bg-white text-[#23221F] shadow-xs'
-                    : 'text-[#615D56]'
-                }`}
-              >
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Original</span>
-              </button>
             </div>
           </div>
 
-          {/* Subtle channel switcher & Paper/Ink Tuschpad profile bar */}
-          {viewMode === 'contrast' && (
-            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#F4F0E8] bg-[#FAF8F4] px-3 py-1.5 text-[11px] text-[#5F5C55] lg:px-4">
+          {/* Always-visible live color channel switcher & Paper/Ink Tuschpad profile bar */}
+          <div
+            data-testid="review-channel-bar"
+            className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#F4F0E8] bg-[#FAF8F4] px-3 py-1.5 text-[11px] text-[#5F5C55] lg:px-4"
+          >
+            <span className="font-medium tabular-nums">
               {inkpadMode ? (
-                <span
-                  data-testid="review-inkpad-badge"
-                  className="font-semibold text-[#2A483B]"
-                >
-                  Tuschpad-Profil (Papier/Tinte)
+                <span data-testid="review-inkpad-badge" className="font-semibold text-[#2A483B]">
+                  Tuschpad
                 </span>
               ) : (
-                <span className="font-medium">
-                  Farbkanal
-                  {activeDiagnostics
-                    ? ` (${
-                        activeDiagnostics.selectedChannel === 'green'
-                          ? 'Grün'
-                          : activeDiagnostics.selectedChannel === 'blue'
-                            ? 'Blau'
-                            : 'Grün+Blau'
-                      })`
-                    : ''}
+                <>
+                  Kanal:{' '}
+                  <strong className="font-semibold text-[#23221F]">
+                    {activeDiagnostics
+                      ? activeDiagnostics.selectedChannel === 'green'
+                        ? 'Grün'
+                        : activeDiagnostics.selectedChannel === 'blue'
+                          ? 'Blau'
+                          : 'Grün+Blau'
+                      : channelMode === 'green'
+                        ? 'Grün'
+                        : channelMode === 'blue'
+                          ? 'Blau'
+                          : 'Auto'}
+                  </strong>
+                </>
+              )}
+              {activeDiagnostics && (
+                <span
+                  data-testid="review-channel-metrics"
+                  className="ml-1.5 text-[#5F5C55]"
+                >
+                  · Lesbar {activeDiagnostics.readablePercent} % · Kern{' '}
+                  {activeDiagnostics.largestCorePercent} %
                 </span>
               )}
-              <div className="inline-flex items-center gap-1">
-                {!inkpadMode &&
-                  CHANNEL_OPTIONS.map((ch) => (
-                    <button
-                      key={ch.id}
-                      type="button"
-                      data-testid={`review-channel-${ch.id}`}
-                      aria-pressed={channelMode === ch.id}
-                      onClick={() => void handleChannelChange(ch.id)}
-                      className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
-                        channelMode === ch.id
-                          ? 'bg-[#4A6B5D] text-white'
-                          : 'bg-white text-[#46443F] border border-[#E5E0D5] hover:bg-[#EFEBE2]'
-                      }`}
-                    >
-                      {ch.label}
-                    </button>
-                  ))}
-                <button
-                  type="button"
-                  data-testid="review-inkpad-toggle"
-                  aria-pressed={inkpadMode}
-                  onClick={() => void handleToggleInkpadMode()}
-                  className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
-                    inkpadMode
-                      ? 'bg-[#2D4D3F] text-white'
-                      : 'bg-white text-[#46443F] border border-[#E5E0D5] hover:bg-[#EFEBE2]'
-                  }`}
-                >
-                  {inkpadMode ? 'Tuschpad aktiv' : 'Tuschpad'}
-                </button>
-              </div>
+            </span>
+
+            <div className="inline-flex items-center gap-1">
+              {CHANNEL_OPTIONS.map((ch) => {
+                const isActive = !inkpadMode && channelMode === ch.id;
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    data-testid={`review-channel-${ch.id}`}
+                    aria-pressed={isActive}
+                    onClick={() => handleChannelChange(ch.id)}
+                    className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                      isActive
+                        ? 'bg-[#4A6B5D] text-white'
+                        : 'bg-white text-[#46443F] border border-[#E5E0D5] hover:bg-[#EFEBE2]'
+                    }`}
+                  >
+                    {ch.label}
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                data-testid="review-inkpad-toggle"
+                aria-pressed={inkpadMode}
+                onClick={handleToggleInkpadMode}
+                className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                  inkpadMode
+                    ? 'bg-[#2D4D3F] text-white'
+                    : 'bg-white text-[#46443F] border border-[#E5E0D5] hover:bg-[#EFEBE2]'
+                }`}
+              >
+                Tuschpad
+              </button>
             </div>
-          )}
+          </div>
         </div>
 
         {/* Honest fallback advice when specular glare or weak elderly skin leaves large unreadable areas */}

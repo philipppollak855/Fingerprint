@@ -2247,9 +2247,7 @@ export function StepProcess({
                         {activeFusionBundle.fused.bestSingleReadablePercent} %,{' '}
                         {activeFusionBundle.fused.readableGainPercent > 0
                           ? `+${activeFusionBundle.fused.readableGainPercent} %`
-                          : activeFusionBundle.fused.readableGainPercent < 0
-                            ? `${activeFusionBundle.fused.readableGainPercent} %`
-                            : '±0 %'}
+                          : '±0 %'}
                         )
                       </span>
                       {activeFusionBundle.fused.residualClippedPercent > 0 && (
@@ -2292,6 +2290,17 @@ export function StepProcess({
                       </button>
                     </div>
                   </div>
+
+                  {activeFusionBundle.fused.fusionFallbackUsed && (
+                    <p
+                      data-testid="office-series-fallback-note"
+                      className="rounded-lg border border-[#E6D7BE] bg-[#FCF8EF] px-2.5 py-1.5 text-[11px] font-medium text-[#6F4E1E]"
+                    >
+                      Zusatzwinkel wichen zu stark ab – das beste Einzelbild (
+                      {activeFusionBundle.fused.bestSingleReadablePercent} %) wird unverändert
+                      verwendet.
+                    </p>
+                  )}
 
                   {/* Clickable angle chips to inspect status & exclude/include individual shots */}
                   <div className="flex flex-wrap items-center gap-1.5">

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  canSeriesAutoTrigger,
   createInitialSeriesWorkflowState,
   reduceSeriesWorkflow,
+  SERIES_STEP_COOLDOWN_MS,
   TORCH_STEP_PROTECTED_EV,
 } from './seriesWorkflow';
 
@@ -131,3 +133,37 @@ test('skip, cancel, and over-clipped LED frame always preserve Shot 1 and releas
   assert.equal(led.shots.length, 2); // base + right only, clipped LED dropped
   assert.ok(led.notice && led.notice.includes('Licht war zu stark'));
 });
+
+test('Paket 2: canSeriesAutoTrigger strictly blocks blurry, unaligned, glare, or pre-cooldown frames even when angleInTarget is true', () => {
+  assert.equal(SERIES_STEP_COOLDOWN_MS, 900);
+
+  const allReady = {
+    sharpnessOk: true,
+    opticalFocusOk: true,
+    steadyOk: true,
+    lightOk: true,
+    glareBlocked: false,
+    angleInTarget: true,
+    seriesMatchOk: true,
+    elapsedSinceStepStartMs: 950,
+  };
+
+  assert.equal(canSeriesAutoTrigger(allReady), true);
+
+  // Angle alone MUST NEVER trigger a blurry shot
+  assert.equal(canSeriesAutoTrigger({ ...allReady, sharpnessOk: false }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, opticalFocusOk: false }), false);
+
+  // Cooldown (< 900 ms) blocks immediate double-trigger between series steps
+  assert.equal(canSeriesAutoTrigger({ ...allReady, elapsedSinceStepStartMs: 0 }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, elapsedSinceStepStartMs: 899 }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, elapsedSinceStepStartMs: 900 }), true);
+
+  // Live series match guard, stillness, light, glare, and angle all strictly required
+  assert.equal(canSeriesAutoTrigger({ ...allReady, seriesMatchOk: false }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, steadyOk: false }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, lightOk: false }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, glareBlocked: true }), false);
+  assert.equal(canSeriesAutoTrigger({ ...allReady, angleInTarget: false }), false);
+});
+

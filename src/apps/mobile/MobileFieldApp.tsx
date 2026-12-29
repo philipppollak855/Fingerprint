@@ -409,6 +409,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       qualityScore: item.qualityScore,
       qualityLabel: item.qualityLabel,
       captureSource: item.captureSource,
+      selectedChannelMode: item.selectedChannelMode,
       capturedAt: new Date(nowMs + idx * 50).toISOString(),
       width: item.width,
       height: item.height,
@@ -678,9 +679,19 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
             setPendingSeries(null);
             setScreen('camera');
           }}
-          onReplaceShot={(nextShot) => {
-            setPendingShot(nextShot);
-            setPendingSeries(null);
+          onReplaceShot={(nextShot, seriesIndex) => {
+            if (typeof seriesIndex === 'number' && pendingSeries && pendingSeries.length >= 2) {
+              const updatedSeries = pendingSeries.map((s, idx) =>
+                idx === seriesIndex ? nextShot : s,
+              );
+              setPendingSeries(updatedSeries);
+              if (seriesIndex === 0) {
+                setPendingShot(nextShot);
+              }
+            } else {
+              setPendingShot(nextShot);
+              setPendingSeries(null);
+            }
           }}
           onSaveAndNextFinger={handleSaveAndNextFinger}
           onFinishAndSend={handleFinishAndSend}

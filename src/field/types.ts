@@ -44,6 +44,8 @@ export interface FieldCapture {
   height: number;
   /** 'skin' for live finger camera photos, 'inkpad' for photographed paper/ink-pad cards */
   captureSource?: 'skin' | 'inkpad';
+  /** Selected color channel chosen during mobile review ('auto' | 'gb' | 'green' | 'blue') */
+  selectedChannelMode?: 'auto' | 'gb' | 'green' | 'blue';
   /** Flat optional hard-case series metadata (backward-compatible) */
   captureGroupId?: string;
   seriesRole?: SeriesRole;

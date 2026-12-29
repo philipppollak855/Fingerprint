@@ -20,6 +20,42 @@ export type SeriesWorkflowPhase =
 
 export const TORCH_STEP_PROTECTED_EV = -1.15;
 
+/**
+ * Mandatory minimum settling cooldown (ms) after entering a new series step
+ * (e.g. immediately after Shot 1 -> tilt_left or tilt_left -> tilt_right) so
+ * Step 2/3 can never auto-trigger instantaneously before the user moves.
+ */
+export const SERIES_STEP_COOLDOWN_MS = 900;
+
+export interface SeriesAutoTriggerGateParams {
+  sharpnessOk: boolean;
+  opticalFocusOk: boolean;
+  steadyOk: boolean;
+  lightOk: boolean;
+  glareBlocked: boolean;
+  angleInTarget: boolean;
+  seriesMatchOk: boolean;
+  elapsedSinceStepStartMs: number;
+}
+
+/**
+ * Strict auto-trigger gate for EVERY guided series step (tilt_left, tilt_right, torch_rot90).
+ * ALL conditions AND the 900 ms step cooldown must hold simultaneously before the hold timer
+ * may advance — angle alone can NEVER trigger a blurry or misaligned shot.
+ */
+export function canSeriesAutoTrigger(params: SeriesAutoTriggerGateParams): boolean {
+  return (
+    params.sharpnessOk &&
+    params.opticalFocusOk &&
+    params.steadyOk &&
+    params.lightOk &&
+    !params.glareBlocked &&
+    params.angleInTarget &&
+    params.seriesMatchOk &&
+    params.elapsedSinceStepStartMs >= SERIES_STEP_COOLDOWN_MS
+  );
+}
+
 export interface SeriesCapturedEntry<TShot = unknown> {
   seriesRole: SeriesRole;
   seriesIndex: number;

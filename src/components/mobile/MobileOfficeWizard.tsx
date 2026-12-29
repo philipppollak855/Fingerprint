@@ -1664,7 +1664,7 @@ export function MobileOfficeWizard({
                       {mobileFusion.fused.bestSingleReadablePercent} %,{' '}
                       {mobileFusion.fused.readableGainPercent > 0
                         ? `+${mobileFusion.fused.readableGainPercent} %`
-                        : `${mobileFusion.fused.readableGainPercent} %`}
+                        : '±0 %'}
                       )
                     </span>
                     <div className="inline-flex shrink-0 rounded-md bg-[#E4EDE7] p-0.5">
@@ -1727,6 +1727,15 @@ export function MobileOfficeWizard({
                       </button>
                     </div>
                   </div>
+                  {mobileFusion.fused.fusionFallbackUsed && (
+                    <p
+                      data-testid="mobile-office-series-fallback-note"
+                      className="rounded-lg border border-[#E6D7BE] bg-[#FCF8EF] px-2 py-1 text-[10px] font-medium text-[#6F4E1E]"
+                    >
+                      Zusatzwinkel wichen zu stark ab – das beste Einzelbild (
+                      {mobileFusion.fused.bestSingleReadablePercent} %) wird unverändert verwendet.
+                    </p>
+                  )}
                   <div className="flex items-center gap-1 overflow-x-auto">
                     {mobileFusion.fused.members.map((m, idx) => {
                       const rgb = SOURCE_OWNER_PALETTE[idx % SOURCE_OWNER_PALETTE.length];

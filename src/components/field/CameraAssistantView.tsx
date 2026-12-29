@@ -7,17 +7,13 @@ import {
   Contrast,
   Flashlight,
   FlashlightOff,
-  Focus,
-  Hand,
   ImagePlus,
   Layers,
-  Pause,
-  Play,
   RotateCw,
+  Settings2,
   SkipForward,
-  SunDim,
   SwitchCamera,
-  ZoomIn,
+  X,
 } from 'lucide-react';
 import type { SeriesRole, SeriesSensorMode, TriggerSensitivity } from '../../field/types';
 import {
@@ -42,7 +38,6 @@ import {
   updateHoldTimer,
 } from '../../field/freezeVerify';
 import {
-  cycleStillnessLevel,
   loadPreferredStillnessLevel,
   savePreferredStillnessLevel,
   STILLNESS_CONFIG,
@@ -74,6 +69,7 @@ import {
   type TargetAngleEvaluation,
 } from '../../field/orientationGuide';
 import {
+  canSeriesAutoTrigger,
   createInitialSeriesWorkflowState,
   getActiveSeriesRole,
   getSeriesStepNumber,
@@ -83,13 +79,22 @@ import {
   type SeriesWorkflowState,
 } from '../../field/seriesWorkflow';
 import {
+  evaluateSeriesFrameMatch,
+  extractSeriesReferenceGeometry,
+  resolveSeriesGuidanceLine,
+  SERIES_REJECT_FEEDBACK,
+  verifySeriesShotCompatibility,
+  type SeriesFrameMatchResult,
+  type SeriesReferenceGeometry,
+} from '../../field/seriesMatchGuard';
+import {
   buildInitialGlareGrid,
   evaluateLiveCoverageGain,
   type InitialGlareGrid,
   type LiveCoverageGain,
 } from '../../field/coverageTracker';
 import { useRelativeOrientation } from '../../hooks/useRelativeOrientation';
-import type { ForensicDiagnostics } from '../../utils/fingerprintExtractor';
+import type { ForensicDiagnostics, RidgeChannelMode } from '../../utils/fingerprintExtractor';
 import type { FingerprintPattern } from '../../utils/fingerprintGenerator';
 
 export interface RawCapturedShot {
@@ -103,6 +108,7 @@ export interface RawCapturedShot {
   diagnostics?: ForensicDiagnostics;
   stackedFramesCount?: number;
   captureSource?: 'skin' | 'inkpad';
+  selectedChannelMode?: RidgeChannelMode;
   width: number;
   height: number;
   captureGroupId?: string;
@@ -132,25 +138,6 @@ const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with 
 const AE_SETTLING_COOLDOWN_MS = 1600; // Wait >=1.5s after any EV change for Android AE loop to settle
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
-const PREFERRED_TORCH_STORAGE_KEY = 'abdruckmobil_torch_pref_v1';
-
-function loadPreferredTorchState(): boolean {
-  try {
-    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(PREFERRED_TORCH_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function savePreferredTorchState(enabled: boolean): void {
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(PREFERRED_TORCH_STORAGE_KEY, enabled ? '1' : '0');
-    }
-  } catch {
-    // ignore storage restrictions
-  }
-}
 
 async function captureHighResStillViaImageCapture(
   track: MediaStreamTrack | undefined,
@@ -234,8 +221,8 @@ export function CameraAssistantView({
   const hardwareZoomActiveRef = useRef(false);
 
   const [cameraMode, setCameraMode] = useState<'initializing' | 'live' | 'simulated'>('initializing');
-  const [torchOn, setTorchOn] = useState<boolean>(() => loadPreferredTorchState());
-  const userManualTorchRef = useRef<boolean>(loadPreferredTorchState());
+  // Torch always starts strictly OFF (never persisted across sessions/cases via sessionStorage)
+  const [torchOn, setTorchOn] = useState<boolean>(false);
   const [torchSupported, setTorchSupported] = useState(false);
   const [seniorMode, setSeniorMode] = useState<boolean>(seniorSkinMode);
   const [evSupported, setEvSupported] = useState(false);
@@ -248,11 +235,12 @@ export function CameraAssistantView({
   const [hardwareZoomActive, setHardwareZoomActive] = useState(false);
   const [rearLenses, setRearLenses] = useState<RearLensOption[]>([]);
   const [activeLensId, setActiveLensId] = useState<string>('');
-  const [autofocusSupported, setAutofocusSupported] = useState(false);
-  const [focusPulseActive, setFocusPulseActive] = useState(false);
   const [lineMode, setLineMode] = useState(false);
   const [lineContrast, setLineContrast] = useState(65);
   const [autoTriggerEnabled, setAutoTriggerEnabled] = useState(true);
+  const [settingsSheetOpen, setSettingsSheetOpen] = useState(false);
+  const settingsSheetOpenRef = useRef(false);
+  settingsSheetOpenRef.current = settingsSheetOpen;
   const [stillnessLevel, setStillnessLevel] = useState<StillnessLevel>(() =>
     loadPreferredStillnessLevel(),
   );
@@ -260,12 +248,9 @@ export function CameraAssistantView({
 
   const [ringState, setRingState] = useState<LiveRingState>('red');
   const [guidanceText, setGuidanceText] = useState('Finger mittig in das Oval halten');
-  const [sharpnessOk, setSharpnessOk] = useState(false);
-  const [lightOk, setLightOk] = useState(false);
   const [steadyOk, setSteadyOk] = useState(false);
   const steadyOkRef = useRef(false);
   steadyOkRef.current = steadyOk;
-  const [glareDetected, setGlareDetected] = useState(false);
   const [holdProgress, setHoldProgress] = useState(0); // 0..1
   const [flashActive, setFlashActive] = useState(false);
   const [capturing, setCapturing] = useState(false);
@@ -281,8 +266,9 @@ export function CameraAssistantView({
   const [seriesState, setSeriesState] = useState<SeriesWorkflowState<RawCapturedShot>>(() =>
     createInitialSeriesWorkflowState<RawCapturedShot>(),
   );
-  const [liveCoverage, setLiveCoverage] = useState<LiveCoverageGain | null>(null);
   const [gapClosedToast, setGapClosedToast] = useState(false);
+  const [baseSeriesGeo, setBaseSeriesGeo] = useState<SeriesReferenceGeometry | null>(null);
+  const [liveSeriesMatch, setLiveSeriesMatch] = useState<SeriesFrameMatchResult | null>(null);
 
   const seriesActiveForSensor = isSeriesActivePhase(seriesState.phase);
   const orientation = useRelativeOrientation(seriesActiveForSensor);
@@ -291,6 +277,14 @@ export function CameraAssistantView({
   seriesStateRef.current = seriesState;
   const glareGridRef = useRef<InitialGlareGrid | null>(null);
   const latestCoverageRef = useRef<LiveCoverageGain | null>(null);
+  const baseSeriesGeoRef = useRef<SeriesReferenceGeometry | null>(null);
+  const baseEvalSnapRef = useRef<{
+    rgba: Uint8ClampedArray;
+    width: number;
+    height: number;
+    medianLagPx: number;
+  } | null>(null);
+  const seriesStepEnteredAtRef = useRef<number>(0);
   const steadyNonGreenSinceRef = useRef<number | null>(null);
   const pendingManualSeriesRef = useRef<boolean>(false);
   const seriesEmittedRef = useRef<boolean>(false);
@@ -301,7 +295,15 @@ export function CameraAssistantView({
   const dispatchSeries = useCallback(
     (event: SeriesWorkflowEvent<RawCapturedShot>): SeriesWorkflowState<RawCapturedShot> => {
       const next = reduceSeriesWorkflow(seriesStateRef.current, event);
+      const prevPhase = seriesStateRef.current.phase;
       seriesStateRef.current = next;
+      if (next.phase !== prevPhase) {
+        seriesStepEnteredAtRef.current =
+          typeof performance !== 'undefined' ? performance.now() : Date.now();
+        greenSinceRef.current = null;
+        lastGreenAtRef.current = null;
+        setHoldProgress(0);
+      }
       setSeriesState(next);
       return next;
     },
@@ -316,29 +318,25 @@ export function CameraAssistantView({
     }
   }, [seriesActiveForSensor, orientation.sensorMode, dispatchSeries]);
 
-  // Keep physical torch aligned with series phase while respecting manual user light choice:
-  // Always enable on series_torch_rot90; NEVER switch off between shots if the user explicitly enabled Licht.
+  // Keep physical torch strictly aligned with series phase:
+  // ALWAYS OFF on single_idle, series_offer, tilt_left, tilt_right, series_torch_confirm;
+  // ON only inside series_torch_rot90 (or if user explicitly taps Licht within the current step).
   useEffect(() => {
     if (seriesState.phase === 'series_torch_rot90') {
       setTorchOn(true);
     } else if (
-      !userManualTorchRef.current &&
-      (seriesState.phase === 'series_offer' ||
-        seriesState.phase === 'series_tilt_left' ||
-        seriesState.phase === 'series_tilt_right' ||
-        seriesState.phase === 'series_torch_confirm')
+      seriesState.phase === 'series_offer' ||
+      seriesState.phase === 'series_tilt_left' ||
+      seriesState.phase === 'series_tilt_right' ||
+      seriesState.phase === 'series_torch_confirm' ||
+      seriesState.phase === 'series_complete'
     ) {
       setTorchOn(false);
     }
   }, [seriesState.phase]);
 
   const handleToggleTorch = useCallback(() => {
-    setTorchOn((prev) => {
-      const next = !prev;
-      userManualTorchRef.current = next;
-      savePreferredTorchState(next);
-      return next;
-    });
+    setTorchOn((prev) => !prev);
   }, []);
 
   // Always switch off torch if the page is hidden / backgrounded
@@ -426,8 +424,8 @@ export function CameraAssistantView({
       if (seriesEmittedRef.current) return;
       if (finalState.shots.length === 0) return;
       seriesEmittedRef.current = true;
-      // Restore user's persistent torch preference (turn off auto-LED after series_torch_rot90 unless user kept Licht on)
-      setTorchOn(userManualTorchRef.current);
+      // Always switch off torch cleanly once series finishes
+      setTorchOn(false);
 
       if (finalState.previousAutoZoomEnabled !== null) {
         autoZoomEnabledRef.current = finalState.previousAutoZoomEnabled;
@@ -470,8 +468,8 @@ export function CameraAssistantView({
     const next = !seniorModeRef.current;
     seniorModeRef.current = next;
     setSeniorMode(next);
-    if (next && !userManualTorchRef.current) {
-      // Keep frontal LED flash off in Senior mode unless the user explicitly enabled Licht
+    if (next) {
+      // Entering Senior mode strictly turns frontal LED flash OFF to prevent glare
       setTorchOn(false);
     }
     userEvOffsetRef.current = null;
@@ -503,20 +501,15 @@ export function CameraAssistantView({
     };
   }, []);
 
-  const handleCycleStillnessLevel = useCallback(() => {
-    setStillnessLevel((prev) => {
-      const next = cycleStillnessLevel(prev);
-      savePreferredStillnessLevel(next);
-      return next;
-    });
+  const handleSelectStillnessLevel = useCallback((next: StillnessLevel) => {
+    setStillnessLevel(next);
+    savePreferredStillnessLevel(next);
     greenSinceRef.current = null;
     lastGreenAtRef.current = null;
     setHoldProgress(0);
   }, []);
 
   const pulseAutofocus = useCallback(() => {
-    setFocusPulseActive(true);
-    window.setTimeout(() => setFocusPulseActive(false), 650);
     if (!streamRef.current) return;
     const track = streamRef.current.getVideoTracks()[0];
     if (!track || typeof track.getCapabilities !== 'function') return;
@@ -753,8 +746,7 @@ export function CameraAssistantView({
           currentPhase === 'series_tilt_right' ||
           currentPhase === 'series_torch_rot90';
 
-        // In series steps 2-4 we accept tilted/angled shots as long as optical focus isn't blurred
-        // (tilted views intentionally shift glare off one half while keeping the other half usable).
+        // Enforce full sharpness verification in EVERY step (auto-triggered series steps must be genuinely sharp!)
         const decision = evaluateFrozenShot({
           sharpnessOk: evalMetrics ? evalMetrics.sharpnessOk : preview.qualityLevel !== 'poor',
           lightOk: evalMetrics ? evalMetrics.lightOk : !preview.highlightClippingDetected,
@@ -765,7 +757,7 @@ export function CameraAssistantView({
           highlightClippingDetected:
             evalMetrics?.highlightClippingDetected ?? preview.highlightClippingDetected,
           seniorSkinMode: seniorModeRef.current,
-          manualTrigger: manualTrigger || inSeriesStep,
+          manualTrigger,
           sensitivity: sensitivityRef.current,
         });
 
@@ -775,10 +767,12 @@ export function CameraAssistantView({
           if (decision.shouldRefocus) {
             pulseAutofocus();
           }
-          await new Promise((r) => setTimeout(r, 520));
+          await new Promise((r) => setTimeout(r, 650));
           prevLumaRef.current = null;
           greenSinceRef.current = null;
           lastGreenAtRef.current = null;
+          seriesStepEnteredAtRef.current =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
           setHoldProgress(0);
           setFrozenFrameDataUrl(null);
           setFreezeStatus('live');
@@ -786,6 +780,50 @@ export function CameraAssistantView({
           capturingRef.current = false;
           setCapturing(false);
           return;
+        }
+
+        // Instant Post-Shutter Compatibility Check (< 150 ms) for series steps 2–4:
+        // Reject frames whose distance, centering, orientation, or ridge correlation diverge from Shot 1.
+        if (
+          inSeriesStep &&
+          baseEvalSnapRef.current &&
+          baseSeriesGeoRef.current &&
+          evalRgba &&
+          evalW > 0 &&
+          evalH > 0
+        ) {
+          const activeRoleForCompat = getActiveSeriesRole(currentPhase) ?? 'tilt_left';
+          const compat = verifySeriesShotCompatibility({
+            baseRgba: baseEvalSnapRef.current.rgba,
+            baseWidth: baseEvalSnapRef.current.width,
+            baseHeight: baseEvalSnapRef.current.height,
+            candidateRgba: evalRgba,
+            candidateWidth: evalW,
+            candidateHeight: evalH,
+            baseGeometry: baseSeriesGeoRef.current,
+            role: activeRoleForCompat,
+            sharpnessOk: evalMetrics ? evalMetrics.sharpnessOk && evalMetrics.opticalFocusOk : true,
+            baseMedianLagPx: baseEvalSnapRef.current.medianLagPx,
+            candidateMedianLagPx: evalMetrics?.medianLag ?? 0,
+          });
+
+          if (!compat.compatible) {
+            setFreezeStatus('refocusing');
+            setFreezeMessage(compat.feedbackText || SERIES_REJECT_FEEDBACK);
+            await new Promise((r) => setTimeout(r, 1950));
+            prevLumaRef.current = null;
+            greenSinceRef.current = null;
+            lastGreenAtRef.current = null;
+            seriesStepEnteredAtRef.current =
+              typeof performance !== 'undefined' ? performance.now() : Date.now();
+            setHoldProgress(0);
+            setFrozenFrameDataUrl(null);
+            setFreezeStatus('live');
+            setFreezeMessage('');
+            capturingRef.current = false;
+            setCapturing(false);
+            return;
+          }
         }
 
         const capturedShot: RawCapturedShot = {
@@ -833,7 +871,6 @@ export function CameraAssistantView({
               true,
             );
             latestCoverageRef.current = covAfterCommit;
-            setLiveCoverage(covAfterCommit);
           }
 
           const shouldOfferTorchAfterRight =
@@ -906,9 +943,23 @@ export function CameraAssistantView({
           return;
         }
 
-        // Hard case detected (or manually requested): build 16x20 glare grid & calibrate baseline
+        // Hard case detected (or manually requested): build 16x20 glare grid, reference contour geometry & calibrate baseline
         if (evalRgba && evalW > 0 && evalH > 0) {
           glareGridRef.current = buildInitialGlareGrid(evalRgba, evalW, evalH);
+          const refGeo = extractSeriesReferenceGeometry(
+            evalRgba,
+            evalW,
+            evalH,
+            evalMetrics?.medianLag ?? 0,
+          );
+          baseSeriesGeoRef.current = refGeo;
+          setBaseSeriesGeo(refGeo);
+          baseEvalSnapRef.current = {
+            rgba: new Uint8ClampedArray(evalRgba),
+            width: evalW,
+            height: evalH,
+            medianLagPx: evalMetrics?.medianLag ?? 0,
+          };
         }
         orientationRef.current.calibrateBaseline();
         dispatchSeries({ type: 'FREEZE_BASE_SHOT', shot: capturedShot });
@@ -974,11 +1025,8 @@ export function CameraAssistantView({
         setHardwareZoomActive(false);
       }
 
-      // 2. Always keep reliable hardware continuous autofocus & center spot-AF/AE active
+      // 2. Always keep hardware continuous autofocus active (including during series tilt steps — never lock AF)
       const focusModes = Array.isArray(caps.focusMode) ? (caps.focusMode as string[]) : [];
-      setAutofocusSupported(
-        focusModes.includes('single-shot') || focusModes.includes('continuous'),
-      );
       if (focusModes.includes('continuous')) {
         combinedAdvanced.focusMode = 'continuous';
       } else if (focusModes.includes('single-shot')) {
@@ -1676,10 +1724,7 @@ export function CameraAssistantView({
           };
 
           setRingState(result.state);
-          setSharpnessOk(result.sharpnessOk);
-          setLightOk(result.lightOk);
           setSteadyOk(result.steadyOk);
-          setGlareDetected(result.highlightClippingDetected);
 
           // Adaptive anti-glare EV step-down when specular clipping persists in Senior mode
           // Enforces >=1.6s AE settling cooldown after every EV change and hardware-quantized steps
@@ -1724,7 +1769,9 @@ export function CameraAssistantView({
             activePhase === 'series_tilt_right' ||
             activePhase === 'series_torch_rot90';
           const isModalPaused =
-            activePhase === 'series_offer' || activePhase === 'series_torch_confirm';
+            settingsSheetOpenRef.current ||
+            activePhase === 'series_offer' ||
+            activePhase === 'series_torch_confirm';
 
           // Live glare-gap coverage evaluation during guided series steps (< 0.5 ms)
           if (inActiveSeries && glareGridRef.current) {
@@ -1736,7 +1783,6 @@ export function CameraAssistantView({
               false,
             );
             latestCoverageRef.current = cov;
-            setLiveCoverage(cov);
             if (cov.newlyClosedCells.length >= 2) {
               setGapClosedToast(true);
               if (gapClosedTimerRef.current !== null) {
@@ -1783,45 +1829,90 @@ export function CameraAssistantView({
             steadyNonGreenSinceRef.current = null;
           }
 
-          // Determine guidance text & effective ring state (angle-aware in active series steps)
+          // Determine single calm guidance line & effective ring state (strict 5-condition + geometry match + 900ms cooldown in series)
           let effectiveRingState: LiveRingState = result.state;
-          let nextGuidance =
-            result.state === 'green' && !autoTriggerRef.current
-              ? 'Perfekt – jetzt auf den Auslöser tippen'
-              : result.guidanceText;
+          let nextGuidance = resolveSeriesGuidanceLine({
+            isSeriesStep: false,
+            role: null,
+            lightOk: result.lightOk,
+            glareDetected: result.highlightClippingDetected,
+            tooDark: result.brightnessMean < 52,
+            sharpnessOk: result.sharpnessOk,
+            opticalFocusOk: result.opticalFocusOk,
+            matchResult: null,
+            angleInTarget: true,
+            steadyOk: result.steadyOk,
+            autoTriggerEnabled: autoTriggerRef.current,
+          });
+          let seriesGateSatisfied = true;
 
           if (inActiveSeries) {
             const role = getActiveSeriesRole(activePhase) ?? 'tilt_left';
             const mode = seriesStateRef.current.sensorMode;
-            if (mode === 'gyro') {
-              const angleEval = evaluateTargetAngle(
-                orientationRef.current.getRelativeAngles(),
-                role,
+            const angleEval =
+              mode === 'gyro'
+                ? evaluateTargetAngle(orientationRef.current.getRelativeAngles(), role)
+                : null;
+            const angleInTarget = mode === 'gyro' ? Boolean(angleEval?.inTarget) : true;
+
+            // Live geometric match against Shot 1's fingertip reference contour
+            let matchResult: SeriesFrameMatchResult | null = null;
+            if (baseSeriesGeoRef.current?.valid) {
+              const liveGeo = extractSeriesReferenceGeometry(
+                imgData.data,
+                analysisCanvas.width,
+                analysisCanvas.height,
+                result.medianLag,
               );
-              const focusAndSteadyOk = result.steadyOk && result.opticalFocusOk;
-              if (angleEval.inTarget && focusAndSteadyOk) {
-                effectiveRingState = 'green';
-                nextGuidance = autoTriggerRef.current
-                  ? angleEval.directionHint
-                  : 'Winkel perfekt – jetzt auslösen';
-              } else if (angleEval.inTarget) {
-                effectiveRingState = 'yellow';
-                nextGuidance = !result.opticalFocusOk
-                  ? 'Winkel gut – kurz scharfstellen'
-                  : 'Winkel gut – kurz ruhig halten';
-              } else {
-                effectiveRingState = 'yellow';
-                nextGuidance = angleEval.directionHint;
-              }
+              matchResult = evaluateSeriesFrameMatch(baseSeriesGeoRef.current, liveGeo, role);
+              setLiveSeriesMatch(matchResult);
             } else {
-              effectiveRingState = result.opticalFocusOk && result.steadyOk ? 'green' : 'yellow';
-              nextGuidance =
-                role === 'tilt_left'
-                  ? 'Leicht nach links kippen (~12°) und auslösen'
-                  : role === 'tilt_right'
-                    ? 'Leicht nach rechts kippen (~12°) und auslösen'
-                    : 'Handy 90° quer drehen und auslösen';
+              setLiveSeriesMatch(null);
             }
+
+            const elapsedSinceStepStartMs = now - seriesStepEnteredAtRef.current;
+            const seriesMatchOk = matchResult ? matchResult.matchOk : true;
+
+            seriesGateSatisfied = canSeriesAutoTrigger({
+              sharpnessOk: result.sharpnessOk,
+              opticalFocusOk: result.opticalFocusOk,
+              steadyOk: result.steadyOk,
+              lightOk: result.lightOk,
+              glareBlocked: result.highlightClippingDetected,
+              angleInTarget,
+              seriesMatchOk,
+              elapsedSinceStepStartMs,
+            });
+
+            if (seriesGateSatisfied) {
+              effectiveRingState = 'green';
+            } else if (
+              !result.lightOk ||
+              result.highlightClippingDetected ||
+              !result.opticalFocusOk ||
+              !result.sharpnessOk
+            ) {
+              effectiveRingState = 'red';
+            } else {
+              effectiveRingState = 'yellow';
+            }
+
+            nextGuidance = resolveSeriesGuidanceLine({
+              isSeriesStep: true,
+              role,
+              lightOk: result.lightOk,
+              glareDetected: result.highlightClippingDetected,
+              tooDark: result.brightnessMean < 52,
+              sharpnessOk: result.sharpnessOk,
+              opticalFocusOk: result.opticalFocusOk,
+              matchResult,
+              angleInTarget,
+              steadyOk: result.steadyOk,
+              autoTriggerEnabled: autoTriggerRef.current,
+              manualVisualMode: mode !== 'gyro',
+            });
+          } else {
+            setLiveSeriesMatch(null);
           }
 
           setRingState(effectiveRingState);
@@ -1830,11 +1921,12 @@ export function CameraAssistantView({
           let nextHoldProgress = 0;
           let captureTriggered = false;
 
-          // Auto-trigger runs in normal mode AND in gyro-guided series steps (never while offer/confirm modal is open, never in manual_visual fallback)
+          // Auto-trigger runs in normal mode AND in gyro-guided series steps (strictly gated by all 5 checks + match + 900ms cooldown)
           const allowAutoTriggerHere =
             autoTriggerRef.current &&
             !isModalPaused &&
-            (!inActiveSeries || seriesStateRef.current.sensorMode === 'gyro');
+            (!inActiveSeries ||
+              (seriesStateRef.current.sensorMode === 'gyro' && seriesGateSatisfied));
 
           if (allowAutoTriggerHere) {
             const hold = updateHoldTimer({
@@ -1958,9 +2050,7 @@ export function CameraAssistantView({
     });
     autoZoomEnabledRef.current = false;
     setAutoZoomEnabled(false);
-    if (!userManualTorchRef.current) {
-      setTorchOn(false);
-    }
+    setTorchOn(false);
   };
 
   const handleDeclineSeriesOffer = () => {
@@ -2037,32 +2127,37 @@ export function CameraAssistantView({
     inActiveSeriesStep && activeSeriesRole
       ? evaluateTargetAngle(orientation.relativeAngles, activeSeriesRole)
       : null;
-  const baseGhostUrl = inActiveSeriesStep ? seriesState.shots[0]?.shot.originalDataUrl ?? null : null;
   const stepNum = getSeriesStepNumber(seriesState.phase);
-  const seriesStepTitle =
+  const seriesHeaderSubtitle =
     seriesState.phase === 'series_tilt_left'
-      ? `Schritt ${stepNum} von ${seriesState.totalSteps} · Links kippen`
+      ? `Winkel ${stepNum}/${seriesState.totalSteps} · Links kippen`
       : seriesState.phase === 'series_tilt_right'
-        ? `Schritt ${stepNum} von ${seriesState.totalSteps} · Rechts kippen`
+        ? `Winkel ${stepNum}/${seriesState.totalSteps} · Rechts kippen`
         : seriesState.phase === 'series_torch_rot90'
-          ? `Schritt ${stepNum} von ${seriesState.totalSteps} · Mit Licht 90°`
+          ? `Winkel ${stepNum}/${seriesState.totalSteps} · Quer 90°`
           : null;
 
   const ringStrokeColor =
     ringState === 'green' ? '#22C55E' : ringState === 'yellow' ? '#F59E0B' : '#EF4444';
 
   const guidanceBgClass =
-    ringState === 'green'
-      ? 'bg-[#155E34]/90 border-[#4ADE80]/50 text-white'
-      : ringState === 'yellow'
-        ? 'bg-[#784A0A]/90 border-[#FBBF24]/50 text-white'
-        : 'bg-[#1D1E1D]/85 border-white/15 text-white';
+    freezeStatus === 'verifying'
+      ? 'border-white/45 bg-[#1F2421]/92 text-white'
+      : freezeStatus === 'accepted'
+        ? 'border-[#4ADE80]/70 bg-[#155E34]/95 text-white'
+        : freezeStatus === 'refocusing'
+          ? 'border-[#FBBF24]/75 bg-[#784A0A]/95 text-white'
+          : ringState === 'green'
+            ? 'border-[#4ADE80]/60 bg-[#14532D]/92 text-[#ECFDF5]'
+            : ringState === 'yellow'
+              ? 'border-[#FBBF24]/60 bg-[#1B1710]/90 text-white'
+              : 'border-white/20 bg-[#181918]/90 text-white';
 
   // Responsive fingertip oval geometry that fits cleanly on both portrait mobile and landscape desktop
-  const ovalRx = Math.round(Math.min(viewport.w * 0.28, viewport.h * 0.175, 134));
+  const ovalRx = Math.round(Math.min(viewport.w * 0.29, viewport.h * 0.18, 136));
   const ovalRy = Math.round(ovalRx * 1.36);
   const ovalCx = Math.round(viewport.w / 2);
-  const ovalCy = Math.round(viewport.h * 0.47);
+  const ovalCy = Math.round(viewport.h * 0.46);
   const progRx = ovalRx + 8;
   const progRy = ovalRy + 8;
   const ovalPerimeter = Math.round(
@@ -2070,11 +2165,38 @@ export function CameraAssistantView({
   );
   const progressOffset = ovalPerimeter * (1 - holdProgress);
 
+  const dashedContourSvgPoints =
+    inActiveSeriesStep && baseSeriesGeo?.valid && baseSeriesGeo.contourPoints.length >= 12
+      ? baseSeriesGeo.contourPoints
+          .map((pt) => {
+            const x = ovalCx - ovalRx + pt.x * ovalRx * 2;
+            const y = ovalCy - ovalRy + pt.y * ovalRy * 2;
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+          })
+          .join(' ')
+      : null;
+
+  const displayedGuidanceText =
+    freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText;
+
   return (
     <div
       data-testid="camera-assistant-screen"
       className="fixed inset-0 z-40 flex flex-col overflow-hidden bg-[#0D0E0D] text-white select-none"
     >
+      {/* Hidden file input triggered from the Settings bottom sheet */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={(e) => {
+          setSettingsSheetOpen(false);
+          void handleFallbackFileUpload(e.target.files);
+        }}
+        className="sr-only"
+      />
+
       {/* Background Video (when physical rear camera is active & Linien-Ansicht is off) */}
       <video
         ref={videoRef}
@@ -2096,17 +2218,6 @@ export function CameraAssistantView({
         }`}
       />
 
-      {/* Semi-transparent ghost overlay of Shot 1 during guided series steps 2-4 */}
-      {baseGhostUrl && !frozenFrameDataUrl && (
-        <img
-          src={baseGhostUrl}
-          alt=""
-          aria-hidden="true"
-          data-testid="camera-series-ghost"
-          className="pointer-events-none absolute inset-0 z-[5] h-full w-full object-cover opacity-[0.22]"
-        />
-      )}
-
       {/* Frozen still-frame overlay while checking sharpness */}
       {frozenFrameDataUrl && (
         <img
@@ -2116,7 +2227,7 @@ export function CameraAssistantView({
         />
       )}
 
-      {/* Darkened surround outside the centered finger oval + live colored ring + 16x20 glare-gap overlay */}
+      {/* CENTER ZONE: Darkened surround + calm colored oval + crisp 1.5px dashed reference contour + subtle tilt arc */}
       <div className="pointer-events-none absolute inset-0 z-[12]">
         <svg
           width={viewport.w}
@@ -2133,51 +2244,39 @@ export function CameraAssistantView({
             <clipPath id="finger-oval-inner-clip">
               <ellipse cx={ovalCx} cy={ovalCy} rx={ovalRx - 3} ry={ovalRy - 3} />
             </clipPath>
-            <pattern
-              id="glare-gap-hatch"
-              width="6"
-              height="6"
-              patternTransform="rotate(45 0 0)"
-              patternUnits="userSpaceOnUse"
-            >
-              <line x1="0" y1="0" x2="0" y2="6" stroke="rgba(239, 68, 68, 0.72)" strokeWidth="2" />
-            </pattern>
           </defs>
+
           {/* Dimmed area outside oval */}
           <rect
             width={viewport.w}
             height={viewport.h}
-            fill="rgba(8, 9, 8, 0.64)"
+            fill="rgba(8, 9, 8, 0.66)"
             mask="url(#finger-oval-cutout)"
           />
-          {/* Live 16x20 glare-gap coverage cells inside the oval during guided series */}
-          {inActiveSeriesStep && glareGridRef.current && liveCoverage && (
-            <g clipPath="url(#finger-oval-inner-clip)" data-testid="camera-glare-gap-overlay">
-              {Array.from({ length: glareGridRef.current.cols * glareGridRef.current.rows }, (_, i) => {
-                const status = liveCoverage.cellStatus[i];
-                if (status === 0) return null;
-                const cols = glareGridRef.current!.cols;
-                const rows = glareGridRef.current!.rows;
-                const r = Math.floor(i / cols);
-                const c = i % cols;
-                const cellW = (ovalRx * 2) / cols;
-                const cellH = (ovalRy * 2) / rows;
-                const x = ovalCx - ovalRx + c * cellW;
-                const y = ovalCy - ovalRy + r * cellH;
-                return (
-                  <rect
-                    key={i}
-                    x={x}
-                    y={y}
-                    width={cellW + 0.5}
-                    height={cellH + 0.5}
-                    fill={status === 1 ? 'url(#glare-gap-hatch)' : 'rgba(74, 222, 128, 0.28)'}
-                  />
-                );
-              })}
+
+          {/* Crisp 1.5px dashed SVG reference contour outline during guided series (replaces blurry ghost photo) */}
+          {dashedContourSvgPoints && !frozenFrameDataUrl && (
+            <g
+              clipPath="url(#finger-oval-inner-clip)"
+              data-testid="camera-series-contour-guide"
+              transform={
+                activeSeriesRole === 'torch_rot90'
+                  ? `rotate(90 ${ovalCx} ${ovalCy})`
+                  : undefined
+              }
+            >
+              <polygon
+                points={dashedContourSvgPoints}
+                fill="none"
+                stroke={liveSeriesMatch?.matchOk ? '#4ADE80' : 'rgba(255, 255, 255, 0.85)'}
+                strokeWidth="1.5"
+                strokeDasharray="6 5"
+                strokeLinejoin="round"
+              />
             </g>
           )}
-          {/* Base status ring */}
+
+          {/* Calm base status ring */}
           <ellipse
             cx={ovalCx}
             cy={ovalCy}
@@ -2185,18 +2284,17 @@ export function CameraAssistantView({
             ry={ovalRy}
             fill="none"
             stroke={ringStrokeColor}
-            strokeWidth="4.5"
+            strokeWidth="4"
             strokeOpacity="0.95"
-            style={{ transition: 'stroke 100ms ease' }}
+            style={{ transition: 'stroke 120ms ease' }}
           />
-          {/* In-frame Gyroscope Visual Arc directly hugging the fingertip oval cutout */}
+
+          {/* Subtle in-frame tilt / turn arc directly hugging the fingertip oval during active series */}
           {inActiveSeriesStep && activeSeriesRole && (() => {
-            const arcRx = ovalRx + 18;
-            const arcRy = ovalRy + 18;
+            const arcRx = ovalRx + 16;
+            const arcRy = ovalRy + 16;
             const isLeft = activeSeriesRole === 'tilt_left';
             const isRight = activeSeriesRole === 'tilt_right';
-            const isRot = activeSeriesRole === 'torch_rot90';
-            // Elliptical arc helper (angle 0° = right, 90° = bottom, 180° = left, -90° = top)
             const pt = (deg: number) => {
               const rad = (deg * Math.PI) / 180;
               return {
@@ -2204,8 +2302,8 @@ export function CameraAssistantView({
                 y: ovalCy + Math.sin(rad) * arcRy,
               };
             };
-            const trackStart = isLeft ? 142 : isRight ? -38 : -115;
-            const trackEnd = isLeft ? 218 : isRight ? 38 : -10;
+            const trackStart = isLeft ? 144 : isRight ? -36 : -112;
+            const trackEnd = isLeft ? 216 : isRight ? 36 : -12;
             const targetStart = isLeft ? 168 : isRight ? -12 : -72;
             const targetEnd = isLeft ? 192 : isRight ? 12 : -48;
             const p0 = pt(trackStart);
@@ -2221,55 +2319,36 @@ export function CameraAssistantView({
 
             return (
               <g data-testid="camera-oval-gyro-arc">
-                {/* Soft dark backing rail for instant legibility over any room lighting */}
                 <path
                   d={`M ${p0.x} ${p0.y} A ${arcRx} ${arcRy} 0 0 1 ${p1.x} ${p1.y}`}
                   fill="none"
-                  stroke="rgba(0, 0, 0, 0.55)"
-                  strokeWidth="12"
+                  stroke="rgba(0, 0, 0, 0.5)"
+                  strokeWidth="10"
                   strokeLinecap="round"
                 />
-                {/* Outer guide track */}
                 <path
                   d={`M ${p0.x} ${p0.y} A ${arcRx} ${arcRy} 0 0 1 ${p1.x} ${p1.y}`}
                   fill="none"
                   stroke="rgba(255, 255, 255, 0.28)"
-                  strokeWidth="6"
+                  strokeWidth="5"
                   strokeLinecap="round"
                 />
-                {/* Highlighted green target corridor */}
                 <path
                   d={`M ${t0.x} ${t0.y} A ${arcRx} ${arcRy} 0 0 1 ${t1.x} ${t1.y}`}
                   fill="none"
                   stroke={inTarget ? '#22C55E' : '#4ADE80'}
-                  strokeWidth={inTarget ? '9' : '7'}
+                  strokeWidth={inTarget ? '8' : '6'}
                   strokeLinecap="round"
                 />
-                {/* Live gyroscope indicator dot riding directly on the oval rim */}
                 {seriesState.sensorMode === 'gyro' && currentAngleEval && (
-                  <g>
-                    <circle
-                      cx={dotPt.x}
-                      cy={dotPt.y}
-                      r={inTarget ? 10 : 8.5}
-                      fill={inTarget ? '#22C55E' : '#F59E0B'}
-                      stroke="#FFFFFF"
-                      strokeWidth="2.5"
-                    />
-                  </g>
-                )}
-                {/* Prominent directional arrowhead along the cutout edge when still outside target */}
-                {!inTarget && (
-                  <text
-                    x={isLeft ? ovalCx - ovalRx - 34 : isRight ? ovalCx + ovalRx + 34 : ovalCx}
-                    y={isRot ? ovalCy - ovalRy - 32 : ovalCy + 7}
-                    textAnchor="middle"
-                    fill="#FBBF24"
-                    fontSize={isRot ? '22' : '26'}
-                    fontWeight="800"
-                  >
-                    {isLeft ? '◀' : isRight ? '▶' : '↻'}
-                  </text>
+                  <circle
+                    cx={dotPt.x}
+                    cy={dotPt.y}
+                    r={inTarget ? 9 : 7.5}
+                    fill={inTarget ? '#22C55E' : '#F59E0B'}
+                    stroke="#FFFFFF"
+                    strokeWidth="2"
+                  />
                 )}
               </g>
             );
@@ -2287,7 +2366,7 @@ export function CameraAssistantView({
                 ry={progRy}
                 fill="none"
                 stroke="#4ADE80"
-                strokeWidth="5"
+                strokeWidth="4.5"
                 strokeLinecap="round"
                 strokeDasharray={ovalPerimeter}
                 strokeDashoffset={progressOffset}
@@ -2295,51 +2374,28 @@ export function CameraAssistantView({
             )}
         </svg>
 
-        {/* Direct-vision Gyroscope HUD anchored directly below the fingertip oval cutout */}
-        {inActiveSeriesStep && activeSeriesRole && (
+        {/* SINGLE calm instruction text line directly below the oval */}
+        <div
+          style={{
+            left: `${ovalCx}px`,
+            top: `${Math.min(viewport.h - 178, ovalCy + ovalRy + 16)}px`,
+            transform: 'translateX(-50%)',
+          }}
+          className="pointer-events-none absolute z-[25] flex w-[calc(100%-2rem)] max-w-sm flex-col items-center gap-1.5"
+        >
           <div
-            data-testid="camera-series-angle-guide"
-            style={{
-              left: `${ovalCx}px`,
-              top: `${Math.min(viewport.h - 205, ovalCy + ovalRy + 14)}px`,
-              transform: 'translateX(-50%)',
-            }}
-            className="pointer-events-none absolute z-[25] flex flex-col items-center gap-1"
+            role="status"
+            aria-live="polite"
+            data-testid="camera-guidance"
+            className={`inline-flex max-w-full items-center gap-2 rounded-full border px-3.5 py-1.5 text-center text-xs font-semibold shadow-md backdrop-blur-md transition-colors ${guidanceBgClass}`}
           >
-            <div
-              className={`inline-flex items-center gap-2 rounded-2xl border px-3.5 py-1.5 text-xs font-bold shadow-lg backdrop-blur-md transition-colors ${
-                currentAngleEval?.inTarget
-                  ? 'border-[#4ADE80] bg-[#14532D]/95 text-[#ECFDF5]'
-                  : 'border-[#FBBF24]/75 bg-[#1B1710]/92 text-white'
-              }`}
-            >
-              <span className="text-sm leading-none" aria-hidden="true">
-                {currentAngleEval?.inTarget
-                  ? '✓'
-                  : activeSeriesRole === 'tilt_left'
-                    ? '◀'
-                    : activeSeriesRole === 'tilt_right'
-                      ? '▶'
-                      : '↻'}
-              </span>
-              <span className="whitespace-nowrap">
-                {seriesState.sensorMode === 'gyro' && currentAngleEval
-                  ? currentAngleEval.inTarget
-                    ? 'Winkel passt – kurz ruhig halten'
-                    : activeSeriesRole === 'tilt_left'
-                      ? 'Leicht nach links kippen'
-                      : activeSeriesRole === 'tilt_right'
-                        ? 'Leicht nach rechts kippen'
-                        : 'Handy 90° quer drehen'
-                  : activeSeriesRole === 'tilt_left'
-                    ? 'Links kippen (~12°) & tippen'
-                    : activeSeriesRole === 'tilt_right'
-                      ? 'Rechts kippen (~12°) & tippen'
-                      : '90° quer drehen & tippen'}
-              </span>
-              {seriesState.sensorMode === 'gyro' && currentAngleEval && (
+            <span className="leading-snug">{displayedGuidanceText}</span>
+            {inActiveSeriesStep &&
+              seriesState.sensorMode === 'gyro' &&
+              currentAngleEval &&
+              freezeStatus === 'live' && (
                 <span
-                  className={`rounded-lg px-1.5 py-0.5 text-[11px] font-extrabold tabular-nums ${
+                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
                     currentAngleEval.inTarget
                       ? 'bg-[#22C55E] text-[#052E16]'
                       : 'bg-white/15 text-[#FDE68A]'
@@ -2349,17 +2405,13 @@ export function CameraAssistantView({
                   {Math.round(currentAngleEval.dominantDeltaDeg)}°
                 </span>
               )}
-            </div>
-            {seriesState.sensorMode !== 'gyro' && (
-              <span
-                data-testid="camera-manual-visual-note"
-                className="rounded-full bg-black/70 px-2.5 py-0.5 text-[10px] font-medium text-white/85 backdrop-blur-sm"
-              >
-                Ohne Winkelsensor · nach Pfeil ausrichten
-              </span>
-            )}
           </div>
-        )}
+          {inActiveSeriesStep && gapClosedToast && (
+            <span className="rounded-full bg-[#22C55E]/90 px-2.5 py-0.5 text-[10px] font-bold text-[#052E16]">
+              Spiegelung ausgeglichen
+            </span>
+          )}
+        </div>
       </div>
 
       {/* White shutter flash */}
@@ -2367,244 +2419,40 @@ export function CameraAssistantView({
         <div className="pointer-events-none absolute inset-0 z-50 bg-white/90 transition-opacity duration-150" />
       )}
 
-      {/* TOP BAR with protective dark gradient scrim so text stays legible over white Linien-Ansicht */}
-      <header className="relative z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent px-3 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3 sm:px-6">
+      {/* ZONE 1 — SLIM SINGLE-ROW HEADER */}
+      <header className="relative z-20 flex items-center justify-between gap-2 bg-gradient-to-b from-black/75 via-black/35 to-transparent px-3 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3 sm:px-6">
         <button
           type="button"
           onClick={handleSafeCancel}
           aria-label="Kamera verlassen"
-          className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-md hover:bg-black/75"
+          className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-md hover:bg-black/70"
         >
           <ArrowLeft className="h-5 w-5" aria-hidden="true" />
         </button>
 
         <div className="min-w-0 text-center">
           <p className="truncate text-sm font-semibold text-white">{personDisplayName}</p>
-          <p className="text-[11px] text-white/75 tabular-nums">
-            {existingCaptureCount === 0
-              ? 'Ersten Abdruck aufnehmen'
-              : existingCaptureCount === 1
-                ? 'Bereits 1 Abdruck im Fall'
-                : `Bereits ${existingCaptureCount} Abdrücke im Fall`}
-          </p>
+          {seriesHeaderSubtitle && (
+            <p
+              data-testid="camera-series-step-banner"
+              className="text-[11px] font-medium text-[#A7F3D0] tabular-nums"
+            >
+              {seriesHeaderSubtitle}
+            </p>
+          )}
         </div>
 
-        {/* Upload photo fallback button */}
-        <div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            capture="environment"
-            onChange={(e) => handleFallbackFileUpload(e.target.files)}
-            className="sr-only"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            aria-label="Foto aus Galerie wählen"
-            className="flex min-h-[44px] items-center gap-1.5 rounded-full bg-black/50 px-3 text-xs font-medium text-white backdrop-blur-md hover:bg-black/70 whitespace-nowrap"
-          >
-            <ImagePlus className="h-4 w-4" aria-hidden="true" />
-            <span>Foto laden</span>
-          </button>
-        </div>
-      </header>
-
-      {/* COMPACT 1-LINE GUIDANCE + SLIM SINGLE-ROW ICON CONTROLS */}
-      <div className="relative z-20 flex flex-col items-center gap-1.5 px-3 pt-0.5">
-        {seriesStepTitle && (
-          <div
-            data-testid="camera-series-step-banner"
-            className="inline-flex items-center gap-2 rounded-full border border-[#86EFAC]/45 bg-[#1B3A2C]/90 px-3 py-1 text-[11px] font-semibold text-[#ECFDF5] backdrop-blur-md"
-          >
-            <Layers className="h-3.5 w-3.5 text-[#86EFAC]" aria-hidden="true" />
-            <span>{seriesStepTitle}</span>
-            {gapClosedToast && (
-              <span className="rounded-full bg-[#22C55E] px-1.5 py-0.5 text-[10px] font-bold text-[#052E16]">
-                Lücke geschlossen
-              </span>
-            )}
-          </div>
-        )}
-
-        {(!inActiveSeriesStep || freezeStatus !== 'live') && (
-          <div
-            role="status"
-            aria-live="polite"
-            data-testid="camera-guidance"
-            className={`rounded-full border px-3 py-1 text-center text-xs font-semibold shadow-sm backdrop-blur-md transition-colors ${
-              freezeStatus === 'verifying'
-                ? 'border-white/50 bg-[#1F2421]/92 text-white'
-                : freezeStatus === 'accepted'
-                  ? 'border-[#4ADE80]/70 bg-[#155E34]/95 text-white'
-                  : freezeStatus === 'refocusing'
-                    ? 'border-[#FBBF24]/70 bg-[#784A0A]/95 text-white'
-                    : guidanceBgClass
-            }`}
-          >
-            {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
-          </div>
-        )}
-
-        {/* Gyroscope angle HUD is now anchored directly at the fingertip oval cutout for direct line-of-sight guidance */}
-
-        {/* Ultra-compact single-row icon bar for Lens, 3-Level Stillness, Senior, Serie & Autofocus */}
-        <div
-          data-testid="camera-compact-toolbar"
-          className="inline-flex flex-nowrap items-center gap-1 rounded-full border border-white/15 bg-black/45 p-0.5 backdrop-blur-md"
+        <button
+          type="button"
+          data-testid="camera-settings-btn"
+          aria-expanded={settingsSheetOpen}
+          aria-label="Kamera-Einstellungen"
+          onClick={() => setSettingsSheetOpen(true)}
+          className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-md hover:bg-black/70"
         >
-          {cameraMode === 'live' && rearLenses.length > 1 && (
-            <button
-              type="button"
-              onClick={() => void handleCycleRearLens()}
-              title={
-                rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel ||
-                'Linse wechseln'
-              }
-              aria-label={`Linse wechseln (${
-                rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel || 'Kamera'
-              })`}
-              className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-semibold text-white/90 transition-colors hover:bg-white/15 active:scale-95 whitespace-nowrap"
-            >
-              <SwitchCamera className="h-3.5 w-3.5 shrink-0 text-[#86EFAC]" aria-hidden="true" />
-              <span className="tabular-nums">
-                {Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/
-                {rearLenses.length}
-              </span>
-            </button>
-          )}
-
-          {/* 1-tap 3-level stillness intensity cycle (persisted in localStorage) */}
-          <button
-            type="button"
-            data-testid="camera-stillness-cycle-btn"
-            onClick={handleCycleStillnessLevel}
-            title={`Ruhighalten: ${activeStillnessConfig.shortLabel} (Tippen zum Umschalten)`}
-            aria-label={`Ruhighalten-Stufe umschalten, aktuell ${activeStillnessConfig.label}`}
-            className={`inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-semibold transition-colors active:scale-95 whitespace-nowrap ${
-              stillnessLevel === 'relaxed'
-                ? 'bg-[#155E34]/80 text-[#DCFCE7] hover:bg-[#155E34]'
-                : stillnessLevel === 'strict'
-                  ? 'bg-[#784A0A]/85 text-[#FEF3C7] hover:bg-[#784A0A]'
-                  : 'text-white/90 hover:bg-white/15'
-            }`}
-          >
-            <Hand className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>{activeStillnessConfig.shortLabel}</span>
-          </button>
-
-          {/* 1-tap Senior / Difficult-Skin anti-glare & burst stacking toggle */}
-          <button
-            type="button"
-            data-testid="camera-senior-mode-btn"
-            aria-pressed={seniorMode}
-            onClick={handleToggleSeniorMode}
-            title="Schwierige Haut / Senioren-Modus (Anti-Glanz & Mehrfach-Rauschfilter)"
-            aria-label={`Senioren-Modus ${seniorMode ? 'aktiv' : 'aus'}`}
-            className={`inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-semibold transition-colors active:scale-95 whitespace-nowrap ${
-              seniorMode
-                ? 'bg-[#4A6B5D] text-white'
-                : 'text-white/90 hover:bg-white/15'
-            }`}
-          >
-            <SunDim className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span>Senioren</span>
-          </button>
-
-          {/* Subtle manual hard-case series trigger */}
-          {seriesState.phase === 'single_idle' && (
-            <button
-              type="button"
-              data-testid="camera-manual-series-btn"
-              onClick={() => void handleManualStartSeries()}
-              title="Geführte Mehrwinkel-Serie für schwer lesbare Haut starten"
-              aria-label="Mehrwinkel-Serie starten"
-              className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-[11px] font-semibold text-white/90 transition-colors hover:bg-white/15 active:scale-95 whitespace-nowrap"
-            >
-              <Layers className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>Serie</span>
-            </button>
-          )}
-
-          {cameraMode === 'live' && evSupported && appliedEvValue !== null && (
-            <button
-              type="button"
-              data-testid="camera-ev-cycle-btn"
-              onClick={handleCycleEvOffset}
-              title="EV-Schutz gegen Glanz und dunklen Hintergrund (Tippen zum Anpassen)"
-              aria-label={`Belichtung ${appliedEvValue.toFixed(1)} EV (Schutz gegen Glanz) umschalten`}
-              className={`inline-flex h-7 items-center rounded-full px-2 text-[11px] font-semibold tabular-nums transition-colors active:scale-95 whitespace-nowrap ${
-                appliedEvValue < -0.1
-                  ? 'bg-[#784A0A]/85 text-[#FEF3C7]'
-                  : 'text-white/90 hover:bg-white/15'
-              }`}
-            >
-              {appliedEvValue > 0 ? `+${appliedEvValue.toFixed(1)}` : appliedEvValue.toFixed(1)} EV
-            </button>
-          )}
-
-          {cameraMode === 'live' && autofocusSupported && (
-            <button
-              type="button"
-              onClick={handleTapToFocus}
-              title="Scharfstellen"
-              aria-label="Scharfstellen"
-              className={`inline-flex h-7 w-7 items-center justify-center rounded-full transition-colors active:scale-95 ${
-                focusPulseActive
-                  ? 'bg-[#166534]/90 text-[#86EFAC]'
-                  : 'text-white/90 hover:bg-white/15'
-              }`}
-            >
-              <Focus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
-        </div>
-
-        {/* Calm 1-line oblique-light tip when Senior mode is active or specular glare is detected */}
-        {(seniorMode || glareDetected) && !inActiveSeriesStep && (
-          <p
-            data-testid="camera-oblique-tip"
-            className="rounded-full bg-black/55 px-3 py-0.5 text-center text-[11px] font-medium text-[#E5E7EB] backdrop-blur-md"
-          >
-            {glareDetected
-              ? 'Tipp: Finger leicht kippen & Blitz aus – Spiegelung vermeiden'
-              : 'Seitliches Licht (15–30°), EV-Schutz gegen Glanz aktiv'}
-          </p>
-        )}
-
-        {/* Simulated camera fallback helper (only shown when no physical rear camera is detected) */}
-        {cameraMode === 'simulated' && (
-          <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-full bg-black/55 px-3 py-1 text-[11px] text-white/85 backdrop-blur-md">
-            <span>Demo-Kamera:</span>
-            {(['optimal', 'shaky', 'dark', 'glare'] as DemoCameraCondition[]).map((cond) => (
-              <button
-                key={cond}
-                type="button"
-                data-testid={`demo-cam-${cond}`}
-                onClick={() => {
-                  setDemoCondition(cond);
-                  greenSinceRef.current = null;
-                  setHoldProgress(0);
-                }}
-                className={`rounded-full px-2 py-0.5 font-medium transition-colors ${
-                  demoCondition === cond
-                    ? 'bg-white text-[#141514]'
-                    : 'text-white/80 hover:text-white'
-                }`}
-              >
-                {cond === 'optimal'
-                  ? 'Scharf'
-                  : cond === 'shaky'
-                    ? 'Unruhig'
-                    : cond === 'dark'
-                      ? 'Zu dunkel'
-                      : 'Glanz'}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+          <Settings2 className="h-5 w-5" aria-hidden="true" />
+        </button>
+      </header>
 
       {/* CENTER SPACER (Oval lives here — tap to refocus on real phones) */}
       <button
@@ -2616,7 +2464,7 @@ export function CameraAssistantView({
 
       {/* GUIDED HARD-CASE SERIES OFFER CARD (calm, non-alarming) */}
       {seriesState.phase === 'series_offer' && (
-        <div className="absolute inset-x-3 bottom-[104px] z-30 mx-auto max-w-md rounded-2xl border border-[#86EFAC]/35 bg-[#151A17]/95 p-4 text-white shadow-xl backdrop-blur-md">
+        <div className="absolute inset-x-3 bottom-[106px] z-30 mx-auto max-w-md rounded-2xl border border-[#86EFAC]/35 bg-[#151A17]/95 p-4 text-white shadow-xl backdrop-blur-md">
           <p className="text-sm font-semibold leading-snug text-white">
             Schwer lesbare Haut erkannt – wir nehmen 3 kurze Winkel auf, um Spiegelungen
             auszugleichen.
@@ -2648,12 +2496,12 @@ export function CameraAssistantView({
 
       {/* OPTIONAL STEP 4 LED CONFIRMATION CARD */}
       {seriesState.phase === 'series_torch_confirm' && (
-        <div className="absolute inset-x-3 bottom-[104px] z-30 mx-auto max-w-md rounded-2xl border border-[#FBBF24]/45 bg-[#1A1813]/95 p-4 text-white shadow-xl backdrop-blur-md">
+        <div className="absolute inset-x-3 bottom-[106px] z-30 mx-auto max-w-md rounded-2xl border border-[#FBBF24]/45 bg-[#1A1813]/95 p-4 text-white shadow-xl backdrop-blur-md">
           <div className="flex items-start gap-2.5">
             <RotateCw className="mt-0.5 h-5 w-5 shrink-0 text-[#FBBF24]" aria-hidden="true" />
             <div>
               <p className="text-sm font-semibold leading-snug text-white">
-                Fast geschafft – noch 1 Aufnahme mit kurzem Licht, Handy einmal quer drehen (90°).
+                Noch 1 Aufnahme mit kurzem Licht – Handy einmal quer drehen (90°).
               </p>
               <p className="mt-1 text-xs text-white/75">
                 Die Handy-LED beleuchtet flache Linien aus neuem Winkel mit Blendschutz.
@@ -2682,15 +2530,15 @@ export function CameraAssistantView({
         </div>
       )}
 
-      {/* 3 SUBTLE STATUS DOTS BELOW THE OVAL + SERIES SKIP/FINISH BAR + OPTIONAL CONTRAST SLIDER */}
-      <div className="relative z-20 mx-auto w-full max-w-md space-y-2.5 px-4 pb-3">
+      {/* QUIET SERIES ACTION LINKS & OPTIONAL CONTRAST SLIDER ABOVE FOOTER */}
+      <div className="relative z-20 mx-auto w-full max-w-md space-y-2 px-4 pb-2">
         {inActiveSeriesStep && (
-          <div className="flex items-center justify-center gap-2">
+          <div className="flex items-center justify-center gap-5">
             <button
               type="button"
               data-testid="series-skip-step-btn"
               onClick={handleSkipCurrentSeriesStep}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-white/20 bg-black/65 px-3 text-xs font-medium text-white/90 backdrop-blur-md hover:bg-white/15"
+              className="inline-flex min-h-[34px] items-center gap-1 text-xs font-medium text-white/80 hover:text-white"
             >
               <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Überspringen</span>
@@ -2699,7 +2547,7 @@ export function CameraAssistantView({
               type="button"
               data-testid="series-finish-early-btn"
               onClick={handleFinishSeriesNow}
-              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-[#86EFAC]/45 bg-[#1B3A2C]/85 px-3 text-xs font-semibold text-[#ECFDF5] backdrop-blur-md hover:bg-[#234B39]"
+              className="inline-flex min-h-[34px] items-center gap-1 text-xs font-semibold text-[#A7F3D0] hover:text-white"
             >
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Fertig ({seriesState.shots.length} behalten)</span>
@@ -2707,36 +2555,8 @@ export function CameraAssistantView({
           </div>
         )}
 
-        <div
-          aria-label="Live-Prüfstatus"
-          className="flex items-center justify-center gap-4"
-        >
-          {[
-            { label: 'Schärfe', ok: sharpnessOk },
-            { label: 'Licht', ok: lightOk },
-            { label: 'Ruhig', ok: steadyOk },
-          ].map((metric) => (
-            <div
-              key={metric.label}
-              className="flex items-center gap-1.5 rounded-full bg-black/55 px-3 py-1.5 text-xs font-medium backdrop-blur-md"
-            >
-              <span
-                className={`flex h-4 w-4 items-center justify-center rounded-full ${
-                  metric.ok ? 'bg-[#22C55E] text-[#052E16]' : 'bg-white/25 text-transparent'
-                }`}
-              >
-                <Check className="h-2.5 w-2.5 stroke-[3]" aria-hidden="true" />
-              </span>
-              <span className={metric.ok ? 'text-white' : 'text-white/70'}>
-                {metric.label}
-              </span>
-            </div>
-          ))}
-        </div>
-
-        {/* Simple contrast slider when Linien-Ansicht is turned on */}
         {lineMode && (
-          <div className="flex items-center gap-3 rounded-2xl bg-black/65 px-4 py-2.5 backdrop-blur-md">
+          <div className="flex items-center gap-3 rounded-2xl bg-black/65 px-4 py-2 backdrop-blur-md">
             <label
               htmlFor="camera-line-contrast"
               className="text-xs font-medium text-white/90 whitespace-nowrap"
@@ -2759,51 +2579,40 @@ export function CameraAssistantView({
         )}
       </div>
 
-      {/* BOTTOM THUMB-ZONE CONTROLS */}
-      <footer className="relative z-20 border-t border-white/10 bg-[#101211]/92 px-3 pt-3 pb-[max(1.25rem,calc(0.75rem+env(safe-area-inset-bottom)))] backdrop-blur-md">
-        <div className="mx-auto grid max-w-md grid-cols-5 items-center gap-1">
-          {/* 1. Linien-Ansicht toggle */}
-          <button
-            type="button"
-            aria-pressed={lineMode}
-            onClick={() => setLineMode((v) => !v)}
-            className={`flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium transition-colors ${
-              lineMode
-                ? 'bg-[#4A6B5D] text-white'
-                : 'text-white/80 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <Contrast className="h-5 w-5" aria-hidden="true" />
-            <span className="whitespace-nowrap">Linien</span>
-          </button>
+      {/* ZONE 3 — CLEAN 3-CONTROL THUMB-ZONE FOOTER (Licht | Shutter | Linien) */}
+      <footer className="relative z-20 border-t border-white/10 bg-[#101211]/92 px-6 pt-3 pb-[max(1.25rem,calc(0.75rem+env(safe-area-inset-bottom)))] backdrop-blur-md">
+        <div className="mx-auto grid max-w-sm grid-cols-3 items-center gap-4">
+          {/* Left: Licht */}
+          <div className="flex justify-start">
+            <button
+              type="button"
+              data-testid="camera-torch-btn"
+              aria-pressed={torchOn}
+              onClick={handleToggleTorch}
+              className={`flex min-h-[54px] min-w-[74px] flex-col items-center justify-center gap-1 rounded-2xl px-3 text-xs font-medium transition-colors ${
+                torchOn
+                  ? 'bg-[#B08D57] text-white'
+                  : 'text-white/85 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              {torchOn ? (
+                <Flashlight className="h-5 w-5" aria-hidden="true" />
+              ) : (
+                <FlashlightOff className="h-5 w-5" aria-hidden="true" />
+              )}
+              <span>Licht</span>
+            </button>
+          </div>
 
-          {/* 2. Licht / Torch toggle (persists across shots in session until user switches off) */}
-          <button
-            type="button"
-            aria-pressed={torchOn}
-            onClick={handleToggleTorch}
-            className={`flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium transition-colors ${
-              torchOn
-                ? 'bg-[#B08D57] text-white'
-                : 'text-white/80 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            {torchOn ? (
-              <Flashlight className="h-5 w-5" aria-hidden="true" />
-            ) : (
-              <FlashlightOff className="h-5 w-5" aria-hidden="true" />
-            )}
-            <span className="whitespace-nowrap">Licht</span>
-          </button>
-
-          {/* 3. Central Manual Shutter */}
+          {/* Center: Large Shutter */}
           <div className="flex justify-center">
             <button
               type="button"
+              data-testid="camera-shutter-btn"
               disabled={capturing}
               onClick={() => void triggerCapture(true)}
               aria-label="Manuell auslösen"
-              className="flex h-[68px] w-[68px] items-center justify-center rounded-full border-4 border-white bg-white/15 p-1 transition-transform active:scale-95 disabled:opacity-60"
+              className="flex h-[70px] w-[70px] items-center justify-center rounded-full border-4 border-white bg-white/15 p-1 transition-transform active:scale-95 disabled:opacity-60"
             >
               <span className="flex h-full w-full items-center justify-center rounded-full bg-white text-[#141514]">
                 <Camera className="h-6 w-6" aria-hidden="true" />
@@ -2811,55 +2620,236 @@ export function CameraAssistantView({
             </button>
           </div>
 
-          {/* 4. Auto-Zoom + Manual Zoom Cycle */}
-          <button
-            type="button"
-            data-testid="camera-zoom-btn"
-            aria-pressed={autoZoomEnabled}
-            onClick={handleCycleZoomMode}
-            aria-label={
-              autoZoomEnabled
-                ? `Auto-Zoom aktiv, aktuell ${formatZoomLabel(currentZoom)}. Tippen für manuellen Zoom`
-                : `Manueller Zoom ${formatZoomLabel(currentZoom)}. Tippen zum Wechseln`
-            }
-            className={`flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium transition-colors ${
-              autoZoomEnabled
-                ? 'bg-white/12 text-[#86EFAC]'
-                : 'text-white/85 hover:bg-white/10 hover:text-white'
-            }`}
-          >
-            <ZoomIn className="h-5 w-5" aria-hidden="true" />
-            <span className="tabular-nums whitespace-nowrap">
-              {autoZoomEnabled ? `Auto ${formatZoomLabel(currentZoom)}` : formatZoomLabel(currentZoom)}
-            </span>
-          </button>
-
-          {/* 5. Auto-Trigger pause/resume */}
-          <button
-            type="button"
-            aria-pressed={autoTriggerEnabled}
-            onClick={() => {
-              setAutoTriggerEnabled((v) => !v);
-              greenSinceRef.current = null;
-              setHoldProgress(0);
-            }}
-            className={`flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium transition-colors ${
-              autoTriggerEnabled
-                ? 'bg-white/12 text-[#86EFAC]'
-                : 'text-white/75 hover:bg-white/10'
-            }`}
-          >
-            {autoTriggerEnabled ? (
-              <Play className="h-5 w-5" aria-hidden="true" />
-            ) : (
-              <Pause className="h-5 w-5" aria-hidden="true" />
-            )}
-            <span className="whitespace-nowrap">
-              {autoTriggerEnabled ? 'Auto an' : 'Auto aus'}
-            </span>
-          </button>
+          {/* Right: Linien */}
+          <div className="flex justify-end">
+            <button
+              type="button"
+              data-testid="camera-lines-btn"
+              aria-pressed={lineMode}
+              onClick={() => setLineMode((v) => !v)}
+              className={`flex min-h-[54px] min-w-[74px] flex-col items-center justify-center gap-1 rounded-2xl px-3 text-xs font-medium transition-colors ${
+                lineMode
+                  ? 'bg-[#4A6B5D] text-white'
+                  : 'text-white/85 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Contrast className="h-5 w-5" aria-hidden="true" />
+              <span>Linien</span>
+            </button>
+          </div>
         </div>
       </footer>
+
+      {/* COMPACT CAMERA SETTINGS BOTTOM SHEET */}
+      {settingsSheetOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 backdrop-blur-xs"
+          onClick={() => setSettingsSheetOpen(false)}
+        >
+          <div
+            data-testid="camera-settings-sheet"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-t-3xl border-t border-white/15 bg-[#171918] px-5 pt-4 pb-[max(1.5rem,calc(1rem+env(safe-area-inset-bottom)))] text-white shadow-2xl"
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="text-base font-semibold text-white">Kamera-Einstellungen</h2>
+              <button
+                type="button"
+                aria-label="Einstellungen schließen"
+                onClick={() => setSettingsSheetOpen(false)}
+                className="flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white/85 hover:bg-white/20"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-sm">
+              {/* Stillness Level */}
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-white/70">Ruhighalten</p>
+                <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-white/8 p-1">
+                  {(['relaxed', 'medium', 'strict'] as StillnessLevel[]).map((lvl) => (
+                    <button
+                      key={lvl}
+                      type="button"
+                      data-testid={`camera-stillness-${lvl}`}
+                      onClick={() => handleSelectStillnessLevel(lvl)}
+                      className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors ${
+                        stillnessLevel === lvl
+                          ? 'bg-[#4A6B5D] text-white'
+                          : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      {STILLNESS_CONFIG[lvl].shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Senioren-Modus & Auto-Auslöser */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="camera-senior-mode-btn"
+                  aria-pressed={seniorMode}
+                  onClick={handleToggleSeniorMode}
+                  className={`flex min-h-[44px] items-center justify-between rounded-xl border px-3 text-xs font-semibold transition-colors ${
+                    seniorMode
+                      ? 'border-[#86EFAC]/50 bg-[#4A6B5D] text-white'
+                      : 'border-white/15 bg-white/5 text-white/85'
+                  }`}
+                >
+                  <span>Senioren-Modus</span>
+                  <span>{seniorMode ? 'An' : 'Aus'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="camera-autotrigger-btn"
+                  aria-pressed={autoTriggerEnabled}
+                  onClick={() => {
+                    setAutoTriggerEnabled((v) => !v);
+                    greenSinceRef.current = null;
+                    setHoldProgress(0);
+                  }}
+                  className={`flex min-h-[44px] items-center justify-between rounded-xl border px-3 text-xs font-semibold transition-colors ${
+                    autoTriggerEnabled
+                      ? 'border-[#86EFAC]/50 bg-[#4A6B5D] text-white'
+                      : 'border-white/15 bg-white/5 text-white/85'
+                  }`}
+                >
+                  <span>Auto-Auslöser</span>
+                  <span>{autoTriggerEnabled ? 'An' : 'Aus'}</span>
+                </button>
+              </div>
+
+              {/* Zoom & EV row */}
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  data-testid="camera-zoom-btn"
+                  onClick={handleCycleZoomMode}
+                  className="flex min-h-[44px] items-center justify-between rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/90 hover:bg-white/10"
+                >
+                  <span>Zoom</span>
+                  <span className="tabular-nums text-[#A7F3D0]">
+                    {autoZoomEnabled ? `Auto ${formatZoomLabel(currentZoom)}` : formatZoomLabel(currentZoom)}
+                  </span>
+                </button>
+
+                {cameraMode === 'live' && evSupported && appliedEvValue !== null ? (
+                  <button
+                    type="button"
+                    data-testid="camera-ev-cycle-btn"
+                    onClick={handleCycleEvOffset}
+                    className="flex min-h-[44px] items-center justify-between rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/90 hover:bg-white/10"
+                  >
+                    <span>EV-Korrektur</span>
+                    <span className="tabular-nums text-[#FDE68A]">
+                      {appliedEvValue > 0 ? `+${appliedEvValue.toFixed(1)}` : appliedEvValue.toFixed(1)} EV
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={cameraMode !== 'live' || rearLenses.length < 2}
+                    onClick={() => void handleCycleRearLens()}
+                    className="flex min-h-[44px] items-center justify-between rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/90 hover:bg-white/10 disabled:opacity-45"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <SwitchCamera className="h-3.5 w-3.5" aria-hidden="true" />
+                      Linse
+                    </span>
+                    <span className="tabular-nums">
+                      {rearLenses.length > 1
+                        ? `${Math.max(1, rearLenses.findIndex((l) => l.deviceId === activeLensId) + 1)}/${rearLenses.length}`
+                        : 'Standard'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {cameraMode === 'live' && evSupported && appliedEvValue !== null && rearLenses.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCycleRearLens()}
+                  className="flex min-h-[44px] w-full items-center justify-between rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-white/90 hover:bg-white/10"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <SwitchCamera className="h-4 w-4 text-[#86EFAC]" aria-hidden="true" />
+                    Linse wechseln
+                  </span>
+                  <span className="text-white/70">
+                    {rearLenses.find((l) => l.deviceId === activeLensId)?.displayLabel || 'Kamera'}
+                  </span>
+                </button>
+              )}
+
+              {/* Actions: Start Series & Load Photo / Inkpad */}
+              <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                {seriesState.phase === 'single_idle' && (
+                  <button
+                    type="button"
+                    data-testid="camera-manual-series-btn"
+                    onClick={() => {
+                      setSettingsSheetOpen(false);
+                      void handleManualStartSeries();
+                    }}
+                    className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-[#86EFAC]/35 bg-[#1B3A2C] px-3 text-xs font-semibold text-[#ECFDF5] hover:bg-[#234B39]"
+                  >
+                    <Layers className="h-4 w-4" aria-hidden="true" />
+                    <span>Mehrwinkel-Serie starten</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="camera-upload-file-btn"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-white/15 bg-white/10 px-3 text-xs font-semibold text-white hover:bg-white/15"
+                >
+                  <ImagePlus className="h-4 w-4" aria-hidden="true" />
+                  <span>Foto / Tuschpad laden</span>
+                </button>
+              </div>
+
+              {/* Demo-Kamera condition switcher (only when no physical rear camera is present) */}
+              {cameraMode === 'simulated' && (
+                <div className="border-t border-white/10 pt-3">
+                  <p className="mb-1.5 text-xs font-medium text-white/70">Demo-Kamera Zustand</p>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(['optimal', 'shaky', 'dark', 'glare'] as DemoCameraCondition[]).map((cond) => (
+                      <button
+                        key={cond}
+                        type="button"
+                        data-testid={`demo-cam-${cond}`}
+                        onClick={() => {
+                          setDemoCondition(cond);
+                          greenSinceRef.current = null;
+                          setHoldProgress(0);
+                        }}
+                        className={`min-h-[36px] rounded-lg text-[11px] font-semibold transition-colors ${
+                          demoCondition === cond
+                            ? 'bg-white text-[#141514]'
+                            : 'bg-white/10 text-white/80 hover:bg-white/15'
+                        }`}
+                      >
+                        {cond === 'optimal'
+                          ? 'Scharf'
+                          : cond === 'shaky'
+                            ? 'Unruhig'
+                            : cond === 'dark'
+                              ? 'Dunkel'
+                              : 'Glanz'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

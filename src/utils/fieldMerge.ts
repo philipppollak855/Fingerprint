@@ -8,6 +8,7 @@ export interface IncomingFieldCapture {
   fingerLabel?: string;
   qualityScore?: number;
   captureSource?: 'skin' | 'inkpad';
+  selectedChannelMode?: 'auto' | 'gb' | 'green' | 'blue';
   capturedAt?: string;
   captureGroupId?: string;
   seriesRole?: SeriesRole;
@@ -63,9 +64,13 @@ function toFingerprintPhoto(
       ? {
           ...DEFAULT_FINE_TUNE,
           captureProfile: 'inkpad',
+          channelMode: cap.selectedChannelMode ?? DEFAULT_FINE_TUNE.channelMode,
           suppressCreases: false,
         }
-      : { ...DEFAULT_FINE_TUNE },
+      : {
+          ...DEFAULT_FINE_TUNE,
+          channelMode: cap.selectedChannelMode ?? DEFAULT_FINE_TUNE.channelMode,
+        },
   };
 }
 

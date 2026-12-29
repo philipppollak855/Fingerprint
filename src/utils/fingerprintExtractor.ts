@@ -6,6 +6,8 @@ import type {
   RidgeChannelMode,
 } from '../types';
 
+export type { RidgeChannelMode };
+
 /** Shared pre-Gabor confidence cutoff for green "verified readable" ridges in Prüf-Karte */
 export const READABLE_CONFIDENCE_THRESHOLD = 0.32;
 /** Strict post-masking cutoff aligned with Prüf-Karte readability (wipes uncertain zones < 0.28 while keeping green ridges intact) */
@@ -83,6 +85,12 @@ export interface CachedRidgeField {
   ridgeCoverage: number;
   /** Authenticity & glare diagnostics */
   diagnostics: ForensicDiagnostics;
+  /** Smooth [0..1] detected fingertip pad silhouette mask (strictly 0 on background/table/middle phalanx) */
+  silhouetteMask?: Float32Array;
+  /** Detected median upper-third finger width in pixels (used for multi-view scale pre-alignment) */
+  fingerWidthPx?: number;
+  /** Detected longitudinal finger axis angle in degrees clockwise from upright (used for multi-view rotation pre-alignment) */
+  fingerAxisDeg?: number;
 }
 
 /**
@@ -511,13 +519,14 @@ export function normalizeFingertipMask(mask?: Partial<FingertipMask> | null): Fi
 }
 
 /**
- * Computes soft skin-likeness score [0..1] per pixel using YCbCr skin locus.
- * Works across fair, medium, and deeper skin tones while rejecting white paper,
- * bright monitors, and grayish/neutral/cool backgrounds.
+ * Computes a weak secondary YCbCr skin-tone prior [0..1].
+ * NOTE: Never used as the sole background separator (warm brown wood also sits near YCbCr skin),
+ * and intentionally preserves bright/flash-lit skin (Y up to 253) so well-lit fingertips are never
+ * discarded as non-skin.
  */
 function computeSkinLikelihood(r: number, g: number, b: number): number {
   const y = 0.299 * r + 0.587 * g + 0.114 * b;
-  if (y < 32 || y > 242) return 0;
+  if (y < 26) return 0;
   const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
   const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
 
@@ -525,8 +534,18 @@ function computeSkinLikelihood(r: number, g: number, b: number): number {
   const cbDist = cb < 77 ? 77 - cb : cb > 127 ? cb - 127 : 0;
   const crDist = cr < 133 ? 133 - cr : cr > 177 ? cr - 177 : 0;
   const dist = Math.hypot(cbDist, crDist);
-  if (dist > 14) return 0;
-  return Math.max(0, 1 - dist / 14);
+
+  // Bright flash-lit skin (Y > 236) naturally desaturates toward white while staying warm/neutral
+  if (y > 236) {
+    if (y > 253) return 0.35;
+    if (r >= b - 4 && dist <= 22) {
+      return Math.max(0.45, 1 - dist / 24);
+    }
+    return dist > 20 ? 0 : Math.max(0, 0.7 * (1 - dist / 20));
+  }
+
+  if (dist > 15) return 0;
+  return Math.max(0, 1 - dist / 15);
 }
 
 /**
@@ -586,62 +605,287 @@ function erodeBinaryMask(
   return out;
 }
 
+interface FingerContourSegmentation {
+  /** Full connected finger mask (1 inside finger, 0 on exterior background) for clean localMean */
+  fingerInterior: Uint8Array;
+  /** Upper fingertip pad mask eroded inward by 4-5% of finger width (hard 0 on rim & background) */
+  erodedInterior: Uint8Array;
+  /** Smooth 6-8px inward feather strictly inside erodedInterior (0 everywhere outside) */
+  erodedSoftWeight: Float32Array;
+  /** Smooth [0..1] fingertip pad silhouette for Prüf-Bereiche overlay & honest pad-only metrics */
+  silhouetteMask: Float32Array;
+  /** Estimated upper-third fingertip pad ellipse (excludes middle phalanx) */
+  padEllipse: FingertipMask;
+  /** Median upper-third finger width in pixels */
+  fingerWidthPx: number;
+  /** Principal longitudinal axis tilt in degrees clockwise from upright */
+  fingerAxisDeg: number;
+  /** Applied inward erosion radius in pixels */
+  erodeRadiusPx: number;
+}
+
 /**
- * Detects real skin-on-background finger photos and computes:
- * - `fingerInterior`: 1 inside the finger (including any internal creases/glare), 0 on exterior background
- * - `erodedInterior`: `fingerInterior` morphologically eroded inward by ~3.5% of finger width so the
- *   curved finger silhouette rim never produces false high-pass/Gabor black contour outlines
- * - `erodedSoftWeight`: smooth interior feathering strictly 0 everywhere `erodedInterior === 0`
+ * Texture-, sharpness-, and border-contrast-based fingertip foreground segmentation:
+ * 1. Separates the in-focus finger cleanly from warm brown wood, furniture, beige walls, white paper,
+ *    and black nitrile gloves (YCbCr skin color is strictly a weak secondary tie-breaker).
+ * 2. Preserves bright/flash-lit fingertip zones (Y > 242) inside the connected finger silhouette.
+ * 3. Extracts only the largest central connected finger component (rejects pens, desk edges, clutter).
+ * 4. Measures longitudinal axis angle, top fingertip apex, and upper-third width W, then caps the
+ *    auto fingertip pad downward at ~1.32*W below the apex so the middle phalanx is excluded.
+ * 5. Erodes the valid silhouette inward by 4.5% of W (min 6..10 px) with 6..8 px inward feathering
+ *    so curved finger outer contours NEVER produce black outline strokes.
  *
- * Returns `null` for ink-on-paper images, grayscale synthetic tests, or full-frame skin crops
- * without a distinct exterior background.
+ * Returns `null` for full-frame ridge crops without a distinct exterior background.
  */
 function computeErodedFingerContourMask(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
-): {
-  fingerInterior: Uint8Array;
-  erodedInterior: Uint8Array;
-  erodedSoftWeight: Float32Array;
-  erodeRadiusPx: number;
-} | null {
+  signal: Float32Array,
+  hasExplicitMask = false,
+): FingerContourSegmentation | null {
   const total = width * height;
-  const rawSkin = new Float32Array(total);
-  let warmSkinCount = 0;
+  const minDim = Math.min(width, height);
 
+  // 1. High-frequency papillary texture & sharpness map (distinguishes sharp ridges from smooth wood/walls)
+  const texMeanR = Math.max(4, Math.min(9, Math.round(minDim * 0.015)));
+  const texWinR = Math.max(6, Math.min(14, Math.round(minDim * 0.028)));
+  const texLocalMean = boxBlurFloat(signal, width, height, texMeanR);
+  const hpSq = new Float32Array(total);
   for (let i = 0; i < total; i++) {
-    const p = i * 4;
-    const s = computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
-    rawSkin[i] = s;
-    if (s >= 0.72) {
-      warmSkinCount++;
+    const d = signal[i] - texLocalMean[i];
+    hpSq[i] = d * d;
+  }
+  const localHfVar = boxBlurFloat(hpSq, width, height, texWinR);
+  const hfStd = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    hfStd[i] = Math.sqrt(Math.max(0, localHfVar[i]));
+  }
+
+  // 2. Sample border zones (top-left, top-center, top-right, left-mid, right-mid) to build
+  //    multi-swatch background appearance (handles mixed wood + paper backgrounds cleanly)
+  //    and detect full-frame macro crops where ridges already cover the entire frame.
+  const marginX = Math.max(6, Math.round(width * 0.07));
+  const marginY = Math.max(6, Math.round(height * 0.07));
+  const borderZones: Array<{ x0: number; x1: number; y0: number; y1: number }> = [
+    { x0: 0, x1: Math.round(width * 0.28), y0: 0, y1: marginY * 2 }, // top-left
+    { x0: Math.round(width * 0.72), x1: width, y0: 0, y1: marginY * 2 }, // top-right
+    { x0: 0, x1: marginX, y0: Math.round(height * 0.22), y1: Math.round(height * 0.72) }, // left-mid
+    { x0: width - marginX, x1: width, y0: Math.round(height * 0.22), y1: Math.round(height * 0.72) }, // right-mid
+    { x0: Math.round(width * 0.32), x1: Math.round(width * 0.68), y0: 0, y1: marginY }, // top-center
+  ];
+
+  interface ColorSwatch {
+    r: number;
+    g: number;
+    b: number;
+    y: number;
+    hf: number;
+  }
+  const bgSwatches: ColorSwatch[] = [];
+  let borderTotal = 0;
+  let borderTextured = 0;
+
+  for (const z of borderZones) {
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let sumY = 0;
+    let sumHf = 0;
+    let cnt = 0;
+    for (let y = z.y0; y < z.y1; y += 2) {
+      const row = y * width;
+      for (let x = z.x0; x < z.x1; x += 2) {
+        const idx = row + x;
+        const p = idx * 4;
+        const r = rgba[p];
+        const g = rgba[p + 1];
+        const b = rgba[p + 2];
+        const hf = hfStd[idx];
+        borderTotal++;
+        if (hf >= 3.2) borderTextured++;
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        sumY += 0.299 * r + 0.587 * g + 0.114 * b;
+        sumHf += hf;
+        cnt++;
+      }
+    }
+    if (cnt > 0) {
+      const meanHf = sumHf / cnt;
+      // Only treat low-texture border zones as background swatches (so a finger touching top-center isn't added)
+      if (meanHf < 3.6) {
+        bgSwatches.push({
+          r: sumR / cnt,
+          g: sumG / cnt,
+          b: sumB / cnt,
+          y: sumY / cnt,
+          hf: meanHf,
+        });
+      }
     }
   }
 
-  const warmSkinFrac = warmSkinCount / Math.max(1, total);
-  if (warmSkinFrac < 0.06) {
-    // Not a warm human skin photograph (e.g. ink-on-paper or neutral grayscale synthetic test)
+  // If >= 60% of border samples carry strong papillary ridge texture and there are < 2 quiet background swatches,
+  // this is a full-frame close-up ridge crop (no exterior background to mask).
+  if (borderTotal > 0 && borderTextured / borderTotal >= 0.6 && bgSwatches.length < 2) {
+    return null;
+  }
+  if (bgSwatches.length === 0) {
     return null;
   }
 
-  // Gentle 2-3px pre-blur closes narrow internal dark furrows/pores without bridging exterior background
-  const smoothSkin = boxBlurFloat(
-    rawSkin,
+  // Helper: color distance to nearest background swatch
+  const minBgDist = (r: number, g: number, b: number): number => {
+    let best = 999;
+    for (let k = 0; k < bgSwatches.length; k++) {
+      const s = bgSwatches[k];
+      const dr = r - s.r;
+      const dg = g - s.g;
+      const db = b - s.b;
+      const d = Math.sqrt(dr * dr + dg * dg + db * db);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  // 3. Estimate central fingertip core appearance from in-focus textured ridge pixels (not borders)
+  let coreSumR = 0;
+  let coreSumG = 0;
+  let coreSumB = 0;
+  let coreWeightSum = 0;
+  let texturedCorePixels = 0;
+
+  const cX0 = Math.floor(width * 0.15);
+  const cX1 = Math.ceil(width * 0.85);
+  const cY0 = Math.floor(height * 0.10);
+  const cY1 = Math.ceil(height * 0.90);
+
+  for (let y = cY0; y < cY1; y += 2) {
+    const ny = (y / height - 0.5) * 2;
+    const row = y * width;
+    for (let x = cX0; x < cX1; x += 2) {
+      const nx = (x / width - 0.5) * 2;
+      const idx = row + x;
+      const hf = hfStd[idx];
+      if (hf < 2.2) continue;
+      const p = idx * 4;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const dBg = minBgDist(r, g, b);
+      // Exclude border-matching textured noise; favor pixels clearly distinct from background or strongly ridged
+      if (dBg < 14 && hf < 4.5) continue;
+      const centerW = Math.exp(-(nx * nx + ny * ny) * 0.7);
+      const w = Math.min(2.5, hf / 4.0) * centerW * (dBg >= 20 ? 1.4 : 0.7);
+      coreSumR += r * w;
+      coreSumG += g * w;
+      coreSumB += b * w;
+      coreWeightSum += w;
+      texturedCorePixels++;
+    }
+  }
+
+  if (coreWeightSum < 8 || texturedCorePixels < 18) {
+    return null;
+  }
+
+  const coreR = coreSumR / coreWeightSum;
+  const coreG = coreSumG / coreWeightSum;
+  const coreB = coreSumB / coreWeightSum;
+  const coreBgSep = minBgDist(coreR, coreG, coreB);
+
+  let borderQuietCount = 0;
+  for (let x = 0; x < width; x += 2) {
+    if (hfStd[x] < 2.4) borderQuietCount++;
+    if (hfStd[(height - 1) * width + x] < 2.4) borderQuietCount++;
+  }
+  for (let y = 0; y < height; y += 2) {
+    if (hfStd[y * width] < 2.4) borderQuietCount++;
+    if (hfStd[y * width + (width - 1)] < 2.4) borderQuietCount++;
+  }
+  const perimSamples = Math.ceil(width / 2) * 2 + Math.ceil(height / 2) * 2;
+  const bgQuietFrac = borderQuietCount / Math.max(1, perimSamples);
+
+  if (coreBgSep < 14 && bgQuietFrac < 0.25) {
+    return null;
+  }
+
+  // 4. Compute per-pixel foreground finger score combining:
+  //    (a) High-frequency papillary ridge texture/sharpness (primary cue)
+  //    (b) Luminance-tolerant appearance similarity to fingertip core vs background swatches
+  //    (c) Weak secondary YCbCr skin prior ONLY when distinct from background (never flags brown wood!)
+  const coreY = 0.299 * coreR + 0.587 * coreG + 0.114 * coreB;
+  const coreCb = 128 - 0.168736 * coreR - 0.331264 * coreG + 0.5 * coreB;
+  const coreCr = 128 + 0.5 * coreR - 0.418688 * coreG - 0.081312 * coreB;
+
+  const fgScore = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const p = i * 4;
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    const b = rgba[p + 2];
+    const hf = hfStd[i];
+    const dBg = minBgDist(r, g, b);
+
+    // Texture cue [0..1]: smooth wood grain / blurred furniture / blank paper stay near 0.
+    // When finger and background clearly differ in color (coreBgSep >= 22), gate texture by
+    // background separation so the 5x5 high-frequency halo right OUTSIDE the finger silhouette
+    // can never dilate the finger mask outward into the background!
+    const rawTexCue = Math.max(0, Math.min(1, (hf - 1.8) / 4.2));
+    const texBgGate =
+      coreBgSep >= 22 ? Math.max(0, Math.min(1, (dBg - 12) / 14)) : 1;
+    const texCue = rawTexCue * texBgGate;
+
+    // Appearance similarity to fingertip core (weighted heavier on chroma so bright Y>242 or shaded sides stay close)
+    const yVal = 0.299 * r + 0.587 * g + 0.114 * b;
+    const cbVal = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+    const crVal = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+    const dCoreChroma = Math.hypot(cbVal - coreCb, crVal - coreCr);
+    const dCoreLuma = Math.abs(yVal - coreY);
+    // Allow bright flash-lit fingertip (yVal > 235) to stay close to core as long as distinct from background
+    const effLumaDist = yVal > 235 && dBg > 28 ? dCoreLuma * 0.22 : dCoreLuma * 0.48;
+    const dCore = Math.hypot(dCoreChroma * 1.65, effLumaDist);
+
+    let appCue = 0;
+    if (dBg >= 16) {
+      const bgSepNorm = Math.min(1, (dBg - 14) / Math.max(22, Math.min(55, coreBgSep * 0.72)));
+      const coreMatchNorm = Math.max(0, Math.min(1, 1 - Math.max(0, dCore - 18) / 52));
+      appCue = bgSepNorm * (0.38 + 0.62 * coreMatchNorm);
+      // Strong luminance/color contrast with dark background (e.g. black gloves)
+      if (dBg >= 55 && dCore <= 62) {
+        appCue = Math.max(appCue, 0.85);
+      }
+    }
+
+    // Weak secondary YCbCr skin prior: ONLY helps when already clearly separated from background or textured
+    const weakSkin =
+      dBg >= 24 || texCue >= 0.35 ? computeSkinLikelihood(r, g, b) * 0.14 : 0;
+
+    // Combine: sharp ridge texture alone OR clear core-matching foreground silhouette
+    const combined = Math.max(texCue * (dBg >= 12 ? 0.96 : 0.72), appCue) + weakSkin;
+    fgScore[i] = Math.min(1, combined);
+  }
+
+  // Smooth fgScore gently (small 1-2px radius) to bridge thin internal ridge valleys without bleeding past silhouette edge
+  const smoothFg = boxBlurFloat(
+    fgScore,
     width,
     height,
-    Math.max(2, Math.min(4, Math.round(Math.min(width, height) * 0.004))),
+    Math.max(1, Math.min(2, Math.round(minDim * 0.004))),
   );
 
-  // 4-connected BFS from all non-skin image border pixels to isolate true exterior background
-  // (guarantees internal glare patches or dark aging creases inside the fingertip are NEVER marked background)
+  // 5. 4-connected BFS from outer image border pixels where smoothFg < 0.50 (or raw pixel clearly background)
+  //    Guarantees interior glare patches (Y > 242) and deep dark aging creases inside the finger
+  //    are NEVER marked as exterior background!
   const exteriorBg = new Uint8Array(total);
   const queue = new Int32Array(total);
   let head = 0;
   let tail = 0;
 
   const trySeed = (idx: number) => {
-    if (exteriorBg[idx] === 0 && smoothSkin[idx] < 0.54) {
+    if (exteriorBg[idx] === 0 && (smoothFg[idx] < 0.50 || (coreBgSep >= 22 && fgScore[idx] < 0.25))) {
       exteriorBg[idx] = 1;
       queue[tail++] = idx;
     }
@@ -668,82 +912,319 @@ function computeErodedFingerContourMask(
 
   const bgFrac = tail / Math.max(1, total);
   if (bgFrac < 0.03) {
-    // Full-frame close-up skin image with no meaningful exterior background contour
+    return null;
+  }
+
+  // 6. Connected-component analysis on foreground (`exteriorBg === 0`):
+  //    Keep ONLY the largest central finger component (discards isolated pens, desk objects, paper edges)
+  const compId = new Int32Array(total).fill(-1);
+  let bestComp = -1;
+  let bestCompScore = 0;
+  let compCount = 0;
+
+  for (let i = 0; i < total; i++) {
+    if (exteriorBg[i] === 1 || compId[i] !== -1) continue;
+    const cid = compCount++;
+    let cHead = 0;
+    let cTail = 0;
+    queue[cTail++] = i;
+    compId[i] = cid;
+    let sumX = 0;
+    let sumY = 0;
+    let texHits = 0;
+
+    while (cHead < cTail) {
+      const curr = queue[cHead++];
+      const x = curr % width;
+      const y = Math.floor(curr / width);
+      sumX += x;
+      sumY += y;
+      if (hfStd[curr] >= 2.2) texHits++;
+      if (x > 0 && exteriorBg[curr - 1] === 0 && compId[curr - 1] === -1) {
+        compId[curr - 1] = cid;
+        queue[cTail++] = curr - 1;
+      }
+      if (x + 1 < width && exteriorBg[curr + 1] === 0 && compId[curr + 1] === -1) {
+        compId[curr + 1] = cid;
+        queue[cTail++] = curr + 1;
+      }
+      if (y > 0 && exteriorBg[curr - width] === 0 && compId[curr - width] === -1) {
+        compId[curr - width] = cid;
+        queue[cTail++] = curr - width;
+      }
+      if (y + 1 < height && exteriorBg[curr + width] === 0 && compId[curr + width] === -1) {
+        compId[curr + width] = cid;
+        queue[cTail++] = curr + width;
+      }
+    }
+
+    if (cTail < Math.max(120, Math.floor(total * 0.015))) continue;
+    const cxNorm = sumX / cTail / width - 0.5;
+    const cyNorm = sumY / cTail / height - 0.5;
+    const centerFactor = Math.exp(-(cxNorm * cxNorm + cyNorm * cyNorm) * 2.4);
+    const texFrac = texHits / cTail;
+    const score = cTail * centerFactor * (0.25 + texFrac * 2.0);
+    if (score > bestCompScore) {
+      bestCompScore = score;
+      bestComp = cid;
+    }
+  }
+
+  if (bestComp < 0) {
     return null;
   }
 
   const fingerInterior = new Uint8Array(total);
-  const rowSpans: number[] = [];
+  let area = 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < total; i++) {
+    if (compId[i] === bestComp) {
+      fingerInterior[i] = 1;
+      area++;
+      sumX += i % width;
+      sumY += Math.floor(i / width);
+    }
+  }
+  if (area < Math.max(120, Math.floor(total * 0.02))) {
+    return null;
+  }
+
+  // 7. Compute finger longitudinal axis angle, top fingertip apex, and upper-third width W
+  const meanX = sumX / area;
+  const meanY = sumY / area;
+  let mu20 = 0;
+  let mu02 = 0;
+  let mu11 = 0;
   for (let y = 0; y < height; y++) {
     const row = y * width;
-    let minX = width;
-    let maxX = -1;
-    let insideCount = 0;
+    const dy = y - meanY;
     for (let x = 0; x < width; x++) {
-      const idx = row + x;
-      if (exteriorBg[idx] === 0 && smoothSkin[idx] >= 0.42) {
-        fingerInterior[idx] = 1;
-        insideCount++;
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-      } else if (exteriorBg[idx] === 0) {
-        // Internal glare or deep dark crease surrounded by skin stays part of finger interior
-        fingerInterior[idx] = 1;
+      if (fingerInterior[row + x] !== 1) continue;
+      const dx = x - meanX;
+      mu20 += dx * dx;
+      mu02 += dy * dy;
+      mu11 += dx * dy;
+    }
+  }
+  mu20 /= area;
+  mu02 /= area;
+  mu11 /= area;
+
+  const majorAngleRad = 0.5 * Math.atan2(2 * mu11, mu20 - mu02);
+  let ux = Math.cos(majorAngleRad);
+  let uy = Math.sin(majorAngleRad);
+  if (uy > 0) {
+    ux = -ux;
+    uy = -uy;
+  }
+  const eigenDiff = Math.sqrt((mu20 - mu02) * (mu20 - mu02) + 4 * mu11 * mu11);
+  const lambda1 = (mu20 + mu02 + eigenDiff) * 0.5;
+  const lambda2 = Math.max(1, (mu20 + mu02 - eigenDiff) * 0.5);
+  let fingerAxisDeg = (Math.atan2(ux, -uy) * 180) / Math.PI;
+  if (lambda1 / lambda2 < 1.15) {
+    fingerAxisDeg = Math.max(-25, Math.min(25, fingerAxisDeg * 0.4));
+    const clampedRad = (fingerAxisDeg * Math.PI) / 180;
+    ux = Math.sin(clampedRad);
+    uy = -Math.cos(clampedRad);
+  }
+  const vx = -uy;
+  const vy = ux;
+
+  let sMin = Infinity;
+  let sMax = -Infinity;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const dy = y - meanY;
+    for (let x = 0; x < width; x++) {
+      if (fingerInterior[row + x] !== 1) continue;
+      const dx = x - meanX;
+      const s = dx * ux + dy * uy;
+      if (s < sMin) sMin = s;
+      if (s > sMax) sMax = s;
+    }
+  }
+  const fingerLengthPx = Math.max(1, sMax - sMin);
+
+  // Measure finger width W across perpendicular slices in the upper third below apex
+  const numBins = 24;
+  const binTMin = new Float32Array(numBins).fill(Infinity);
+  const binTMax = new Float32Array(numBins).fill(-Infinity);
+  const binCount = new Uint32Array(numBins);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const dy = y - meanY;
+    for (let x = 0; x < width; x++) {
+      if (fingerInterior[row + x] !== 1) continue;
+      const dx = x - meanX;
+      const s = dx * ux + dy * uy;
+      const t = dx * vx + dy * vy;
+      const bin = Math.min(numBins - 1, Math.max(0, Math.floor(((sMax - s) / fingerLengthPx) * numBins)));
+      if (t < binTMin[bin]) binTMin[bin] = t;
+      if (t > binTMax[bin]) binTMax[bin] = t;
+      binCount[bin]++;
+    }
+  }
+
+  const upperWidths: number[] = [];
+  for (let b = 2; b <= Math.min(numBins - 1, 11); b++) {
+    if (binCount[b] >= 6 && binTMax[b] > binTMin[b]) {
+      upperWidths.push(binTMax[b] - binTMin[b] + 1);
+    }
+  }
+  if (upperWidths.length === 0) {
+    for (let b = 0; b < numBins; b++) {
+      if (binCount[b] >= 6 && binTMax[b] > binTMin[b]) {
+        upperWidths.push(binTMax[b] - binTMin[b] + 1);
       }
     }
-    if (insideCount >= Math.max(12, Math.floor(width * 0.08)) && maxX > minX) {
-      rowSpans.push(maxX - minX + 1);
+  }
+  upperWidths.sort((a, b) => a - b);
+  const fingerWidthPx =
+    upperWidths.length > 0
+      ? upperWidths[Math.floor(upperWidths.length * 0.55)]
+      : Math.round(minDim * 0.45);
+
+  // A genuine fingertip pad spans at least 18% of the frame's smaller dimension;
+  // narrow isolated strips (e.g. a single crease on a full-frame macro crop) are NOT a finger silhouette.
+  if (fingerWidthPx < minDim * 0.18) {
+    return null;
+  }
+
+  // 8. Upper fingertip pad restriction (Paket 1.2):
+  //    Cap downward extent strictly to ~1.32 * W below top apex so the middle phalanx / lower finger stem
+  //    is excluded from auto fingertip mask, ridge output, and Prüf-Bereiche!
+  const maxPadLengthPx = fingerWidthPx * 1.32;
+  const trimLowerPhalanx = !hasExplicitMask && fingerLengthPx > fingerWidthPx * 1.42;
+  const padCutoffS = sMax - maxPadLengthPx;
+  const padFadeBandPx = Math.max(8, Math.round(fingerWidthPx * 0.1));
+
+  const padInterior = new Uint8Array(total);
+  const padBottomWeight = new Float32Array(total);
+  let padArea = 0;
+  let padSumX = 0;
+  let padSumY = 0;
+  let padSMin = Infinity;
+  let padSMax = -Infinity;
+  let padTMin = Infinity;
+  let padTMax = -Infinity;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const dy = y - meanY;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      if (fingerInterior[idx] !== 1) continue;
+      const dx = x - meanX;
+      const s = dx * ux + dy * uy;
+      if (trimLowerPhalanx && s < padCutoffS) {
+        continue;
+      }
+      padInterior[idx] = 1;
+      if (trimLowerPhalanx && s < padCutoffS + padFadeBandPx) {
+        const u = Math.max(0, Math.min(1, (s - padCutoffS) / padFadeBandPx));
+        padBottomWeight[idx] = u * u * (3 - 2 * u);
+      } else {
+        padBottomWeight[idx] = 1;
+      }
+      padArea++;
+      padSumX += x;
+      padSumY += y;
+      const t = dx * vx + dy * vy;
+      if (s < padSMin) padSMin = s;
+      if (s > padSMax) padSMax = s;
+      if (t < padTMin) padTMin = t;
+      if (t > padTMax) padTMax = t;
     }
   }
 
-  // Estimate finger width from median horizontal skin span across rows containing the finger
-  rowSpans.sort((a, b) => a - b);
-  const medianFingerWidth =
-    rowSpans.length > 0
-      ? rowSpans[Math.floor(rowSpans.length * 0.5)]
-      : Math.round(Math.min(width, height) * 0.45);
+  const effectivePad = padArea >= 80 ? padInterior : fingerInterior;
 
-  // Erode inward by ~3.5% of finger width (clamped to 2-4% range, at least 6px to clear high-pass + Gabor radius)
+  // Build oriented fingertip pad ellipse directly from the upper pad (never slides into middle phalanx)
+  const padCx = padArea >= 80 ? padSumX / padArea / width : meanX / width;
+  const padCy = padArea >= 80 ? padSumY / padArea / height : meanY / height;
+  const padSpanS = padArea >= 80 ? Math.max(12, padSMax - padSMin) : fingerLengthPx;
+  const padSpanT = padArea >= 80 ? Math.max(12, padTMax - padTMin) : fingerWidthPx;
+  const clampedTiltDeg = Math.max(-42, Math.min(42, fingerAxisDeg));
+  const padEllipse = normalizeFingertipMask({
+    cx: padCx,
+    cy: padCy,
+    rx: Math.max(0.12, Math.min(0.46, (padSpanT * 0.50) / width)),
+    ry: Math.max(0.14, Math.min(0.47, (padSpanS * 0.50) / height)),
+    angleDeg: clampedTiltDeg,
+  });
+
+  // 9. Strict outer contour erosion (Paket 1.3):
+  //    Erode valid silhouette inward by 4.5% of finger width (min 6 px at small sizes, 10 px at >=768 px)
+  //    so bright-skin/dark-background OR skin/wood rims NEVER produce black contour lines.
+  const minErode = Math.max(6, Math.min(10, Math.round(minDim * 0.013)));
   const erodeRadiusPx = Math.max(
-    6,
-    Math.min(30, Math.round(medianFingerWidth * 0.036)),
+    minErode,
+    Math.min(36, Math.round(fingerWidthPx * 0.045)),
   );
 
-  const erodedInterior = erodeBinaryMask(fingerInterior, width, height, erodeRadiusPx);
-
-  // Verify erosion left a usable interior core (fallback to smaller radius on ultra-narrow fingers)
+  const erodedFull = erodeBinaryMask(fingerInterior, width, height, erodeRadiusPx);
   let surviving = 0;
   for (let i = 0; i < total; i++) {
-    if (erodedInterior[i] === 1) surviving++;
+    if (erodedFull[i] === 1 && effectivePad[i] === 1) surviving++;
   }
-  const finalEroded =
-    surviving >= Math.max(64, Math.floor(warmSkinCount * 0.2))
-      ? erodedInterior
-      : erodeBinaryMask(fingerInterior, width, height, Math.max(3, Math.floor(erodeRadiusPx * 0.5)));
+  const erodedBase =
+    surviving >= Math.max(64, Math.floor(padArea * 0.22))
+      ? erodedFull
+      : erodeBinaryMask(fingerInterior, width, height, Math.max(4, Math.floor(erodeRadiusPx * 0.55)));
 
-  // Soft 3px feather ONLY inward inside finalEroded; strictly 0 everywhere finalEroded === 0
+  const finalEroded = new Uint8Array(total);
   const erodedFloat = new Float32Array(total);
   for (let i = 0; i < total; i++) {
-    erodedFloat[i] = finalEroded[i];
+    const inside = erodedBase[i] === 1 && effectivePad[i] === 1 ? 1 : 0;
+    finalEroded[i] = inside;
+    erodedFloat[i] = inside;
   }
-  const blurredEroded = boxBlurFloat(erodedFloat, width, height, 3);
+
+  // Soft 6-8px inward feather strictly inside finalEroded (0 everywhere finalEroded === 0)
+  const featherRadius = Math.max(4, Math.min(8, Math.round(minDim * 0.011)));
+  const blurredEroded = boxBlurFloat(erodedFloat, width, height, featherRadius);
   const erodedSoftWeight = new Float32Array(total);
   for (let i = 0; i < total; i++) {
-    erodedSoftWeight[i] = finalEroded[i] === 1 ? blurredEroded[i] : 0;
+    if (finalEroded[i] !== 1) {
+      erodedSoftWeight[i] = 0;
+      continue;
+    }
+    const ramp = Math.max(0, Math.min(1, (blurredEroded[i] - 0.45) / 0.55));
+    const smooth = ramp * ramp * (3 - 2 * ramp);
+    const botW = padArea >= 80 ? padBottomWeight[i] : 1;
+    erodedSoftWeight[i] = smooth * botW;
+  }
+
+  // Clean smooth fingertip pad silhouette for Prüf-Bereiche overlay & metrics (zero background blocks)
+  const padFloat = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    padFloat[i] = effectivePad[i] === 1 ? (padArea >= 80 ? padBottomWeight[i] : 1) : 0;
+  }
+  const blurredPad = boxBlurFloat(padFloat, width, height, Math.max(2, Math.min(5, Math.round(minDim * 0.006))));
+  const silhouetteMask = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    silhouetteMask[i] = effectivePad[i] === 1 ? Math.max(0, Math.min(1, blurredPad[i])) : 0;
   }
 
   return {
     fingerInterior,
     erodedInterior: finalEroded,
     erodedSoftWeight,
+    silhouetteMask,
+    padEllipse,
+    fingerWidthPx,
+    fingerAxisDeg: clampedTiltDeg,
     erodeRadiusPx,
   };
 }
 
 /**
- * Estimates the fingertip pad ellipse automatically from the real photograph using
- * block-wise ridge coherence, ridge periodicity, skin chroma, and center-prior.
- * Works for both real finger photos (masking out tables, papers, monitors) and ink prints.
+ * Estimates the fingertip pad ellipse automatically from the real photograph.
+ * When texture/focus fingertip segmentation succeeded, directly returns the upper fingertip pad
+ * ellipse (excluding lower/middle phalanx and background tables/pens). Falls back to block-wise
+ * ridge coherence for inkpad cards and full-frame macro crops.
  */
 function estimateAutoFingertipMask(params: {
   rgba: Uint8ClampedArray;
@@ -755,6 +1236,7 @@ function estimateAutoFingertipMask(params: {
   blockCoherence: Float32Array;
   blockRidgeEnergy: Float32Array;
   inkpadMode?: boolean;
+  fingerContour?: FingerContourSegmentation | null;
 }): FingertipMask {
   const {
     rgba,
@@ -766,28 +1248,14 @@ function estimateAutoFingertipMask(params: {
     blockCoherence,
     blockRidgeEnergy,
     inkpadMode = false,
+    fingerContour = null,
   } = params;
 
-  // Measure whether the center of the image is a skin-tone finger photo or a neutral ink-on-paper print
-  let centerSkinSum = 0;
-  let centerSampleCount = 0;
-  if (!inkpadMode) {
-    const cX0 = Math.floor(width * 0.35);
-    const cX1 = Math.floor(width * 0.65);
-    const cY0 = Math.floor(height * 0.3);
-    const cY1 = Math.floor(height * 0.7);
-    for (let y = cY0; y < cY1; y += 3) {
-      for (let x = cX0; x < cX1; x += 3) {
-        const p = (y * width + x) * 4;
-        centerSkinSum += computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
-        centerSampleCount++;
-      }
-    }
+  if (!inkpadMode && fingerContour) {
+    return fingerContour.padEllipse;
   }
-  const isSkinPhoto =
-    !inkpadMode && centerSampleCount > 0 && centerSkinSum / centerSampleCount > 0.35;
 
-  // Compute block weights combining coherent ridge structure + skin match (if skin photo) + gentle center prior
+  // Fallback for inkpad scans and full-frame close-up ridge crops
   const weights = new Float32Array(gridCols * gridRows);
   let maxEnergy = 0;
   for (let i = 0; i < blockRidgeEnergy.length; i++) {
@@ -808,17 +1276,14 @@ function estimateAutoFingertipMask(params: {
       const eng = blockRidgeEnergy[gi];
       if (coh < 0.24 || eng < energyFloor) continue;
 
-      // Soft center prior avoids corners/background clutter dominating the centroid
       const r2 = nx * nx + ny * ny;
       const centerPrior = Math.exp(-r2 * 1.15);
 
       let skinWeight = 1.0;
-      if (isSkinPhoto) {
+      if (!inkpadMode) {
         const p = (py * width + px) * 4;
         const skin = computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
-        // Strongly suppress non-skin background (wooden table, white paper, dark monitor)
-        if (skin < 0.2) continue;
-        skinWeight = 0.3 + 0.7 * skin;
+        skinWeight = 0.72 + 0.28 * skin;
       }
 
       const w = coh * Math.min(1.5, Math.sqrt(eng / Math.max(0.1, maxEnergy))) * centerPrior * skinWeight;
@@ -831,7 +1296,6 @@ function estimateAutoFingertipMask(params: {
     return normalizeFingertipMask(null);
   }
 
-  // Weighted centroid & covariance for oriented fingertip ellipse
   let meanX = 0;
   let meanY = 0;
   for (let gy = 0; gy < gridRows; gy++) {
@@ -865,7 +1329,6 @@ function estimateAutoFingertipMask(params: {
   covYY /= totalWeight;
   covXY /= totalWeight;
 
-  // Eigen-decomposition of 2x2 covariance (in normalized coords adjusted for aspect ratio)
   const aspect = width / Math.max(1, height);
   const aXX = covXX * aspect * aspect;
   const aYY = covYY;
@@ -876,18 +1339,14 @@ function estimateAutoFingertipMask(params: {
   const lambda1 = Math.max(0.002, (trace + detTerm) * 0.5);
   const lambda2 = Math.max(0.002, (trace - detTerm) * 0.5);
 
-  // Principal axis angle of the major axis relative to vertical
-  let majorAngleRad = 0.5 * Math.atan2(2 * aXY, aXX - aYY);
-  // Convert to clockwise tilt from vertical (0° = upright finger)
+  const majorAngleRad = 0.5 * Math.atan2(2 * aXY, aXX - aYY);
   let tiltDeg = ((majorAngleRad * 180) / Math.PI) - 90;
   while (tiltDeg > 90) tiltDeg -= 180;
   while (tiltDeg < -90) tiltDeg += 180;
   if (Math.abs(tiltDeg) > 40) {
-    // Keep upright if fingerprint cluster is roughly circular
     tiltDeg = Math.max(-35, Math.min(35, tiltDeg * 0.5));
   }
 
-  // 2.05 * sigma covers ~92% of the fingertip pad cleanly without spilling onto background
   const ry = Math.sqrt(lambda1) * 2.05;
   const rx = (Math.sqrt(lambda2) * 2.05) / aspect;
 
@@ -1320,8 +1779,8 @@ function computeForensicRidgeFieldInternal(params: {
 
   // 1b. Channel-aware specular highlight clipping mask:
   // - In inkpadMode: clean white paper (#FFFFFF) is NOT specular glare!
-  // - In skinMode: flag only true neutral white glare (minRGB >= 240) OR saturation of the
-  //   selected ridge channel itself, NEVER red-only saturation on flushed elderly skin.
+  // - In skinMode: flag only true blown-out white glare (minRGB >= 247 or channel saturation >= 250),
+  //   NEVER discarding bright well-lit fingertips (Y ~ 242..246) that still carry real papillary ridges!
   const clippedMask = new Uint8Array(total);
   if (!inkpadMode) {
     for (let i = 0; i < total; i++) {
@@ -1332,21 +1791,21 @@ function computeForensicRidgeFieldInternal(params: {
       const minC = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
       const chanClipped =
         selectedChannel === 'green'
-          ? g >= 248
+          ? g >= 250
           : selectedChannel === 'blue'
-            ? b >= 248
-            : g >= 248 && b >= 248;
-      if (minC >= 240 || chanClipped) {
+            ? b >= 250
+            : g >= 250 && b >= 250;
+      if (minC >= 247 || chanClipped) {
         clippedMask[i] = 1;
       }
     }
   }
 
-  // 1c. Early finger silhouette detection & inward morphological erosion (skin photos only):
-  //     Masks out exterior background BEFORE localMean/highPass so bright-skin-on-black-background
-  //     step edges NEVER ring into the ridge field or produce black double/triple finger outlines.
+  // 1c. Early texture/focus-based fingertip silhouette detection, upper-pad cropping & 4.5% inward erosion:
+  //     Masks out warm brown wood, furniture, pens, middle phalanx, and dark backgrounds BEFORE
+  //     localMean/highPass so curved finger outer contours NEVER ring into black outline strokes.
   const fingerContour = !inkpadMode
-    ? computeErodedFingerContourMask(rgba, width, height)
+    ? computeErodedFingerContourMask(rgba, width, height, signal, Boolean(explicitMask))
     : null;
 
   // 2. Local illumination flattening & local contrast normalization
@@ -1429,7 +1888,7 @@ function computeForensicRidgeFieldInternal(params: {
     gridRows,
   );
 
-  // 4. Determine effective fingertip pad mask (Gemini Vision mask OR automatic coherence detector)
+  // 4. Determine effective fingertip pad mask (Gemini Vision mask OR upper fingertip pad detector)
   const mask = explicitMask
     ? normalizeFingertipMask(explicitMask)
     : estimateAutoFingertipMask({
@@ -1442,6 +1901,7 @@ function computeForensicRidgeFieldInternal(params: {
         blockCoherence: rawTensor.smoothCoh,
         blockRidgeEnergy: rawTensor.blockRidgeEnergy,
         inkpadMode,
+        fingerContour,
       });
 
   // 4b. Preliminary ridge period estimate (bounded maxLag so wide parallel creases cannot inflate λ)
@@ -1772,8 +2232,9 @@ function computeForensicRidgeFieldInternal(params: {
       const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
       const gi = gy * gridCols + gx;
       const isClipped = clippedMask[idx] === 1;
+      const inSilhouette = !fingerContour || fingerContour.silhouetteMask[idx] >= 0.35;
 
-      if (dist2 <= 1.0 && isClipped) {
+      if (dist2 <= 1.0 && inSilhouette && isClipped) {
         maskPixels++;
         clippedMaskPixels++;
         blockMaskPx[gi]++;
@@ -1784,7 +2245,7 @@ function computeForensicRidgeFieldInternal(params: {
         continue;
       }
 
-      // Hard-zero response & confidence on exterior background and eroded finger silhouette rim
+      // Hard-zero response & confidence on exterior background, middle phalanx, and eroded finger silhouette rim
       if (fingerContour && fingerContour.erodedInterior[idx] === 0) {
         confidence[idx] = 0;
         response[idx] = 0;
@@ -1849,7 +2310,7 @@ function computeForensicRidgeFieldInternal(params: {
 
       confidence[idx] = confVal;
 
-      if (dist2 <= 1.0) {
+      if (dist2 <= 1.0 && inSilhouette) {
         maskPixels++;
         blockMaskPx[gi]++;
         if (isCreasePixel) {
@@ -1961,6 +2422,13 @@ function computeForensicRidgeFieldInternal(params: {
     ridgeWavelengthPx: roundedWavelength,
     ridgeCoverage,
     diagnostics,
+    ...(fingerContour
+      ? {
+          silhouetteMask: fingerContour.silhouetteMask,
+          fingerWidthPx: fingerContour.fingerWidthPx,
+          fingerAxisDeg: fingerContour.fingerAxisDeg,
+        }
+      : {}),
   };
 
   return {
@@ -2069,6 +2537,9 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
   selectedChannel: ResolvedRidgeChannel;
   fallbackWavelengthPx: number;
   inkpadMode?: boolean;
+  silhouetteMask?: Float32Array;
+  fingerWidthPx?: number;
+  fingerAxisDeg?: number;
 }): CachedRidgeField {
   const {
     fusedNorm,
@@ -2083,6 +2554,9 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
     selectedChannel,
     fallbackWavelengthPx,
     inkpadMode = false,
+    silhouetteMask,
+    fingerWidthPx,
+    fingerAxisDeg,
   } = params;
 
   const total = width * height;
@@ -2165,13 +2639,20 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
       if (dist2 > 1.14) continue;
 
       const idx = rowOffset + x;
+      const silWeight = silhouetteMask ? silhouetteMask[idx] : 1.0;
+      if (silWeight <= 0.04) {
+        response[idx] = 0;
+        confidence[idx] = 0;
+        continue;
+      }
+      const inSilhouette = dist2 <= 1.0 && silWeight > 0.25;
       const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
       const gi = gy * gridCols + gx;
 
       if (residualUnreadableMask[idx] === 1) {
         response[idx] = 0;
         confidence[idx] = 0;
-        if (dist2 <= 1.0) {
+        if (inSilhouette) {
           maskPixels++;
           clippedMaskPixels++;
           blockMaskPx[gi]++;
@@ -2197,17 +2678,17 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
         }
       }
 
-      response[idx] = sum * 0.94 + fusedNorm[idx] * 0.06;
+      response[idx] = (sum * 0.94 + fusedNorm[idx] * 0.06) * silWeight;
 
       // Strictly preserve pre-Gabor fused confidence (never inflated by Gabor output!)
       const isCreasePixel = fusedCreaseMask[idx] > 0.35;
-      let confVal = Math.max(0, Math.min(1, fusedPreGaborConfidence[idx]));
+      let confVal = Math.max(0, Math.min(1, fusedPreGaborConfidence[idx])) * silWeight;
       if (isCreasePixel) {
         confVal = Math.min(confVal, READABLE_CONFIDENCE_THRESHOLD - 0.06);
       }
       confidence[idx] = confVal;
 
-      if (dist2 <= 1.0) {
+      if (inSilhouette) {
         maskPixels++;
         blockMaskPx[gi]++;
         if (isCreasePixel) {
@@ -2316,17 +2797,22 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
     ridgeWavelengthPx,
     ridgeCoverage,
     diagnostics,
+    silhouetteMask,
+    fingerWidthPx,
+    fingerAxisDeg,
   };
 }
 
 /**
  * Renders a 1:1 RGBA authenticity confidence overlay aligned with the photo:
+ * - Strictly clipped to the detected fingertip pad silhouette with smooth feathered edges
+ *   (zero green/red blocks on wooden tables, pens, or background!)
  * - Emerald Green: verified coherent papillary ridges
  * - Warm Amber: borderline or deep-crease damped zones (aging creases are NEVER green)
  * - Crimson Red: blown-out specular glare or empty unreadable skin (no real ridge data)
  */
 export function renderConfidenceOverlayRgba(field: CachedRidgeField): Uint8ClampedArray {
-  const { width, height, confidence, clippedMask, creaseMask, mask } = field;
+  const { width, height, confidence, clippedMask, creaseMask, mask, silhouetteMask } = field;
   const out = new Uint8ClampedArray(width * height * 4);
   const rad = (mask.angleDeg * Math.PI) / 180;
   const cosA = Math.cos(rad);
@@ -2339,9 +2825,20 @@ export function renderConfidenceOverlayRgba(field: CachedRidgeField): Uint8Clamp
       const nx = x / width - mask.cx;
       const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
       const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
-      if (rxLoc * rxLoc + ryLoc * ryLoc > 1.0) continue;
+      const dist2 = rxLoc * rxLoc + ryLoc * ryLoc;
+      if (dist2 > 1.0) continue;
 
       const idx = row + x;
+      const silWeight = silhouetteMask ? silhouetteMask[idx] : 1.0;
+      if (silWeight <= 0.04) continue;
+
+      // Smooth outer ellipse feather (0.90..1.00) combined with fingertip silhouette weight
+      const dist = Math.sqrt(dist2);
+      const ellipseFeather =
+        dist <= 0.9 ? 1.0 : Math.max(0, Math.min(1, (1.0 - dist) / 0.1));
+      const smoothEdge = silWeight * ellipseFeather;
+      if (smoothEdge <= 0.04) continue;
+
       const p = idx * 4;
       const conf = confidence[idx];
       const clipped = clippedMask[idx] === 1;
@@ -2352,19 +2849,19 @@ export function renderConfidenceOverlayRgba(field: CachedRidgeField): Uint8Clamp
         out[p] = 220;
         out[p + 1] = 38;
         out[p + 2] = 38;
-        out[p + 3] = clipped ? 160 : 120;
+        out[p + 3] = Math.round((clipped ? 160 : 120) * smoothEdge);
       } else if (crease > 0.35 || conf < READABLE_CONFIDENCE_THRESHOLD) {
         // Amber: deep/parallel aging crease damped or weak contrast zone
         out[p] = 217;
         out[p + 1] = 119;
         out[p + 2] = 6;
-        out[p + 3] = 115;
+        out[p + 3] = Math.round(115 * smoothEdge);
       } else {
         // Emerald Green: verified coherent papillary ridges
         out[p] = 22;
         out[p + 1] = 163;
         out[p + 2] = 74;
-        out[p + 3] = 105;
+        out[p + 3] = Math.round(105 * smoothEdge);
       }
     }
   }

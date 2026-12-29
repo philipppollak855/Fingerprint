@@ -349,3 +349,133 @@ test('6. Single-frame fallback: 1 input frame returns clean anchor result withou
   assert.equal(res.readableGainPercent, 0);
   assert.ok(res.fusedReadablePercent >= 70);
 });
+
+test('7. Paket 4: geometric pre-alignment fuses frames with 30° rotation and 1.5x scale difference', () => {
+  const geoW = 240;
+  const geoH = 300;
+  const makeScaledRotatedFinger = (opts: {
+    scale: number;
+    rotDeg: number;
+    glareSide?: 'left' | 'right';
+  }): Uint8ClampedArray => {
+    const rgba = new Uint8ClampedArray(geoW * geoH * 4);
+    const cx = geoW * 0.5;
+    const cy = geoH * 0.5;
+    const rad = (opts.rotDeg * Math.PI) / 180;
+    const cosR = Math.cos(rad);
+    const sinR = Math.sin(rad);
+
+    for (let y = 0; y < geoH; y++) {
+      for (let x = 0; x < geoW; x++) {
+        // Screen pixel (x,y) -> canonical upright fingertip coordinates (fx, fy)
+        const dx = (x - cx) / opts.scale;
+        const dy = (y - cy) / opts.scale;
+        const fx = cx + dx * cosR + dy * sinR;
+        const fy = cy - dx * sinR + dy * cosR;
+
+        const nx = (fx - cx) / (geoW * 0.27);
+        const ny = (fy - cy) / (geoH * 0.34);
+        const p = (y * geoW + x) * 4;
+
+        if (nx * nx + ny * ny > 1.0) {
+          rgba[p] = 28;
+          rgba[p + 1] = 28;
+          rgba[p + 2] = 32;
+          rgba[p + 3] = 255;
+          continue;
+        }
+
+        const r = Math.hypot((fx - (cx - 5)) * 1.05, (fy - (cy + 6)) * 0.92);
+        const swirl = Math.atan2(fy - (cy + 6), fx - (cx - 5)) * 0.55;
+        const warp = Math.sin(fx * 0.032) * 1.4 + Math.cos(fy * 0.026) * 1.2;
+        const wave = Math.sin(((r + warp) / 7.0) * Math.PI * 2 + swirl);
+
+        const inLeftGlare = opts.glareSide === 'left' && nx >= -0.82 && nx <= -0.15 && Math.abs(ny) < 0.72;
+        const inRightGlare = opts.glareSide === 'right' && nx >= 0.15 && nx <= 0.82 && Math.abs(ny) < 0.72;
+
+        if (inLeftGlare || inRightGlare) {
+          rgba[p] = 254;
+          rgba[p + 1] = 254;
+          rgba[p + 2] = 254;
+        } else {
+          rgba[p] = Math.max(40, Math.min(235, Math.round(190 - wave * 14)));
+          rgba[p + 1] = Math.max(40, Math.min(235, Math.round(142 - wave * 24)));
+          rgba[p + 2] = Math.max(40, Math.min(235, Math.round(124 - wave * 22)));
+        }
+        rgba[p + 3] = 255;
+      }
+    }
+    return rgba;
+  };
+
+  // Frame 1: scale 0.76, upright (0°), left glare; Frame 2: scale 1.14 (1.5x larger!), rotated +30°, right glare
+  const f1: FusionInputFrame = {
+    photoId: 'p-geo-1',
+    rgba: makeScaledRotatedFinger({ scale: 0.76, rotDeg: 0, glareSide: 'left' }),
+    width: geoW,
+    height: geoH,
+    seriesRole: 'base',
+    seriesIndex: 0,
+    angleDeltaDeg: 0,
+  };
+  const f2: FusionInputFrame = {
+    photoId: 'p-geo-2',
+    rgba: makeScaledRotatedFinger({ scale: 1.14, rotDeg: 30, glareSide: 'right' }),
+    width: geoW,
+    height: geoH,
+    seriesRole: 'tilt_right',
+    seriesIndex: 1,
+    angleDeltaDeg: 14,
+  };
+
+  const fused = fuseFingerprintSeries([f1, f2], {
+    suppressCreases: false,
+  });
+
+  const moving = fused.members.find((m) => m.status !== 'anchor');
+  assert.equal(
+    moving?.status,
+    'aligned',
+    `Expected 30° rotated + 1.5x scaled frame to align via geometric pre-alignment seed, got ${JSON.stringify(moving)}`,
+  );
+  assert.equal(fused.fusionFallbackUsed, false);
+  assert.ok(fused.fusedAdditionalCount >= 1);
+  assert.ok(
+    fused.fusedReadablePercent >= fused.bestSingleReadablePercent,
+    `Expected non-degraded readability (${fused.fusedReadablePercent}% >= ${fused.bestSingleReadablePercent}%)`,
+  );
+});
+
+test('8. Paket 4: hard non-degradation guarantee falls back 1:1 to best single shot when no extra view aligns (readableGainPercent === 0, never negative)', () => {
+  const baseFrame: FusionInputFrame = {
+    photoId: 'p-best',
+    rgba: generateSyntheticFingerRgba({
+      glareRect: { x0: 45, x1: 68, y0: 65, y1: 145 },
+    }),
+    width: W,
+    height: H,
+    seriesRole: 'base',
+    seriesIndex: 0,
+  };
+
+  const incompatibleFrame: FusionInputFrame = {
+    photoId: 'p-bad',
+    rgba: generateSyntheticFingerRgba({ differentPattern: true }),
+    width: W,
+    height: H,
+    seriesRole: 'tilt_left',
+    seriesIndex: 1,
+  };
+
+  const fused = fuseFingerprintSeries([baseFrame, incompatibleFrame], {
+    explicitMask: FIXED_MASK,
+    suppressCreases: false,
+  });
+
+  assert.equal(fused.fusionFallbackUsed, true);
+  assert.equal(fused.fusedAdditionalCount, 0);
+  assert.equal(fused.readableGainPercent, 0);
+  assert.equal(fused.fusedReadablePercent, fused.bestSingleReadablePercent);
+  assert.equal(fused.field.diagnostics.readablePercent, fused.bestSingleReadablePercent);
+});
+
