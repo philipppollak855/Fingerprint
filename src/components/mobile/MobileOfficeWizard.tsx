@@ -1789,7 +1789,13 @@ export function MobileOfficeWizard({
                             <Flashlight className="h-2.5 w-2.5 text-[#8A6D3B]" aria-hidden="true" />
                           )}
                           <span>{getSeriesRoleLabel(m.seriesRole)}</span>
-                          {m.status === 'excluded_alignment' && <span>· trotzdem nutzen</span>}
+                          {m.status === 'excluded_alignment' && (
+                            <span>
+                              {activeSeriesMembers.some((x) => x.id === m.photoId && x.forcedIntoFusion)
+                                ? '· passt nicht'
+                                : '· trotzdem nutzen'}
+                            </span>
+                          )}
                         </button>
                       );
                     })}

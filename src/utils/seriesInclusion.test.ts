@@ -12,3 +12,10 @@ test('chip cycle: rejected -> forced -> manually off -> automatic', () => {
     forcedIntoFusion: false,
   });
 });
+
+test('a forced frame that stays rejected can still be switched off', () => {
+  assert.deepEqual(nextSeriesInclusion({ forcedIntoFusion: true }, 'excluded_alignment'), {
+    excludedFromFusion: true,
+    forcedIntoFusion: false,
+  });
+});

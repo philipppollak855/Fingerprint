@@ -87,6 +87,8 @@ export interface CachedRidgeField {
   diagnostics: ForensicDiagnostics;
   /** Smooth [0..1] detected fingertip pad silhouette mask (strictly 0 on background/table/middle phalanx) */
   silhouetteMask?: Float32Array;
+  /** 1 = pixel counts towards the readability percentages */
+  countedMask?: Uint8Array;
   /** Detected median upper-third finger width in pixels (used for multi-view scale pre-alignment) */
   fingerWidthPx?: number;
   /** Detected longitudinal finger axis angle in degrees clockwise from upright (used for multi-view rotation pre-alignment) */
@@ -2202,6 +2204,7 @@ function computeForensicRidgeFieldInternal(params: {
   let clippedMaskPixels = 0;
   let creaseMaskPixels = 0;
   let readableMaskPixels = 0;
+  const countedMask = new Uint8Array(total);
 
   // Track per-block readable, crease & clipped counters inside mask for connected-core BFS
   const blockMaskPx = new Uint32Array(gridTotal);
@@ -2235,6 +2238,7 @@ function computeForensicRidgeFieldInternal(params: {
       const inSilhouette = !fingerContour || fingerContour.silhouetteMask[idx] >= 0.35;
 
       if (dist2 <= 1.0 && inSilhouette && isClipped) {
+        countedMask[idx] = 1;
         maskPixels++;
         clippedMaskPixels++;
         blockMaskPx[gi]++;
@@ -2311,6 +2315,7 @@ function computeForensicRidgeFieldInternal(params: {
       confidence[idx] = confVal;
 
       if (dist2 <= 1.0 && inSilhouette) {
+        countedMask[idx] = 1;
         maskPixels++;
         blockMaskPx[gi]++;
         if (isCreasePixel) {
@@ -2425,6 +2430,7 @@ function computeForensicRidgeFieldInternal(params: {
     ...(fingerContour
       ? {
           silhouetteMask: fingerContour.silhouetteMask,
+          countedMask,
           fingerWidthPx: fingerContour.fingerWidthPx,
           fingerAxisDeg: fingerContour.fingerAxisDeg,
         }
@@ -2538,6 +2544,8 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
   fallbackWavelengthPx: number;
   inkpadMode?: boolean;
   silhouetteMask?: Float32Array;
+  /** Pixels the single-frame diagnostics counted; keeps fused percentages comparable */
+  countedMask?: Uint8Array;
   fingerWidthPx?: number;
   fingerAxisDeg?: number;
 }): CachedRidgeField {
@@ -2555,6 +2563,7 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
     fallbackWavelengthPx,
     inkpadMode = false,
     silhouetteMask,
+    countedMask,
     fingerWidthPx,
     fingerAxisDeg,
   } = params;
@@ -2648,6 +2657,11 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
       const inSilhouette = dist2 <= 1.0 && silWeight > 0.25;
       const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
       const gi = gy * gridCols + gx;
+
+      if (countedMask && countedMask[idx] === 0 && residualUnreadableMask[idx] === 1) {
+        clippedMask[idx] = 0;
+        continue;
+      }
 
       if (residualUnreadableMask[idx] === 1) {
         response[idx] = 0;
@@ -2798,6 +2812,7 @@ export function finalizeRidgeFieldFromFusedNorm(params: {
     ridgeCoverage,
     diagnostics,
     silhouetteMask,
+    countedMask,
     fingerWidthPx,
     fingerAxisDeg,
   };
