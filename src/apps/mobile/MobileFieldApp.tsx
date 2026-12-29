@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, CheckCircle2, Clock, FolderOpen, Loader2, LogIn } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Clock, FolderOpen, Loader2, LogIn, RefreshCw } from 'lucide-react';
 import type {
   FieldCapture,
   FieldCase,
@@ -40,6 +40,11 @@ import {
   resolveMobileBackAction,
   type MobileAppScreen,
 } from '../../field/androidBackLogic';
+import {
+  recoverStuckSyncingCases,
+  stripTransientSyncingForStorage,
+  withUploadTimeout,
+} from '../../utils/cloudUploadGuard';
 
 type AppScreen = MobileAppScreen;
 
@@ -104,11 +109,13 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   const [pendingSeries, setPendingSeries] = useState<RawCapturedShot[] | null>(null);
 
   const [syncProgressMap, setSyncProgressMap] = useState<Record<string, number>>({});
+  const [syncDetailMap, setSyncDetailMap] = useState<Record<string, string>>({});
   const [syncNoticeMap, setSyncNoticeMap] = useState<Record<string, string>>({});
   const [exitBackHintVisible, setExitBackHintVisible] = useState(false);
 
   const lastRootBackTapRef = useRef<number>(0);
   const exitHintTimerRef = useRef<number | null>(null);
+  const syncInFlightRef = useRef<Set<string>>(new Set());
 
   const casesRef = useRef<FieldCase[]>(cases);
   const settingsRef = useRef<FieldSettings>(settings);
@@ -129,9 +136,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       ]);
 
       // Start with a clean empty vault on fresh installs (no demo/test entries)
-      const initialCases = storedCases ?? [];
-      if (!storedCases) {
-        await saveVaultCases(initialCases);
+      // and immediately recover any interrupted `syncStatus: 'syncing'` entries from prior sessions.
+      const initialCases = recoverStuckSyncingCases(storedCases ?? []);
+      if (!storedCases || initialCases !== storedCases) {
+        await saveVaultCases(stripTransientSyncingForStorage(initialCases));
       }
 
       if (!active) return;
@@ -146,10 +154,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     };
   }, []);
 
-  // Persist cases to IndexedDB whenever they change after hydration
+  // Persist cases to IndexedDB whenever they change after hydration (never persist transient 'syncing')
   useEffect(() => {
     if (!hydrated) return;
-    saveVaultCases(cases);
+    void saveVaultCases(stripTransientSyncingForStorage(cases));
   }, [cases, hydrated]);
 
   // Persist settings to IndexedDB whenever they change after hydration
@@ -259,6 +267,8 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   // Cloud-first production transfer runner (24/7 Firebase Cloud Sync without needing a running office PC)
   const runSyncForCase = useCallback(
     async (caseId: string, overrideUser?: User | null) => {
+      if (syncInFlightRef.current.has(caseId)) return;
+
       const target = casesRef.current.find((c) => c.caseId === caseId);
       if (!target || target.captures.length === 0) return;
 
@@ -288,10 +298,15 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         return;
       }
 
+      syncInFlightRef.current.add(caseId);
       setCases((prev) =>
         prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'syncing' } : c)),
       );
-      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 24 }));
+      setSyncProgressMap((prev) => ({ ...prev, [caseId]: 8 }));
+      setSyncDetailMap((prev) => ({
+        ...prev,
+        [caseId]: 'Verbindung zur Cloud wird hergestellt…',
+      }));
       setSyncNoticeMap((prev) => {
         const next = { ...prev };
         delete next[caseId];
@@ -299,8 +314,23 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       });
 
       try {
-        setSyncProgressMap((prev) => ({ ...prev, [caseId]: 55 }));
-        const cloudRes = await uploadFieldCaseToCloud(target, cloudUser, teamSyncContextRef.current);
+        const totalTimeoutMs = Math.max(60000, target.captures.length * 30000 + 25000);
+        const cloudRes = await withUploadTimeout(
+          uploadFieldCaseToCloud(
+            target,
+            cloudUser,
+            teamSyncContextRef.current,
+            (percent, detail) => {
+              if (!syncInFlightRef.current.has(caseId)) return;
+              setSyncProgressMap((prev) => ({ ...prev, [caseId]: percent }));
+              if (detail) {
+                setSyncDetailMap((prev) => ({ ...prev, [caseId]: detail }));
+              }
+            },
+          ),
+          totalTimeoutMs,
+          'Gesamtübertragung',
+        );
         setSyncProgressMap((prev) => ({ ...prev, [caseId]: 100 }));
         const syncedAt = new Date().toISOString();
         setCases((prev) =>
@@ -317,6 +347,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         );
         setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
       } catch (err) {
+        console.warn('[CloudSync] Fall-Übertragung abgebrochen:', err);
         setCases((prev) =>
           prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
         );
@@ -325,7 +356,13 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           [caseId]: formatCloudSyncError(err),
         }));
       } finally {
+        syncInFlightRef.current.delete(caseId);
         setSyncProgressMap((prev) => {
+          const next = { ...prev };
+          delete next[caseId];
+          return next;
+        });
+        setSyncDetailMap((prev) => {
           const next = { ...prev };
           delete next[caseId];
           return next;
@@ -487,7 +524,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     );
     casesRef.current = nextCases;
     setCases(nextCases);
-    void saveVaultCases(nextCases);
+    void saveVaultCases(stripTransientSyncingForStorage(nextCases));
 
     navigateScreen('sent_confirmation');
     void runSyncForCase(saved.caseId);
@@ -746,7 +783,8 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
               </h1>
               <p className="text-sm leading-relaxed text-[#5F5C55]">
                 {activeCase.syncStatus === 'syncing'
-                  ? `Die Aufnahmen für ${formatSortedPersonName(activeCase)} werden gerade übertragen.`
+                  ? syncDetailMap[activeCase.caseId] ||
+                    `Die Aufnahmen für ${formatSortedPersonName(activeCase)} werden gerade übertragen.`
                   : syncNoticeMap[activeCase.caseId] ||
                     `Alle ${activeCase.captures.length} ${
                       activeCase.captures.length === 1 ? 'Abdruck' : 'Abdrücke'
@@ -786,6 +824,18 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
             </div>
 
             <div className="space-y-3 pt-1">
+              {activeCase.syncStatus === 'local_saved' && user && (
+                <button
+                  type="button"
+                  data-testid="retry-send-office-btn"
+                  onClick={() => void runSyncForCase(activeCase.caseId)}
+                  className="flex min-h-[56px] w-full items-center justify-center gap-2 rounded-2xl border border-[#4A6B5D] bg-[#EDF3F0] px-5 text-sm font-semibold text-[#233E33] transition-colors hover:bg-[#DFECE5]"
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  <span>Erneut ans Büro senden</span>
+                </button>
+              )}
+
               {activeCase.syncStatus === 'local_saved' && !user && (
                 <button
                   type="button"

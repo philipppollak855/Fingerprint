@@ -41,6 +41,10 @@ import {
   shouldUseCachedCloudPhotos,
   type CachedPhotoEntry,
 } from '../utils/teamCaseSyncLogic';
+import {
+  computePhotoUploadProgress,
+  withUploadTimeout,
+} from '../utils/cloudUploadGuard';
 
 export interface TeamSyncContext {
   teamId?: string;
@@ -78,6 +82,13 @@ export function formatCloudSyncError(err: unknown): string {
   if (lower.includes('quota') || lower.includes('resource-exhausted')) {
     return 'Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.';
   }
+  if (
+    lower.includes('timeout') ||
+    lower.includes('zeitüberschreitung') ||
+    lower.includes('deadline-exceeded')
+  ) {
+    return 'Übertragung hat zu lange gedauert (schwaches Netz oder blockierte Verbindung) – Fall ist sicher lokal gespeichert. Bitte erneut auf „Senden“ tippen.';
+  }
   if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
     return 'Keine stabile Internetverbindung zur Cloud – Fall bleibt sicher lokal gespeichert.';
   }
@@ -102,6 +113,17 @@ export async function compressDataUrlForCloud(
   }
 
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: string) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(decodeTimer);
+      resolve(result);
+    };
+    const decodeTimer = window.setTimeout(() => {
+      finish(dataUrl.slice(0, maxChars));
+    }, 10000);
+
     const img = new Image();
     img.onload = () => {
       const origW = img.naturalWidth || 900;
@@ -117,13 +139,13 @@ export async function compressDataUrlForCloud(
         canvas.height = h;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve(dataUrl.slice(0, maxChars));
+          finish(dataUrl.slice(0, maxChars));
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
         const encoded = canvas.toDataURL('image/jpeg', quality);
         if (encoded.length <= maxChars) {
-          resolve(encoded);
+          finish(encoded);
           return;
         }
         scale *= 0.8;
@@ -135,9 +157,10 @@ export async function compressDataUrlForCloud(
       fallbackCanvas.height = Math.max(240, Math.round((560 * origH) / Math.max(1, origW)));
       const fctx = fallbackCanvas.getContext('2d');
       fctx?.drawImage(img, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
-      resolve(fallbackCanvas.toDataURL('image/jpeg', 0.58));
+      const fallbackEncoded = fallbackCanvas.toDataURL('image/jpeg', 0.58);
+      finish(fallbackEncoded.length <= maxChars ? fallbackEncoded : fallbackEncoded.slice(0, maxChars));
     };
-    img.onerror = () => resolve(dataUrl.slice(0, maxChars));
+    img.onerror = () => finish(dataUrl.slice(0, maxChars));
     img.src = dataUrl;
   });
 }
@@ -294,7 +317,11 @@ async function resolveAuthoritativeTeamContext(
   let profileDisplayName = teamContext?.displayName;
 
   try {
-    const profileSnap = await getDoc(doc(db, 'userProfiles', user.uid));
+    const profileSnap = await withUploadTimeout(
+      getDoc(doc(db, 'userProfiles', user.uid)),
+      10000,
+      'Profilprüfung',
+    );
     if (profileSnap.exists()) {
       const data = profileSnap.data() as Record<string, unknown>;
       const rawTeamId = typeof data.teamId === 'string' ? data.teamId.trim() : '';
@@ -308,7 +335,11 @@ async function resolveAuthoritativeTeamContext(
         const cleanCandidate = sanitizeFirestoreId(rawTeamId, 'team');
         // Verify active team membership so we never fail firestore.rules `isTeamMember(incoming().teamId)`
         try {
-          const memberSnap = await getDoc(doc(db, 'teams', cleanCandidate, 'members', user.uid));
+          const memberSnap = await withUploadTimeout(
+            getDoc(doc(db, 'teams', cleanCandidate, 'members', user.uid)),
+            8000,
+            'Team-Prüfung',
+          );
           if (memberSnap.exists()) {
             profileTeamId = cleanCandidate;
           }
@@ -337,10 +368,13 @@ export async function uploadFieldCaseToCloud(
   fieldCase: FieldCase,
   user: User,
   teamContext?: TeamSyncContext,
+  onProgress?: (percent: number, detail?: string) => void,
 ): Promise<{ ok: boolean; caseId: string; uploadedPhotos: number; message: string }> {
   const caseDocId = sanitizeFirestoreId(fieldCase.caseId, 'case');
   const casePath = `cases/${caseDocId}`;
   const caseRef = doc(db, 'cases', caseDocId);
+
+  onProgress?.(10, 'Verbindung zur Cloud wird hergestellt…');
 
   const firstName = clampStr(
     fieldCase.title ? `${fieldCase.title} ${fieldCase.firstName}` : fieldCase.firstName,
@@ -352,9 +386,11 @@ export async function uploadFieldCaseToCloud(
   const resolvedTeam = await resolveAuthoritativeTeamContext(user, teamContext);
   const activeTeamId = resolvedTeam.teamId;
 
+  onProgress?.(16, 'Falldaten werden geprüft…');
+
   let existingCaseSnap;
   try {
-    existingCaseSnap = await getDoc(caseRef);
+    existingCaseSnap = await withUploadTimeout(getDoc(caseRef), 18000, 'Fall abrufen');
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, casePath);
   }
@@ -378,7 +414,7 @@ export async function uploadFieldCaseToCloud(
       createPayload.ownerName = clampStr(resolvedTeam.displayName || user.displayName || '', 80);
     }
     try {
-      await setDoc(caseRef, createPayload);
+      await withUploadTimeout(setDoc(caseRef, createPayload), 18000, 'Fall anlegen');
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, casePath);
     }
@@ -392,25 +428,35 @@ export async function uploadFieldCaseToCloud(
   ) {
     // Action 1: Attach an own case that was previously uploaded without teamId
     try {
-      await updateDoc(caseRef, {
-        teamId: activeTeamId,
-        updatedAt: serverTimestamp(),
-      });
+      await withUploadTimeout(
+        updateDoc(caseRef, {
+          teamId: activeTeamId,
+          updatedAt: serverTimestamp(),
+        }),
+        12000,
+        'Team-Zuordnung',
+      );
     } catch {
       // Non-fatal: continue uploading photos even if team attachment hits a transient error
     }
   }
 
+  onProgress?.(22, 'Aufnahmen werden vorbereitet…');
+
   // 2. Fetch existing photo IDs so we only create newly captured fingers (never overwrite processed office photos)
   const photosColPath = `${casePath}/photos`;
   const existingPhotoIds = new Set<string>();
   try {
-    const photosSnap = await getDocs(
-      query(
-        collection(db, 'cases', caseDocId, 'photos'),
-        where('caseId', '==', caseDocId),
-        limit(50),
+    const photosSnap = await withUploadTimeout(
+      getDocs(
+        query(
+          collection(db, 'cases', caseDocId, 'photos'),
+          where('caseId', '==', caseDocId),
+          limit(50),
+        ),
       ),
+      18000,
+      'Vorhandene Fotos prüfen',
     );
     photosSnap.forEach((d) => existingPhotoIds.add(d.id));
   } catch (error) {
@@ -423,13 +469,33 @@ export async function uploadFieldCaseToCloud(
       ? fieldCase.captures[0].captureGroupId.trim()
       : null;
 
+  const totalCaptures = fieldCase.captures.length;
   let uploadedPhotos = 0;
-  for (let i = 0; i < fieldCase.captures.length; i++) {
+  for (let i = 0; i < totalCaptures; i++) {
     const cap = fieldCase.captures[i];
     const photoDocId = sanitizeFirestoreId(cap.captureId, `photo-${i + 1}`);
-    if (existingPhotoIds.has(photoDocId)) continue;
+    if (existingPhotoIds.has(photoDocId)) {
+      onProgress?.(
+        computePhotoUploadProgress(i + 1, totalCaptures),
+        `Aufnahme ${i + 1} von ${totalCaptures} bereits vorhanden`,
+      );
+      continue;
+    }
 
-    const compressedDataUrl = await compressDataUrlForCloud(cap.originalDataUrl);
+    onProgress?.(
+      computePhotoUploadProgress(i, totalCaptures),
+      `Aufnahme ${i + 1} von ${totalCaptures} wird übertragen…`,
+    );
+
+    const sourceDataUrl =
+      cap.originalDataUrl && cap.originalDataUrl.length >= 20
+        ? cap.originalDataUrl
+        : cap.contrastPreviewDataUrl;
+    if (!sourceDataUrl || sourceDataUrl.length < 20) {
+      continue;
+    }
+
+    const compressedDataUrl = await compressDataUrlForCloud(sourceDataUrl);
     const photoPath = `${photosColPath}/${photoDocId}`;
     const photoRef = doc(db, 'cases', caseDocId, 'photos', photoDocId);
     const seriesFields = sanitizeSeriesCloudFields(cap);
@@ -438,26 +504,38 @@ export async function uploadFieldCaseToCloud(
       (uploadedPhotos === 0 ||
         (firstUploadGroupId !== null && seriesFields.captureGroupId === firstUploadGroupId));
 
+    const photoPayload = {
+      ownerId: user.uid,
+      caseId: caseDocId,
+      label: clampStr(cap.fingerLabel || `Fingerabdruck ${i + 1}`, 80),
+      capturedAt: clampStr(cap.capturedAt.slice(0, 10), 20) || capturedAt,
+      quality: mapQualityRating(cap.qualityScore),
+      selectedForProcessing: selectedInitial,
+      originalDataUrl: compressedDataUrl,
+      fineTune: sanitizeFineTune(DEFAULT_FINE_TUNE),
+      ...seriesFields,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
     try {
-      await setDoc(photoRef, {
-        ownerId: user.uid,
-        caseId: caseDocId,
-        label: clampStr(cap.fingerLabel || `Fingerabdruck ${i + 1}`, 80),
-        capturedAt: clampStr(cap.capturedAt.slice(0, 10), 20) || capturedAt,
-        quality: mapQualityRating(cap.qualityScore),
-        selectedForProcessing: selectedInitial,
-        originalDataUrl: compressedDataUrl,
-        fineTune: sanitizeFineTune(DEFAULT_FINE_TUNE),
-        ...seriesFields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await withUploadTimeout(
+        setDoc(photoRef, photoPayload),
+        25000,
+        `Aufnahme ${i + 1}/${totalCaptures} senden`,
+      );
       existingPhotoIds.add(photoDocId);
       uploadedPhotos++;
+      onProgress?.(
+        computePhotoUploadProgress(i + 1, totalCaptures),
+        `Aufnahme ${i + 1} von ${totalCaptures} übertragen`,
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, photoPath);
     }
   }
+
+  onProgress?.(96, 'Übertragung wird abgeschlossen…');
 
   // 3. Commit the final photoCount AFTER all photos are stored so Desktop's onSnapshot triggers cleanly.
   const currentStatus = (existingCaseSnap.data()?.status as CaseStatus | undefined) ?? 'neu';
@@ -470,15 +548,21 @@ export async function uploadFieldCaseToCloud(
     (uploadedPhotos > 0 || !existingCaseSnap.exists() || prevPhotoCount !== existingPhotoIds.size)
   ) {
     try {
-      await updateDoc(caseRef, {
-        photoCount: Math.min(50, existingPhotoIds.size),
-        status: currentStatus,
-        updatedAt: serverTimestamp(),
-      });
+      await withUploadTimeout(
+        updateDoc(caseRef, {
+          photoCount: Math.min(50, existingPhotoIds.size),
+          status: currentStatus,
+          updatedAt: serverTimestamp(),
+        }),
+        18000,
+        'Fall abschließen',
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, casePath);
     }
   }
+
+  onProgress?.(100, 'Im Büro angekommen');
 
   return {
     ok: true,
