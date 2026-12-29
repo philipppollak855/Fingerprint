@@ -1,4 +1,4 @@
-import type { CaseItem, FingerprintPhoto } from '../types';
+import type { CaseItem, FingerprintPhoto, SeriesRole, SeriesSensorMode } from '../types';
 import { DEFAULT_FINE_TUNE } from '../types';
 import { formatDisplayName } from './caseLogic';
 
@@ -7,7 +7,15 @@ export interface IncomingFieldCapture {
   originalDataUrl: string;
   fingerLabel?: string;
   qualityScore?: number;
+  captureSource?: 'skin' | 'inkpad';
   capturedAt?: string;
+  captureGroupId?: string;
+  seriesRole?: SeriesRole;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  isHardCaseSeries?: boolean;
+  sensorMode?: SeriesSensorMode;
 }
 
 export interface IncomingFieldCase {
@@ -35,6 +43,7 @@ function toFingerprintPhoto(
   index: number,
   selectByDefault: boolean,
 ): FingerprintPhoto {
+  const isInkpad = cap.captureSource === 'inkpad';
   return {
     id: cap.captureId || `field-photo-${caseId}-${index}`,
     label: cap.fingerLabel || `Aufnahme ${index + 1}`,
@@ -42,7 +51,21 @@ function toFingerprintPhoto(
     quality: (cap.qualityScore ?? 85) >= 65 ? 'Sehr scharf' : 'Gut geeignet',
     originalDataUrl: cap.originalDataUrl,
     selectedForProcessing: selectByDefault,
-    fineTune: { ...DEFAULT_FINE_TUNE },
+    captureSource: cap.captureSource,
+    captureGroupId: cap.captureGroupId,
+    seriesRole: cap.seriesRole,
+    seriesIndex: cap.seriesIndex,
+    angleDeltaDeg: cap.angleDeltaDeg,
+    torchUsed: cap.torchUsed,
+    isHardCaseSeries: cap.isHardCaseSeries,
+    sensorMode: cap.sensorMode,
+    fineTune: isInkpad
+      ? {
+          ...DEFAULT_FINE_TUNE,
+          captureProfile: 'inkpad',
+          suppressCreases: false,
+        }
+      : { ...DEFAULT_FINE_TUNE },
   };
 }
 
@@ -105,6 +128,8 @@ export function mergeIncomingFieldCases(
     const validCaptures = item.captures.filter((c) => Boolean(c?.originalDataUrl));
     if (validCaptures.length === 0) continue;
 
+    const firstGroupId = validCaptures[0]?.captureGroupId;
+
     const newCase: CaseItem = {
       id: `synced-${item.caseId}`,
       caseNumber: item.caseId,
@@ -113,7 +138,13 @@ export function mergeIncomingFieldCases(
       capturedAt: capturedDate,
       status: 'neu',
       photos: validCaptures.map((cap, idx) =>
-        toFingerprintPhoto(cap, item.caseId, capturedDate, idx, idx === 0),
+        toFingerprintPhoto(
+          cap,
+          item.caseId,
+          capturedDate,
+          idx,
+          firstGroupId ? cap.captureGroupId === firstGroupId : idx === 0,
+        ),
       ),
     };
     createdCases.push(newCase);

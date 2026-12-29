@@ -1,8 +1,12 @@
-import { useRef, useState } from 'react';
-import { ArrowRight, Check, ImagePlus, Trash2, Upload } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { ArrowRight, Check, Flashlight, ImagePlus, Layers, Trash2, Upload } from 'lucide-react';
 import type { CaseItem, FingerprintPhoto } from '../types';
 import { DEFAULT_FINE_TUNE } from '../types';
 import { formatCardFullName, formatGermanDate } from '../utils/caseLogic';
+import {
+  getSeriesRoleLabel,
+  groupOfficePhotosBySeries,
+} from '../utils/seriesGrouping';
 
 interface StepSelectProps {
   caseItem: CaseItem;
@@ -40,8 +44,17 @@ export function StepSelect({
   const [isDragging, setIsDragging] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [nextLabel, setNextLabel] = useState(FINGER_LABEL_PRESETS[0]);
+  const [previewIdxByGroup, setPreviewIdxByGroup] = useState<Record<string, number>>({});
 
-  const selectedCount = caseItem.photos.filter((p) => p.selectedForProcessing).length;
+  const groupedEntries = useMemo(
+    () => groupOfficePhotosBySeries(caseItem.photos),
+    [caseItem.photos],
+  );
+  const selectedUnitCount = groupedEntries.filter((entry) =>
+    entry.kind === 'series'
+      ? entry.items.some((p) => p.selectedForProcessing)
+      : entry.item.selectedForProcessing,
+  ).length;
 
   async function handleFiles(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
@@ -98,9 +111,137 @@ export function StepSelect({
         </p>
       </div>
 
-      {/* Photo cards grid */}
+      {/* Photo & hard-case series cards grid */}
       <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-        {caseItem.photos.map((photo) => {
+        {groupedEntries.map((entry) => {
+          if (entry.kind === 'series') {
+            const lead = entry.items[0];
+            const activeIdx = Math.min(
+              previewIdxByGroup[entry.groupId] ?? 0,
+              entry.items.length - 1,
+            );
+            const shownPhoto = entry.items[activeIdx] ?? lead;
+            const isSelected = entry.items.some((p) => p.selectedForProcessing);
+
+            return (
+              <div
+                key={entry.groupId}
+                data-testid={`series-card-${entry.groupId}`}
+                className={`group flex flex-col overflow-hidden rounded-2xl border bg-white transition-all ${
+                  isSelected
+                    ? 'border-[#4A6B5D] ring-2 ring-[#4A6B5D]/20 shadow-sm'
+                    : 'border-[#E5E0D5] hover:border-[#CFC8B9]'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => onTogglePhotoSelection(lead.id)}
+                  aria-pressed={isSelected}
+                  aria-label={`Härtefall-Serie ${entry.label} ${isSelected ? 'abwählen' : 'auswählen'}`}
+                  className="relative aspect-[4/4.3] w-full overflow-hidden bg-[#F5F2EB] text-left focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#4A6B5D]"
+                >
+                  <img
+                    src={shownPhoto.originalDataUrl}
+                    alt={`Härtefall-Serie ${entry.label} (${getSeriesRoleLabel(shownPhoto.seriesRole)})`}
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-contain p-3 transition-transform duration-200 group-hover:scale-[1.015]"
+                  />
+                  {/* Series badges */}
+                  <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-[#CFE0D7] bg-[#EDF3F0]/95 px-2 py-0.5 text-[11px] font-semibold text-[#234335] shadow-xs">
+                      <Layers className="h-3 w-3" aria-hidden="true" />
+                      <span>Härtefall-Serie · {entry.items.length} Winkel</span>
+                    </span>
+                    {entry.hasTorch && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-[#E4D3B1] bg-[#FAF4E4]/95 px-2 py-0.5 text-[11px] font-semibold text-[#6B4E19] shadow-xs">
+                        <Flashlight className="h-3 w-3" aria-hidden="true" />
+                        <span>mit Licht</span>
+                      </span>
+                    )}
+                  </div>
+                  {/* Selection indicator */}
+                  <div
+                    className={`absolute top-3.5 right-3.5 flex h-8 w-8 items-center justify-center rounded-full border-2 transition-all ${
+                      isSelected
+                        ? 'border-[#4A6B5D] bg-[#4A6B5D] text-white shadow-sm'
+                        : 'border-[#CFC8B9] bg-white/90 text-transparent'
+                    }`}
+                  >
+                    <Check className="h-4 w-4 stroke-[2.5]" aria-hidden="true" />
+                  </div>
+                </button>
+
+                {/* Angle thumbnail strip */}
+                <div className="flex items-center gap-1.5 border-t border-[#EFEBE2] bg-[#FAF8F4] px-3 py-2">
+                  {entry.items.map((member, idx) => {
+                    const active = idx === activeIdx;
+                    return (
+                      <button
+                        key={member.id}
+                        type="button"
+                        onClick={() =>
+                          setPreviewIdxByGroup((prev) => ({ ...prev, [entry.groupId]: idx }))
+                        }
+                        className={`flex flex-1 flex-col items-center gap-0.5 rounded-lg border p-1 transition-colors ${
+                          active
+                            ? 'border-[#4A6B5D] bg-white shadow-xs'
+                            : 'border-transparent hover:border-[#D8D1C3] hover:bg-white/70'
+                        }`}
+                      >
+                        <img
+                          src={member.originalDataUrl}
+                          alt={getSeriesRoleLabel(member.seriesRole)}
+                          referrerPolicy="no-referrer"
+                          className="h-9 w-full rounded object-cover"
+                        />
+                        <span className="truncate text-[10px] font-medium text-[#46443F]">
+                          {getSeriesRoleLabel(member.seriesRole)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Metadata & group selection toggle footer */}
+                <div className="flex flex-1 flex-col justify-between gap-3 p-4">
+                  <div>
+                    <h3 className="text-base font-semibold text-[#23221F]">{entry.label}</h3>
+                    <p className="mt-0.5 text-xs text-[#78746B] tabular-nums">
+                      Aufgenommen am {formatGermanDate(lead.capturedAt)} · Automatische Fusion im Büro
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 border-t border-[#F0ECE3] pt-3">
+                    <button
+                      type="button"
+                      onClick={() => onTogglePhotoSelection(lead.id)}
+                      className={`flex-1 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
+                        isSelected
+                          ? 'bg-[#EDF3F0] text-[#2B493C] hover:bg-[#E2ECE7]'
+                          : 'bg-[#F6F3EC] text-[#46443F] hover:bg-[#ECE7DC]'
+                      }`}
+                    >
+                      {isSelected ? 'Serie für Fusion ausgewählt' : 'Serie auswählen'}
+                    </button>
+
+                    {groupedEntries.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => onRemovePhoto(lead.id)}
+                        aria-label={`Serie ${entry.label} entfernen`}
+                        title="Gesamte Serie entfernen"
+                        className="rounded-xl p-2 text-[#888379] transition-colors hover:bg-[#FDF2F2] hover:text-[#B42318]"
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          }
+
+          const photo = entry.item;
           const isSelected = photo.selectedForProcessing;
           const qualityStyle =
             photo.quality === 'Sehr scharf'
@@ -171,7 +312,7 @@ export function StepSelect({
                     {isSelected ? 'Für Bearbeitung ausgewählt' : 'Auswählen'}
                   </button>
 
-                  {caseItem.photos.length > 1 && (
+                  {groupedEntries.length > 1 && (
                     <button
                       type="button"
                       onClick={() => onRemovePhoto(photo.id)}
@@ -267,11 +408,11 @@ export function StepSelect({
       <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#E5E0D5] bg-white px-6 py-4 sm:flex-row sm:items-center">
         <div>
           <p className="text-sm font-medium text-[#23221F] tabular-nums">
-            {selectedCount === 0
+            {selectedUnitCount === 0
               ? 'Bitte wählen Sie mindestens eine Aufnahme aus.'
-              : selectedCount === 1
-                ? '1 Aufnahme für die Aufbereitung ausgewählt'
-                : `${selectedCount} Aufnahmen für die Aufbereitung ausgewählt`}
+              : selectedUnitCount === 1
+                ? '1 Abdruck für die Aufbereitung ausgewählt'
+                : `${selectedUnitCount} Abdrücke für die Aufbereitung ausgewählt`}
           </p>
           <p className="text-xs text-[#78746B]">
             Im nächsten Schritt stellen Sie den Abdruck per Klick frei und prüfen die Echtheit.
@@ -280,7 +421,7 @@ export function StepSelect({
 
         <button
           type="button"
-          disabled={selectedCount === 0}
+          disabled={selectedUnitCount === 0}
           onClick={onProceedToProcess}
           className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-[#4A6B5D] px-6 py-3 text-[15px] font-medium text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D] whitespace-nowrap"
         >

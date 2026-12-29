@@ -101,6 +101,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   const [activeCaseId, setActiveCaseId] = useState<string | null>(null);
   const [draftPerson, setDraftPerson] = useState<ParsedFieldName | null>(null);
   const [pendingShot, setPendingShot] = useState<RawCapturedShot | null>(null);
+  const [pendingSeries, setPendingSeries] = useState<RawCapturedShot[] | null>(null);
 
   const [syncProgressMap, setSyncProgressMap] = useState<Record<string, number>>({});
   const [syncNoticeMap, setSyncNoticeMap] = useState<Record<string, string>>({});
@@ -197,7 +198,10 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     }
 
     if (decision.action === 'navigate') {
-      if (decision.clearPendingShot) setPendingShot(null);
+      if (decision.clearPendingShot) {
+        setPendingShot(null);
+        setPendingSeries(null);
+      }
       if (decision.clearActiveCase) setActiveCaseId(null);
       setScreen(decision.nextScreen);
       return 'handled';
@@ -381,21 +385,45 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     fingerSide?: FingerSide;
     fingerLabel: string;
   }): FieldCase | null {
-    if (!pendingShot) return null;
+    const shotsToCommit =
+      pendingSeries && pendingSeries.length >= 2
+        ? pendingSeries
+        : pendingShot
+          ? [pendingShot]
+          : [];
+    if (shotsToCommit.length === 0) return null;
 
-    const newCapture: FieldCapture = {
-      captureId: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      originalDataUrl: pendingShot.originalDataUrl,
-      contrastPreviewDataUrl: pendingShot.contrastPreviewDataUrl,
+    const nowMs = Date.now();
+    const isSeries = shotsToCommit.length >= 2;
+    const sharedGroupId = isSeries
+      ? shotsToCommit[0].captureGroupId || `grp-${nowMs}-${Math.random().toString(36).slice(2, 6)}`
+      : undefined;
+
+    const newCaptures: FieldCapture[] = shotsToCommit.map((item, idx) => ({
+      captureId: `cap-${nowMs}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      originalDataUrl: item.originalDataUrl,
+      contrastPreviewDataUrl: item.contrastPreviewDataUrl,
       fingerType: meta.fingerType,
       fingerSide: meta.fingerSide,
       fingerLabel: meta.fingerLabel,
-      qualityScore: pendingShot.qualityScore,
-      qualityLabel: pendingShot.qualityLabel,
-      capturedAt: new Date().toISOString(),
-      width: pendingShot.width,
-      height: pendingShot.height,
-    };
+      qualityScore: item.qualityScore,
+      qualityLabel: item.qualityLabel,
+      captureSource: item.captureSource,
+      capturedAt: new Date(nowMs + idx * 50).toISOString(),
+      width: item.width,
+      height: item.height,
+      ...(isSeries
+        ? {
+            captureGroupId: sharedGroupId,
+            seriesRole: item.seriesRole ?? (idx === 0 ? 'base' : 'tilt_left'),
+            seriesIndex: idx,
+            angleDeltaDeg: item.angleDeltaDeg ?? 0,
+            torchUsed: Boolean(item.torchUsed),
+            isHardCaseSeries: true,
+            sensorMode: item.sensorMode ?? 'gyro',
+          }
+        : {}),
+    }));
 
     if (activeCaseId) {
       let updatedCase: FieldCase | null = null;
@@ -404,13 +432,14 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         updatedCase = {
           ...c,
           syncStatus: 'local_saved',
-          captures: [...c.captures, newCapture],
+          captures: [...c.captures, ...newCaptures],
         };
         return updatedCase;
       });
       casesRef.current = nextCases;
       setCases(nextCases);
       setPendingShot(null);
+      setPendingSeries(null);
       return updatedCase;
     }
 
@@ -423,7 +452,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       createdAt: new Date().toISOString(),
       status: 'draft',
       syncStatus: 'local_saved',
-      captures: [newCapture],
+      captures: newCaptures,
     };
     const nextCases = [created, ...casesRef.current];
     casesRef.current = nextCases;
@@ -431,6 +460,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     setActiveCaseId(created.caseId);
     setDraftPerson(null);
     setPendingShot(null);
+    setPendingSeries(null);
     return created;
   }
 
@@ -474,6 +504,40 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     casesRef.current = nextCases;
     setCases(nextCases);
     await saveVaultCases(nextCases);
+  }
+
+  async function handleDeleteCaptureGroup(captureGroupId: string) {
+    if (!activeCaseId) return;
+    const nextCases = casesRef.current.map((c) => {
+      if (c.caseId !== activeCaseId) return c;
+      return {
+        ...c,
+        captures: c.captures.filter((cap) => cap.captureGroupId !== captureGroupId),
+      };
+    });
+    casesRef.current = nextCases;
+    setCases(nextCases);
+    await saveVaultCases(nextCases);
+  }
+
+  function handleRemovePendingSeriesShot(index: number) {
+    if (!pendingSeries || pendingSeries.length <= 1) return;
+    const remaining = pendingSeries.filter((_, i) => i !== index);
+    if (remaining.length <= 1) {
+      const single: RawCapturedShot = {
+        ...remaining[0],
+        captureGroupId: undefined,
+        seriesRole: undefined,
+        seriesIndex: undefined,
+        isHardCaseSeries: undefined,
+      };
+      setPendingSeries(null);
+      setPendingShot(single);
+      return;
+    }
+    const reindexed = remaining.map((item, idx) => ({ ...item, seriesIndex: idx }));
+    setPendingSeries(reindexed);
+    setPendingShot(reindexed[0]);
   }
 
   async function handleDeleteCase(caseId: string) {
@@ -536,12 +600,14 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
             setActiveCaseId(null);
             setDraftPerson(null);
             setPendingShot(null);
+            setPendingSeries(null);
             navigateScreen('name_entry');
           }}
           onOpenCase={(caseId) => {
             setActiveCaseId(caseId);
             setDraftPerson(null);
             setPendingShot(null);
+            setPendingSeries(null);
             navigateScreen('detail');
           }}
           onSyncAllPending={() => void syncAllPending()}
@@ -572,6 +638,14 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           personDisplayName={currentPersonDisplayName}
           existingCaptureCount={currentCaptureCount}
           sensitivity={settings.triggerSensitivity}
+          seniorSkinMode={Boolean(settings.seniorSkinMode)}
+          onToggleSeniorSkinMode={(enabled) => {
+            setSettings((prev) => {
+              const next = { ...prev, seniorSkinMode: enabled };
+              settingsRef.current = next;
+              return next;
+            });
+          }}
           onCancel={() => {
             if (activeCaseId) {
               setScreen('detail');
@@ -581,6 +655,12 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           }}
           onCaptured={(shot) => {
             setPendingShot(shot);
+            setPendingSeries(null);
+            navigateScreen('review');
+          }}
+          onSeriesCaptured={(series) => {
+            setPendingShot(series[0] ?? null);
+            setPendingSeries(series.length >= 2 ? series : null);
             navigateScreen('review');
           }}
         />
@@ -591,9 +671,16 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           personDisplayName={currentPersonDisplayName}
           existingCaptureCount={currentCaptureCount}
           shot={pendingShot}
+          series={pendingSeries}
+          onRemoveSeriesShot={handleRemovePendingSeriesShot}
           onRetake={() => {
             setPendingShot(null);
+            setPendingSeries(null);
             setScreen('camera');
+          }}
+          onReplaceShot={(nextShot) => {
+            setPendingShot(nextShot);
+            setPendingSeries(null);
           }}
           onSaveAndNextFinger={handleSaveAndNextFinger}
           onFinishAndSend={handleFinishAndSend}
@@ -615,9 +702,11 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           }}
           onAddMoreFingers={() => {
             setPendingShot(null);
+            setPendingSeries(null);
             navigateScreen('camera');
           }}
           onDeleteCapture={(captureId) => void handleDeleteCapture(captureId)}
+          onDeleteCaptureGroup={(groupId) => void handleDeleteCaptureGroup(groupId)}
           onDeleteCase={() => void handleDeleteCase(activeCase.caseId)}
           onSendToOffice={() => void runSyncForCase(activeCase.caseId)}
         />

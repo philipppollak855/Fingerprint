@@ -55,6 +55,17 @@ export function mergeCloudCasePhotosPreservingLocal({
 
     mergedPhotos.push({
       ...cloudP,
+      captureGroupId: cloudP.captureGroupId ?? localP.captureGroupId,
+      seriesRole: cloudP.seriesRole ?? localP.seriesRole,
+      seriesIndex: cloudP.seriesIndex ?? localP.seriesIndex,
+      angleDeltaDeg: cloudP.angleDeltaDeg ?? localP.angleDeltaDeg,
+      torchUsed: cloudP.torchUsed ?? localP.torchUsed,
+      isHardCaseSeries: cloudP.isHardCaseSeries ?? localP.isHardCaseSeries,
+      sensorMode: cloudP.sensorMode ?? localP.sensorMode,
+      excludedFromFusion:
+        keepLocalEdits || typeof localP.excludedFromFusion === 'boolean'
+          ? localP.excludedFromFusion
+          : cloudP.excludedFromFusion,
       selectedForProcessing: keepLocalEdits
         ? localP.selectedForProcessing
         : cloudP.selectedForProcessing,

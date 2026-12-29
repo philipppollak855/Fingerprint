@@ -181,4 +181,20 @@ test('evaluateFrozenShot strictly rejects blurry auto-shots and triggers autofoc
   });
   assert.equal(manualSoft.accepted, true);
   assert.equal(manualSoft.isCrisp, false);
+
+  // Blown-out specular glare -> MUST reject on auto-freeze with clear glare guidance!
+  const glareAuto = evaluateFrozenShot({
+    sharpnessOk: true,
+    lightOk: false,
+    sharpnessScore: 68,
+    ridgeCoverage: 0.3,
+    previewQualityLevel: 'fair',
+    nativeSharpnessScore: 45,
+    highlightClippingDetected: true,
+    manualTrigger: false,
+    sensitivity: 'normal',
+  });
+  assert.equal(glareAuto.accepted, false);
+  assert.equal(glareAuto.shouldRefocus, true);
+  assert.ok(glareAuto.feedbackText.includes('Spiegelung'));
 });

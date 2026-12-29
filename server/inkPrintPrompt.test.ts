@@ -35,6 +35,7 @@ test('buildInkPrintInteractionInput sends ONLY Image 1 (SVG vector lines) + Imag
     assert.match(parts[2].text, /SVG/i);
     assert.match(parts[2].text, /pure solid/i);
     assert.match(parts[2].text, /NEVER copy/i);
+    assert.match(parts[2].text, /NEVER invent, hallucinate/i);
   }
 });
 

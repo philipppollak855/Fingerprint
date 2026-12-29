@@ -1,4 +1,19 @@
-import type { FineTuneSettings } from '../types';
+import type {
+  AiHallucinationRisk,
+  CaptureProfile,
+  FineTuneSettings,
+  PostMaskAlignmentStatus,
+  RidgeChannelMode,
+} from '../types';
+
+/** Shared pre-Gabor confidence cutoff for green "verified readable" ridges in Prüf-Karte */
+export const READABLE_CONFIDENCE_THRESHOLD = 0.32;
+/** Strict post-masking cutoff aligned with Prüf-Karte readability (wipes uncertain zones < 0.28 while keeping green ridges intact) */
+export const AI_POST_MASK_STRICT_MIN_CONFIDENCE = 0.28;
+/** Minimum 64x64 silhouette IoU required before applying AI confidence post-masking */
+export const AI_SILHOUETTE_MIN_IOU = 0.65;
+/** Maximum allowed relative aspect-ratio difference (20%) between AI ink silhouette and original fingertip */
+export const AI_SILHOUETTE_MAX_ASPECT_DIFF = 0.20;
 
 export interface FingertipMask {
   /** Normalized horizontal center (0..1) */
@@ -13,6 +28,27 @@ export interface FingertipMask {
   angleDeg: number;
 }
 
+export type ResolvedRidgeChannel = 'gb' | 'green' | 'blue';
+
+export interface ForensicDiagnostics {
+  /** Percentage (0..100) of fingertip area with pre-Gabor verified coherent papillary ridges */
+  readablePercent: number;
+  /** Percentage (0..100) of fingertip area covered by the largest contiguous readable core cluster */
+  largestCorePercent: number;
+  /** Percentage (0..100) of fingertip area lost to specular glare / highlight clipping */
+  clippedPercent: number;
+  /** Percentage (0..100) of fingertip area affected by deep aging creases */
+  creasePercent: number;
+  /** Estimated dominant papillary ridge wavelength in pixels (outlier-resistant weighted median) */
+  ridgeWavelengthPx: number;
+  /** Color channel chosen automatically or by user */
+  selectedChannel: ResolvedRidgeChannel;
+  /** Processing profile used ('skin' for finger photos, 'inkpad' for dark ink on white paper) */
+  captureProfile: CaptureProfile;
+  /** Honest risk assessment for generative AI ink reconstruction */
+  aiHallucinationRisk: AiHallucinationRisk;
+}
+
 export interface ForensicExtractionResult {
   width: number;
   height: number;
@@ -24,6 +60,8 @@ export interface ForensicExtractionResult {
   ridgeWavelengthPx: number;
   /** Fraction (0..1) of masked fingertip area containing coherent ridges */
   ridgeCoverage: number;
+  /** Authenticity & glare diagnostics for review and AI hallucination protection */
+  diagnostics: ForensicDiagnostics;
 }
 
 export interface CachedRidgeField {
@@ -33,12 +71,18 @@ export interface CachedRidgeField {
   response: Float32Array;
   /** Per-pixel local ridge coherence confidence [0..1] */
   confidence: Float32Array;
+  /** Per-pixel specular highlight clipping mask (1 = clipped/blown-out) */
+  clippedMask: Uint8Array;
+  /** Per-pixel deep aging crease strength [0..1] */
+  creaseMask: Float32Array;
   /** Effective fingertip mask */
   mask: FingertipMask;
   /** Estimated ridge wavelength in pixels */
   ridgeWavelengthPx: number;
   /** Overall ridge coverage inside fingertip mask */
   ridgeCoverage: number;
+  /** Authenticity & glare diagnostics */
+  diagnostics: ForensicDiagnostics;
 }
 
 /**
@@ -114,14 +158,336 @@ export function extractSkinRidgeChannel(
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
+  channel: ResolvedRidgeChannel = 'gb',
+  inkpadMode = false,
 ): Float32Array {
   const total = width * height;
   const out = new Float32Array(total);
+  if (inkpadMode) {
+    // Neutral paper/ink luminance preserves full dark-ink contrast without skin-color assumptions
+    for (let i = 0; i < total; i++) {
+      const p = i * 4;
+      out[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+    }
+    return out;
+  }
+  if (channel === 'green') {
+    for (let i = 0; i < total; i++) {
+      out[i] = rgba[i * 4 + 1];
+    }
+    return out;
+  }
+  if (channel === 'blue') {
+    for (let i = 0; i < total; i++) {
+      out[i] = rgba[i * 4 + 2];
+    }
+    return out;
+  }
+  // Contrast-balanced Green+Blue blend: prevents warm-light Blue underexposure from collapsing Blue weight
+  let gSum = 0;
+  let bSum = 0;
+  let sampleCnt = 0;
+  const step = Math.max(1, Math.floor(total / 8000));
+  for (let i = 0; i < total; i += step) {
+    const p = i * 4;
+    gSum += rgba[p + 1];
+    bSum += rgba[p + 2];
+    sampleCnt++;
+  }
+  const gMean = sampleCnt > 0 ? gSum / sampleCnt : 128;
+  const bMean = sampleCnt > 0 ? bSum / sampleCnt : 128;
+  const blueGain = Math.max(0.75, Math.min(1.45, gMean / Math.max(16, bMean)));
+
   for (let i = 0; i < total; i++) {
     const p = i * 4;
-    out[i] = 0.08 * rgba[p] + 0.62 * rgba[p + 1] + 0.30 * rgba[p + 2];
+    const bAdj = Math.min(255, rgba[p + 2] * blueGain);
+    out[i] = 0.08 * rgba[p] + 0.62 * rgba[p + 1] + 0.30 * bAdj;
   }
   return out;
+}
+
+export interface ChannelSelectionResult {
+  signal: Float32Array;
+  selectedChannel: ResolvedRidgeChannel;
+  scores: Record<ResolvedRidgeChannel, number>;
+}
+
+/**
+ * Evaluates Green+Blue, pure Green (hemoglobin/redness suppression), and pure Blue
+ * (superficial epidermis ridges) inside the central fingertip ROI by combining
+ * Structure-Tensor Orientation Coherence x Bandpass Ridge SNR minus channel-specific
+ * specular clipping penalty (plus a mild JPEG 4:2:0 noise guard on pure Blue).
+ * In inkpadMode (paper/ink), extracts neutral luminance directly.
+ */
+export function selectOptimalRidgeChannel(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  mode: RidgeChannelMode = 'auto',
+  inkpadMode = false,
+): ChannelSelectionResult {
+  if (inkpadMode) {
+    return {
+      signal: extractSkinRidgeChannel(rgba, width, height, 'gb', true),
+      selectedChannel: 'gb',
+      scores: { gb: 1, green: 0, blue: 0 },
+    };
+  }
+  if (mode !== 'auto') {
+    const signal = extractSkinRidgeChannel(rgba, width, height, mode, false);
+    return {
+      signal,
+      selectedChannel: mode,
+      scores: { gb: 0, green: 0, blue: 0, [mode]: 1 },
+    };
+  }
+
+  const roiX0 = Math.max(4, Math.floor(width * 0.25));
+  const roiX1 = Math.min(width - 5, Math.ceil(width * 0.75));
+  const roiY0 = Math.max(4, Math.floor(height * 0.25));
+  const roiY1 = Math.min(height - 5, Math.ceil(height * 0.75));
+
+  // Normalize Blue gain relative to Green inside ROI for the combined GB candidate
+  let gSum = 0;
+  let bSum = 0;
+  let meanCnt = 0;
+  const meanStep = Math.max(2, Math.round(Math.min(width, height) / 100));
+  for (let y = roiY0; y <= roiY1; y += meanStep) {
+    const row = y * width;
+    for (let x = roiX0; x <= roiX1; x += meanStep) {
+      const p = (row + x) * 4;
+      gSum += rgba[p + 1];
+      bSum += rgba[p + 2];
+      meanCnt++;
+    }
+  }
+  const blueGain = Math.max(
+    0.75,
+    Math.min(1.45, (gSum / Math.max(1, meanCnt)) / Math.max(16, bSum / Math.max(1, meanCnt))),
+  );
+
+  const scoreChannel = (ch: ResolvedRidgeChannel): number => {
+    const sampleAt = (x: number, y: number): number => {
+      const p = (y * width + x) * 4;
+      if (ch === 'green') return rgba[p + 1];
+      if (ch === 'blue') return rgba[p + 2];
+      return 0.08 * rgba[p] + 0.62 * rgba[p + 1] + 0.30 * Math.min(255, rgba[p + 2] * blueGain);
+    };
+
+    const isChanClipped = (x: number, y: number): boolean => {
+      const p = (y * width + x) * 4;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const minC = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+      if (minC >= 242) return true;
+      if (ch === 'green') return g >= 248;
+      if (ch === 'blue') return b >= 248;
+      return g >= 248 && b >= 248;
+    };
+
+    // Evaluate over 4x4 sub-blocks inside ROI so Orientation Coherence rejects isotropic JPEG 4:2:0 noise
+    const gridN = 4;
+    const cellW = Math.max(8, Math.floor((roiX1 - roiX0) / gridN));
+    const cellH = Math.max(8, Math.floor((roiY1 - roiY0) / gridN));
+    const step = Math.max(1, Math.round(Math.min(cellW, cellH) / 14));
+
+    let blockScoreSum = 0;
+    let blockCount = 0;
+    let totalClipped = 0;
+    let totalSamples = 0;
+
+    for (let gy = 0; gy < gridN; gy++) {
+      const by0 = roiY0 + gy * cellH;
+      const by1 = Math.min(roiY1, by0 + cellH);
+      for (let gx = 0; gx < gridN; gx++) {
+        const bx0 = roiX0 + gx * cellW;
+        const bx1 = Math.min(roiX1, bx0 + cellW);
+
+        let jxx = 0;
+        let jyy = 0;
+        let jxy = 0;
+        let ridgeEnergy = 0;
+        let noiseEnergy = 0;
+        let cnt = 0;
+
+        for (let y = by0; y <= by1; y += step) {
+          for (let x = bx0; x <= bx1; x += step) {
+            totalSamples++;
+            if (isChanClipped(x, y)) {
+              totalClipped++;
+              continue;
+            }
+            const c = sampleAt(x, y);
+            const l = sampleAt(x - 1, y);
+            const r = sampleAt(x + 1, y);
+            const u = sampleAt(x, y - 1);
+            const d = sampleAt(x, y + 1);
+
+            const dx = (r - l) * 0.5;
+            const dy = (d - u) * 0.5;
+            jxx += dx * dx;
+            jyy += dy * dy;
+            jxy += dx * dy;
+
+            const s1 = (l + r + u + d) * 0.25;
+            const s3 =
+              (sampleAt(x - 3, y) +
+                sampleAt(x + 3, y) +
+                sampleAt(x, y - 3) +
+                sampleAt(x, y + 3)) *
+              0.25;
+
+            const noiseDiff = c - s1;
+            const ridgeDiff = s1 - s3;
+            noiseEnergy += noiseDiff * noiseDiff;
+            ridgeEnergy += ridgeDiff * ridgeDiff;
+            cnt++;
+          }
+        }
+
+        if (cnt < 6) continue;
+        const trace = jxx + jyy;
+        const diff = jxx - jyy;
+        const coh = Math.sqrt(diff * diff + 4 * jxy * jxy) / (trace + 1e-6);
+        const ridgeRms = Math.sqrt(ridgeEnergy / cnt);
+        const noiseRms = Math.sqrt(noiseEnergy / cnt);
+        const snr = ridgeRms / (noiseRms + 1.15);
+
+        // Coherent parallel ridges get full weight; isotropic chroma/sensor noise (low coh) is crushed
+        blockScoreSum += snr * (0.18 + 0.82 * coh * coh);
+        blockCount++;
+      }
+    }
+
+    if (blockCount === 0 || totalSamples === 0) return 0;
+    const meanBlockScore = blockScoreSum / blockCount;
+    const clipFrac = totalClipped / totalSamples;
+    // Slight stability bonus for GB (lowest shot noise) and mild JPEG 4:2:0 guard on pure Blue
+    const channelFactor = ch === 'gb' ? 1.04 : ch === 'blue' ? 0.94 : 1.0;
+    return meanBlockScore * Math.max(0.12, 1 - clipFrac * 1.45) * channelFactor;
+  };
+
+  const scores: Record<ResolvedRidgeChannel, number> = {
+    gb: scoreChannel('gb'),
+    green: scoreChannel('green'),
+    blue: scoreChannel('blue'),
+  };
+
+  let selectedChannel: ResolvedRidgeChannel = 'gb';
+  if (scores.green > scores[selectedChannel]) selectedChannel = 'green';
+  if (scores.blue > scores[selectedChannel]) selectedChannel = 'blue';
+
+  return {
+    signal: extractSkinRidgeChannel(rgba, width, height, selectedChannel, false),
+    selectedChannel,
+    scores,
+  };
+}
+
+export interface CreaseSuppressionResult {
+  cleanedNorm: Float32Array;
+  creaseMask: Float32Array;
+  creaseRatio: number;
+}
+
+/**
+ * Detects and attenuates deep aging wrinkles / longitudinal creases (both isolated and parallel)
+ * before Gabor orientation estimation & filtering.
+ *
+ * Uses a dual-criterion, scale-relative detector calibrated explicitly for box-blur
+ * kernel DIAMETER (`D = 2*r + 1`) vs. papillary ridge wavelength `λ` (1 ridge crest ≈ 0.5 λ,
+ * 1 full ridge+valley cycle = 1.0 λ):
+ * - `periodRadius = round(0.56 * λ)` gives diameter `~1.12 λ + 1`: symmetric periodic papillary
+ *   ridges (even tightly spaced fine center ridges) average close to 0 and have positive-pixel
+ *   fill fraction `<= 0.52`, so real ridges are never flattened.
+ * - Broad dark aging creases — whether isolated OR closely spaced parallel longitudinal creases —
+ *   sustain both strong negative luminance (positive `norm` trench > 0.42) AND broader dark-fill
+ *   width (`localDarkFrac > 0.58` or `wideBlur > 0.46`).
+ */
+export function suppressDeepCreases(
+  norm: Float32Array,
+  width: number,
+  height: number,
+  estimatedRidgePeriodPx?: number,
+  wideNorm?: Float32Array,
+): CreaseSuppressionResult {
+  const total = width * height;
+  const minDim = Math.min(width, height);
+  const period =
+    typeof estimatedRidgePeriodPx === 'number' && Number.isFinite(estimatedRidgePeriodPx)
+      ? Math.max(4.5, Math.min(14, estimatedRidgePeriodPx))
+      : Math.max(5.0, Math.min(10.5, minDim * 0.015));
+
+  // Detect wide dark aging creases on wideNorm (when supplied) so 10-14px trenches
+  // do not self-cancel inside narrow illumination windows, while symmetric periodic ridges
+  // still average to ~0 across 1 full ridge period.
+  const detectSrc = wideNorm ?? norm;
+
+  // Kernel diameter D = 2 * periodRadius + 1 ≈ 1.12 * λ + 1 (cancels periodic ridges, retains wide trenches)
+  const periodRadius = Math.max(3, Math.min(8, Math.round(period * 0.56)));
+  // Wider kernel diameter D ≈ 1.8 * λ + 1 catches very broad parallel dehydration trenches
+  const wideRadius = Math.max(periodRadius + 1, Math.min(11, Math.round(period * 0.90)));
+
+  const periodBlur = boxBlurFloat(detectSrc, width, height, periodRadius);
+  const wideBlur = boxBlurFloat(detectSrc, width, height, wideRadius);
+
+  // Local dark-fill fraction inside 1 ridge cycle: symmetric ridges fill <= 0.50, wide creases fill > 0.56
+  const posMap = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    posMap[i] = detectSrc[i] > 0.35 ? 1 : 0;
+  }
+  const localDarkFrac = boxBlurFloat(posMap, width, height, periodRadius);
+
+  const rawMask = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const v = detectSrc[i];
+    const trench = Math.max(periodBlur[i], wideBlur[i]);
+    const darkFrac = localDarkFrac[i];
+
+    // Criterion A: sustained dark trench + wider than a genuine papillary ridge crest (works on parallel creases)
+    const isBroadTrench =
+      trench > 0.42 && v > 0.72 && (darkFrac > 0.56 || wideBlur[i] > 0.44);
+    // Criterion B: extreme sharp deep crack outlier
+    const isDeepSpike = v > 2.2 && trench > 0.25;
+
+    if (isBroadTrench || isDeepSpike) {
+      const trenchScore = isBroadTrench
+        ? Math.max(0, (trench - 0.36) / 0.52) * Math.min(1, Math.max(0.55, (darkFrac - 0.40) / 0.35))
+        : 0;
+      const spikeScore = isDeepSpike ? Math.max(0, (v - 2.05) / 0.75) : 0;
+      rawMask[i] = Math.min(1, Math.max(trenchScore, spikeScore));
+    }
+  }
+
+  const maskSpread = Math.max(1, Math.min(2, Math.round(period * 0.28)));
+  const creaseMask = boxBlurFloat(rawMask, width, height, maskSpread);
+  const normPeriodBlur = wideNorm ? boxBlurFloat(norm, width, height, periodRadius) : periodBlur;
+  const normWideBlur = wideNorm ? boxBlurFloat(norm, width, height, wideRadius) : wideBlur;
+  const cleanedNorm = new Float32Array(total);
+  let creaseCount = 0;
+
+  for (let i = 0; i < total; i++) {
+    const m = creaseMask[i];
+    const v = norm[i];
+    if (m > 0.35) creaseCount++;
+    if (m <= 0.02) {
+      cleanedNorm[i] = v;
+    } else {
+      // Subtract only the low-frequency crease trench baseline so perpendicular fine ridges survive intact
+      const trenchBaseline = Math.max(0, normPeriodBlur[i], normWideBlur[i]);
+      const detrenched = v - trenchBaseline * Math.min(0.98, m * 1.25);
+      const softClamped = Math.max(-2.0, Math.min(1.35, detrenched));
+      const blend = Math.min(1, m * 0.92);
+      cleanedNorm[i] = v * (1 - blend) + softClamped * blend;
+    }
+  }
+
+  return {
+    cleanedNorm,
+    creaseMask,
+    creaseRatio: total > 0 ? creaseCount / total : 0,
+  };
 }
 
 /**
@@ -177,25 +543,38 @@ function estimateAutoFingertipMask(params: {
   blockStep: number;
   blockCoherence: Float32Array;
   blockRidgeEnergy: Float32Array;
+  inkpadMode?: boolean;
 }): FingertipMask {
-  const { rgba, width, height, gridCols, gridRows, blockStep, blockCoherence, blockRidgeEnergy } =
-    params;
+  const {
+    rgba,
+    width,
+    height,
+    gridCols,
+    gridRows,
+    blockStep,
+    blockCoherence,
+    blockRidgeEnergy,
+    inkpadMode = false,
+  } = params;
 
   // Measure whether the center of the image is a skin-tone finger photo or a neutral ink-on-paper print
   let centerSkinSum = 0;
   let centerSampleCount = 0;
-  const cX0 = Math.floor(width * 0.35);
-  const cX1 = Math.floor(width * 0.65);
-  const cY0 = Math.floor(height * 0.3);
-  const cY1 = Math.floor(height * 0.7);
-  for (let y = cY0; y < cY1; y += 3) {
-    for (let x = cX0; x < cX1; x += 3) {
-      const p = (y * width + x) * 4;
-      centerSkinSum += computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
-      centerSampleCount++;
+  if (!inkpadMode) {
+    const cX0 = Math.floor(width * 0.35);
+    const cX1 = Math.floor(width * 0.65);
+    const cY0 = Math.floor(height * 0.3);
+    const cY1 = Math.floor(height * 0.7);
+    for (let y = cY0; y < cY1; y += 3) {
+      for (let x = cX0; x < cX1; x += 3) {
+        const p = (y * width + x) * 4;
+        centerSkinSum += computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+        centerSampleCount++;
+      }
     }
   }
-  const isSkinPhoto = centerSampleCount > 0 && centerSkinSum / centerSampleCount > 0.35;
+  const isSkinPhoto =
+    !inkpadMode && centerSampleCount > 0 && centerSkinSum / centerSampleCount > 0.35;
 
   // Compute block weights combining coherent ridge structure + skin match (if skin photo) + gentle center prior
   const weights = new Float32Array(gridCols * gridRows);
@@ -315,6 +694,12 @@ function estimateAutoFingertipMask(params: {
  * by sampling 1D profiles perpendicular to the local ridge orientation and finding
  * the strongest autocorrelation lag in [3.5 .. 16] pixels.
  */
+/**
+ * Estimates the dominant papillary ridge wavelength (pixels per ridge-to-ridge cycle)
+ * by sampling 1D profiles perpendicular to the local ridge orientation, strictly excluding
+ * crease-heavy and glare-clipped blocks, and taking the coherence-weighted median of
+ * valid per-block fundamental autocorrelation peaks.
+ */
 function estimateRidgeWavelength(params: {
   norm: Float32Array;
   width: number;
@@ -325,13 +710,31 @@ function estimateRidgeWavelength(params: {
   blockAngle: Float32Array;
   blockCoherence: Float32Array;
   mask: FingertipMask;
+  creaseMask?: Float32Array;
+  clippedMask?: Uint8Array;
+  maxLagOverride?: number;
 }): number {
-  const { norm, width, height, gridCols, gridRows, blockStep, blockAngle, blockCoherence, mask } =
-    params;
+  const {
+    norm,
+    width,
+    height,
+    gridCols,
+    gridRows,
+    blockStep,
+    blockAngle,
+    blockCoherence,
+    mask,
+    creaseMask,
+    clippedMask,
+    maxLagOverride,
+  } = params;
 
   const minLag = 4;
-  const maxLag = Math.min(18, Math.max(10, Math.round(Math.min(width, height) * 0.025)));
-  const lagScores = new Float64Array(maxLag + 1);
+  const defaultMaxLag = Math.min(16, Math.max(10, Math.round(Math.min(width, height) * 0.025)));
+  const maxLag =
+    typeof maxLagOverride === 'number' && Number.isFinite(maxLagOverride)
+      ? Math.max(minLag + 2, Math.min(16, Math.round(maxLagOverride)))
+      : defaultMaxLag;
   const rad = (mask.angleDeg * Math.PI) / 180;
   const cosA = Math.cos(rad);
   const sinA = Math.sin(rad);
@@ -339,11 +742,14 @@ function estimateRidgeWavelength(params: {
   const halfSpan = 14;
   const profLen = halfSpan * 2 + 1;
   const prof = new Float32Array(profLen);
+  const corrs = new Float64Array(maxLag + 1);
 
-  let usedBlocks = 0;
+  const blockEstimates: Array<{ lag: number; weight: number }> = [];
 
   for (let gy = 1; gy < gridRows - 1; gy++) {
     const by = Math.round((gy + 0.5) * blockStep);
+    const y0 = gy * blockStep;
+    const y1 = Math.min(height, y0 + blockStep);
     for (let gx = 1; gx < gridCols - 1; gx++) {
       const bx = Math.round((gx + 0.5) * blockStep);
       const gi = gy * gridCols + gx;
@@ -356,6 +762,29 @@ function estimateRidgeWavelength(params: {
       const rxLoc = (dx * cosA + dy * sinA) / mask.rx;
       const ryLoc = (-dx * sinA + dy * cosA) / mask.ry;
       if (rxLoc * rxLoc + ryLoc * ryLoc > 0.85) continue;
+
+      // Exclude blocks dominated by aging creases or specular glare
+      if (creaseMask || clippedMask) {
+        const x0 = gx * blockStep;
+        const x1 = Math.min(width, x0 + blockStep);
+        let sampleTotal = 0;
+        let creaseHits = 0;
+        let clipHits = 0;
+        for (let py = y0; py < y1; py += 2) {
+          const row = py * width;
+          for (let px = x0; px < x1; px += 2) {
+            const pIdx = row + px;
+            sampleTotal++;
+            if (creaseMask && creaseMask[pIdx] > 0.35) creaseHits++;
+            if (clippedMask && clippedMask[pIdx] === 1) clipHits++;
+          }
+        }
+        if (sampleTotal > 0) {
+          if (creaseHits / sampleTotal >= 0.20 || clipHits / sampleTotal >= 0.20) {
+            continue;
+          }
+        }
+      }
 
       // Normal vector perpendicular to ridge direction
       const theta = blockAngle[gi];
@@ -385,38 +814,90 @@ function estimateRidgeWavelength(params: {
       for (let k = 0; k < profLen; k++) energy0 += prof[k] * prof[k];
       if (energy0 < 0.5) continue;
 
+      corrs.fill(0);
       for (let lag = minLag; lag <= maxLag; lag++) {
         let dot = 0;
         const count = profLen - lag;
         for (let k = 0; k < count; k++) {
           dot += prof[k] * prof[k + lag];
         }
-        // Positive autocorrelation at full ridge period, weighted by coherence
-        if (dot > 0) {
-          lagScores[lag] += (dot / energy0) * coh;
+        // Normalize per overlap length so shorter lags are not unfairly biased by profLen - lag
+        corrs[lag] = dot > 0 ? (dot / (energy0 * (count / profLen))) : 0;
+      }
+
+      // Find strongest local autocorrelation peak for this block (preferring fundamental over 2x harmonic)
+      let blockBestLag = -1;
+      let blockBestScore = 0;
+      for (let lag = minLag; lag <= maxLag; lag++) {
+        const c = corrs[lag];
+        if (c <= 0.14) continue;
+        const left = lag > minLag ? corrs[lag - 1] : c - 0.001;
+        const right = lag < maxLag ? corrs[lag + 1] : c - 0.001;
+        if (c >= left && c >= right) {
+          const harmonicPenalty = lag > 12 ? 0.85 : 1.0;
+          const score = c * harmonicPenalty;
+          if (score > blockBestScore) {
+            blockBestScore = score;
+            blockBestLag = lag;
+          }
         }
       }
-      usedBlocks++;
+
+      if (blockBestLag < minLag) continue;
+
+      // Sub-harmonic check: if half-lag also has a strong local peak, prefer the fundamental ridge period
+      const halfLag = Math.round(blockBestLag / 2);
+      if (
+        halfLag >= minLag &&
+        halfLag < blockBestLag - 1 &&
+        corrs[halfLag] >= corrs[blockBestLag] * 0.72
+      ) {
+        blockBestLag = halfLag;
+        blockBestScore = corrs[halfLag];
+      }
+
+      // 3-point parabolic sub-pixel refinement around local peak
+      let refinedLag = blockBestLag;
+      if (blockBestLag > minLag && blockBestLag < maxLag) {
+        const cL = corrs[blockBestLag - 1];
+        const cC = corrs[blockBestLag];
+        const cR = corrs[blockBestLag + 1];
+        const denom = cL - 2 * cC + cR;
+        if (Math.abs(denom) > 1e-6) {
+          const delta = Math.max(-0.5, Math.min(0.5, (0.5 * (cL - cR)) / denom));
+          refinedLag = blockBestLag + delta;
+        }
+      }
+
+      blockEstimates.push({
+        lag: refinedLag,
+        weight: coh * Math.max(0.15, blockBestScore),
+      });
     }
   }
 
-  if (usedBlocks < 3) {
+  if (blockEstimates.length < 3) {
     return Math.max(5.5, Math.min(11, Math.min(width, height) * 0.0115));
   }
 
-  let bestLag = Math.max(5, Math.min(10, Math.round(Math.min(width, height) * 0.011)));
-  let bestScore = -1;
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    // Require local peak or top score (favor primary period over 2x harmonic)
-    const harmonicPenalty = lag > 12 ? 0.88 : 1.0;
-    const score = lagScores[lag] * harmonicPenalty;
-    if (score > bestScore) {
-      bestScore = score;
-      bestLag = lag;
+  // Outlier-resistant weighted median across valid non-crease blocks
+  blockEstimates.sort((a, b) => a.lag - b.lag);
+  let totalWeight = 0;
+  for (let i = 0; i < blockEstimates.length; i++) {
+    totalWeight += blockEstimates[i].weight;
+  }
+  const halfWeight = totalWeight * 0.5;
+  let accWeight = 0;
+  let medianLag = blockEstimates[Math.floor(blockEstimates.length / 2)].lag;
+  for (let i = 0; i < blockEstimates.length; i++) {
+    accWeight += blockEstimates[i].weight;
+    if (accWeight >= halfWeight) {
+      medianLag = blockEstimates[i].lag;
+      break;
     }
   }
 
-  return Math.max(4.5, Math.min(14, bestLag));
+  return Math.max(4.5, Math.min(14, Math.round(medianLag * 10) / 10));
 }
 
 /**
@@ -475,50 +956,24 @@ function buildGaborBank(wavelengthPx: number, numOrientations = 16): {
 }
 
 /**
- * Computes the complete pixel-exact 1:1 forensic Gabor ridge field for an image.
- * Cached by callers so live slider updates (contrast/brightness/edgeSoftness) run in < 5ms.
+ * Computes block-wise Structure Tensor orientation vectors, coherence, and ridge energy.
  */
-export function computeForensicRidgeField(params: {
-  rgba: Uint8ClampedArray;
-  width: number;
-  height: number;
-  explicitMask?: Partial<FingertipMask> | null;
-}): CachedRidgeField {
-  const { rgba, width, height, explicitMask } = params;
-  const total = width * height;
-
-  // 1. Skin-ridge channel (Green + Blue emphasized)
-  const signal = extractSkinRidgeChannel(rgba, width, height);
-
-  // 2. Local illumination flattening & local contrast normalization
-  const meanRadius = Math.max(5, Math.min(14, Math.round(Math.min(width, height) * 0.015)));
-  const localMean = boxBlurFloat(signal, width, height, meanRadius);
-
-  const highPass = new Float32Array(total);
-  const sqBuf = new Float32Array(total);
-  for (let i = 0; i < total; i++) {
-    // Dark ridges/furrows are darker than surrounding local mean -> positive highPass
-    const d = localMean[i] - signal[i];
-    highPass[i] = d;
-    sqBuf[i] = d * d;
-  }
-
-  const varRadius = Math.max(8, Math.min(20, Math.round(meanRadius * 1.7)));
-  const localVar = boxBlurFloat(sqBuf, width, height, varRadius);
-  const norm = new Float32Array(total);
-  for (let i = 0; i < total; i++) {
-    const std = Math.sqrt(Math.max(0, localVar[i]));
-    // Soft noise floor (+ 2.2) keeps flat skin/background quiet while lifting real faint ridges
-    const val = highPass[i] / (std + 2.2);
-    norm[i] = Math.max(-3.0, Math.min(3.0, val));
-  }
-
-  // 3. Block-wise Structure Tensor orientation field on normalized wave
-  const blockStep = Math.max(8, Math.min(16, Math.round(Math.min(width, height) * 0.018)));
-  const gridCols = Math.max(4, Math.floor(width / blockStep));
-  const gridRows = Math.max(4, Math.floor(height / blockStep));
+function computeBlockStructureTensor(
+  src: Float32Array,
+  width: number,
+  height: number,
+  blockStep: number,
+  gridCols: number,
+  gridRows: number,
+): {
+  rawVx: Float32Array;
+  rawVy: Float32Array;
+  blockCoherence: Float32Array;
+  blockRidgeEnergy: Float32Array;
+  smoothCoh: Float32Array;
+  blockAngle: Float32Array;
+} {
   const gridTotal = gridCols * gridRows;
-
   const rawVx = new Float32Array(gridTotal);
   const rawVy = new Float32Array(gridTotal);
   const blockCoherence = new Float32Array(gridTotal);
@@ -541,20 +996,20 @@ export function computeForensicRidgeField(params: {
         for (let x = x0; x <= x1; x++) {
           const idx = row + x;
           const dx =
-            (-norm[idx - width - 1] +
-              norm[idx - width + 1] -
-              2 * norm[idx - 1] +
-              2 * norm[idx + 1] -
-              norm[idx + width - 1] +
-              norm[idx + width + 1]) *
+            (-src[idx - width - 1] +
+              src[idx - width + 1] -
+              2 * src[idx - 1] +
+              2 * src[idx + 1] -
+              src[idx + width - 1] +
+              src[idx + width + 1]) *
             0.25;
           const dy =
-            (-norm[idx - width - 1] -
-              2 * norm[idx - width] -
-              norm[idx - width + 1] +
-              norm[idx + width - 1] +
-              2 * norm[idx + width] +
-              norm[idx + width + 1]) *
+            (-src[idx - width - 1] -
+              2 * src[idx - width] -
+              src[idx - width + 1] +
+              src[idx + width - 1] +
+              2 * src[idx + width] +
+              src[idx + width + 1]) *
             0.25;
           jxx += dx * dx;
           jyy += dy * dy;
@@ -571,13 +1026,11 @@ export function computeForensicRidgeField(params: {
 
       blockCoherence[gi] = coh;
       blockRidgeEnergy[gi] = trace / n;
-      // Doubled-angle orientation vector weighted by coherence & energy
       rawVx[gi] = diff;
       rawVy[gi] = 2 * jxy;
     }
   }
 
-  // Smooth the orientation field (3x3 Gaussian on doubled-angle vectors) for seamless ridge flow
   const smoothVx = boxBlurFloat(rawVx, gridCols, gridRows, 2);
   const smoothVy = boxBlurFloat(rawVy, gridCols, gridRows, 2);
   const smoothCoh = boxBlurFloat(blockCoherence, gridCols, gridRows, 1);
@@ -589,7 +1042,132 @@ export function computeForensicRidgeField(params: {
     blockAngle[i] = theta;
   }
 
-  // 4. Determine effective fingertip pad mask (Gemini Vision mask OR automatic skin+coherence detector)
+  return { rawVx, rawVy, blockCoherence, blockRidgeEnergy, smoothCoh, blockAngle };
+}
+
+/**
+ * Computes the complete pixel-exact 1:1 forensic Gabor ridge field for an image.
+ * Cached by callers so live slider updates (contrast/brightness/edgeSoftness) run in < 5ms.
+ */
+interface InternalRidgeFieldComputation {
+  field: CachedRidgeField;
+  rawRidgeNorm: Float32Array;
+  blockStep: number;
+  gridCols: number;
+  gridRows: number;
+  blockVx: Float32Array;
+  blockVy: Float32Array;
+}
+
+export interface PreGaborRidgeComponents {
+  width: number;
+  height: number;
+  rawRidgeNorm: Float32Array;
+  preGaborConf: Float32Array;
+  glareMask: Uint8Array;
+  creaseMask: Float32Array;
+  orientVx: Float32Array;
+  orientVy: Float32Array;
+  mask: FingertipMask;
+  selectedChannel: ResolvedRidgeChannel;
+  ridgeWavelengthPx: number;
+  blockStep: number;
+  gridCols: number;
+  gridRows: number;
+  singleField: CachedRidgeField;
+}
+
+function computeForensicRidgeFieldInternal(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  explicitMask?: Partial<FingertipMask> | null;
+  channelMode?: RidgeChannelMode;
+  suppressCreases?: boolean;
+  /** Dedicated paper/ink profile for photographed ink-pad cards (disables skin/crease/white-paper glare heuristics) */
+  inkpadMode?: boolean;
+}): InternalRidgeFieldComputation {
+  const {
+    rgba,
+    width,
+    height,
+    explicitMask,
+    channelMode = 'auto',
+    inkpadMode = false,
+  } = params;
+  const suppressCreases = inkpadMode ? false : (params.suppressCreases ?? true);
+  const total = width * height;
+
+  // 1. Adaptive RGB skin-ridge channel (or neutral luminance in inkpadMode)
+  const { signal, selectedChannel } = selectOptimalRidgeChannel(
+    rgba,
+    width,
+    height,
+    channelMode,
+    inkpadMode,
+  );
+
+  // 1b. Channel-aware specular highlight clipping mask:
+  // - In inkpadMode: clean white paper (#FFFFFF) is NOT specular glare!
+  // - In skinMode: flag only true neutral white glare (minRGB >= 240) OR saturation of the
+  //   selected ridge channel itself, NEVER red-only saturation on flushed elderly skin.
+  const clippedMask = new Uint8Array(total);
+  if (!inkpadMode) {
+    for (let i = 0; i < total; i++) {
+      const p = i * 4;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const minC = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+      const chanClipped =
+        selectedChannel === 'green'
+          ? g >= 248
+          : selectedChannel === 'blue'
+            ? b >= 248
+            : g >= 248 && b >= 248;
+      if (minC >= 240 || chanClipped) {
+        clippedMask[i] = 1;
+      }
+    }
+  }
+
+  // 2. Local illumination flattening & local contrast normalization
+  const meanRadius = Math.max(5, Math.min(14, Math.round(Math.min(width, height) * 0.015)));
+  const localMean = boxBlurFloat(signal, width, height, meanRadius);
+
+  const highPass = new Float32Array(total);
+  const sqBuf = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    // Dark ridges/furrows are darker than surrounding local mean -> positive highPass
+    const d = localMean[i] - signal[i];
+    highPass[i] = d;
+    sqBuf[i] = d * d;
+  }
+
+  const varRadius = Math.max(8, Math.min(20, Math.round(meanRadius * 1.7)));
+  const localVar = boxBlurFloat(sqBuf, width, height, varRadius);
+  const rawNorm = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    const std = Math.sqrt(Math.max(0, localVar[i]));
+    // Soft noise floor (+ 2.2) keeps flat skin/background quiet while lifting real faint ridges
+    const val = highPass[i] / (std + 2.2);
+    rawNorm[i] = Math.max(-3.0, Math.min(3.0, val));
+  }
+
+  // 3. Initial Structure Tensor strictly on rawNorm (pre-Gabor) for mask detection & preliminary period
+  const blockStep = Math.max(8, Math.min(16, Math.round(Math.min(width, height) * 0.018)));
+  const gridCols = Math.max(4, Math.floor(width / blockStep));
+  const gridRows = Math.max(4, Math.floor(height / blockStep));
+  const rawTensor = computeBlockStructureTensor(
+    rawNorm,
+    width,
+    height,
+    blockStep,
+    gridCols,
+    gridRows,
+  );
+
+  // 4. Determine effective fingertip pad mask (Gemini Vision mask OR automatic coherence detector)
   const mask = explicitMask
     ? normalizeFingertipMask(explicitMask)
     : estimateAutoFingertipMask({
@@ -599,50 +1177,225 @@ export function computeForensicRidgeField(params: {
         gridCols,
         gridRows,
         blockStep,
-        blockCoherence: smoothCoh,
-        blockRidgeEnergy,
+        blockCoherence: rawTensor.smoothCoh,
+        blockRidgeEnergy: rawTensor.blockRidgeEnergy,
+        inkpadMode,
       });
 
-  // 5. Auto-estimate true ridge wavelength inside the fingertip pad
-  const ridgeWavelengthPx = estimateRidgeWavelength({
-    norm,
+  // 4b. Preliminary ridge period estimate (bounded maxLag so wide parallel creases cannot inflate λ)
+  const initialRidgePeriodPx = estimateRidgeWavelength({
+    norm: rawNorm,
     width,
     height,
     gridCols,
     gridRows,
     blockStep,
-    blockAngle,
-    blockCoherence: smoothCoh,
+    blockAngle: rawTensor.blockAngle,
+    blockCoherence: rawTensor.smoothCoh,
     mask,
+    clippedMask,
+    maxLagOverride: Math.min(12, Math.max(8, Math.round(Math.min(width, height) * 0.032))),
   });
 
-  // 5b. Compute soft per-pixel skin mask for real finger photographs so any background
-  // (wood table, paper, shadow) falling inside the oval corners is 100% cleanly removed.
-  let centerSkinSum = 0;
-  let centerSkinCount = 0;
-  const scX0 = Math.max(0, Math.floor((mask.cx - mask.rx * 0.45) * width));
-  const scX1 = Math.min(width - 1, Math.ceil((mask.cx + mask.rx * 0.45) * width));
-  const scY0 = Math.max(0, Math.floor((mask.cy - mask.ry * 0.45) * height));
-  const scY1 = Math.min(height - 1, Math.ceil((mask.cy + mask.ry * 0.45) * height));
-  for (let y = scY0; y <= scY1; y += 3) {
-    for (let x = scX0; x <= scX1; x += 3) {
-      const p = (y * width + x) * 4;
-      centerSkinSum += computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
-      centerSkinCount++;
+  // 5. Pre-Gabor deep crease detection & suppression (disabled in inkpadMode) BEFORE confidence & Gabor:
+  //    Uses a wide illumination baseline so 10-14px aging creases do not self-cancel in narrow localMean,
+  //    then recomputes localMean via crease-masked normalized convolution so parallel creases produce
+  //    zero false ringing shoulders on surrounding flat skin while preserving fine perpendicular ridges.
+  let norm: Float32Array<ArrayBufferLike> = rawNorm;
+  let creaseMask: Float32Array<ArrayBufferLike> = new Float32Array(total);
+  let preTensor = rawTensor;
+  let gaborTensor = rawTensor;
+  let ridgeWavelengthPx = initialRidgePeriodPx;
+
+  if (suppressCreases) {
+    const wideMeanRadius = Math.max(12, Math.min(28, Math.round(Math.min(width, height) * 0.048)));
+    const wideLocalMean = boxBlurFloat(signal, width, height, wideMeanRadius);
+    const wideHighPass = new Float32Array(total);
+    const wideSqBuf = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      const wd = wideLocalMean[i] - signal[i];
+      wideHighPass[i] = wd;
+      wideSqBuf[i] = wd * wd;
+    }
+    const wideVarRadius = Math.max(14, Math.min(34, Math.round(wideMeanRadius * 1.35)));
+    const wideLocalVar = boxBlurFloat(wideSqBuf, width, height, wideVarRadius);
+    const wideNorm = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      const wStd = Math.sqrt(Math.max(0, wideLocalVar[i]));
+      wideNorm[i] = Math.max(-3.0, Math.min(3.0, wideHighPass[i] / (wStd + 2.5)));
+    }
+
+    const creaseRes = suppressDeepCreases(rawNorm, width, height, initialRidgePeriodPx, wideNorm);
+    creaseMask = creaseRes.creaseMask;
+
+    if (creaseRes.creaseRatio > 0.005) {
+      // Crease-masked normalized convolution prevents dark aging trenches (including their cosine toes)
+      // from pulling down localMean on adjacent skin (eliminating false parallel ringing shoulders).
+      const creaseHalo = boxBlurFloat(creaseMask, width, height, 2);
+      const skinW = new Float32Array(total);
+      const weightedSig = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const mEff = Math.max(creaseMask[i], creaseHalo[i] * 1.45);
+        const w = Math.max(0.02, 1 - Math.min(1, mEff * 2.2) * 0.98);
+        skinW[i] = w;
+        weightedSig[i] = signal[i] * w;
+      }
+      const blurNum = boxBlurFloat(weightedSig, width, height, meanRadius);
+      const blurDen = boxBlurFloat(skinW, width, height, meanRadius);
+      const cleanHp = new Float32Array(total);
+      const cleanSq = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const bg = blurDen[i] > 0.04 ? blurNum[i] / blurDen[i] : localMean[i];
+        const d = bg - signal[i];
+        cleanHp[i] = d;
+        // Weight variance away from deep crease cores so adjacent faint ridges keep natural scale
+        cleanSq[i] = d * d * skinW[i];
+      }
+      const cleanVarNum = boxBlurFloat(cleanSq, width, height, varRadius);
+      const cleanVarDen = boxBlurFloat(skinW, width, height, varRadius);
+      const cleanRaw = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const vEst = cleanVarDen[i] > 0.04 ? cleanVarNum[i] / cleanVarDen[i] : localVar[i];
+        const std = Math.sqrt(Math.max(0, vEst));
+        cleanRaw[i] = Math.max(-3.0, Math.min(3.0, cleanHp[i] / (std + 2.2)));
+      }
+      const cleanPeriodRadius = Math.max(3, Math.min(8, Math.round(initialRidgePeriodPx * 0.56)));
+      const cleanWideRadius = Math.max(
+        cleanPeriodRadius + 1,
+        Math.min(11, Math.round(initialRidgePeriodPx * 0.9)),
+      );
+      const cleanPeriodBlur = boxBlurFloat(cleanRaw, width, height, cleanPeriodRadius);
+      const cleanWideBlur = boxBlurFloat(cleanRaw, width, height, cleanWideRadius);
+      const detrenchedNorm = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const m = creaseMask[i];
+        const v = cleanRaw[i];
+        if (m <= 0.02) {
+          detrenchedNorm[i] = v;
+        } else {
+          const trenchBaseline = Math.max(0, cleanPeriodBlur[i], cleanWideBlur[i]);
+          const detrenched = v - trenchBaseline * Math.min(1.0, m * 1.35);
+          const softClamped = Math.max(-1.8, Math.min(1.25, detrenched));
+          const blend = Math.min(1, m * 0.95);
+          detrenchedNorm[i] = v * (1 - blend) + softClamped * blend;
+        }
+      }
+      norm = detrenchedNorm;
+    } else {
+      norm = creaseRes.cleanedNorm;
+    }
+
+    // Re-evaluate pre-Gabor Structure Tensor on crease-cleaned signal so parallel trenches don't fake ridge energy
+    const cleanTensor = computeBlockStructureTensor(
+      norm,
+      width,
+      height,
+      blockStep,
+      gridCols,
+      gridRows,
+    );
+    preTensor = cleanTensor;
+    gaborTensor = cleanTensor;
+    ridgeWavelengthPx = estimateRidgeWavelength({
+      norm,
+      width,
+      height,
+      gridCols,
+      gridRows,
+      blockStep,
+      blockAngle: cleanTensor.blockAngle,
+      blockCoherence: cleanTensor.smoothCoh,
+      mask,
+      creaseMask,
+      clippedMask,
+    });
+  } else {
+    ridgeWavelengthPx = estimateRidgeWavelength({
+      norm: rawNorm,
+      width,
+      height,
+      gridCols,
+      gridRows,
+      blockStep,
+      blockAngle: rawTensor.blockAngle,
+      blockCoherence: rawTensor.smoothCoh,
+      mask,
+      clippedMask,
+    });
+  }
+
+  // 5a. Precompute per-block crease density and bidirectional ridge oscillation (skin mode)
+  //     Real papillary ridges alternate dark furrows (+) and bright crests (-) within every block,
+  //     whereas isolated or parallel aging creases on smooth skin are strictly one-sided dark trenches.
+  const gridTotal = gridCols * gridRows;
+  const blockCreaseFrac = new Float32Array(gridTotal);
+  const blockOscFactor = new Float32Array(gridTotal).fill(1);
+  if (suppressCreases) {
+    for (let gy = 0; gy < gridRows; gy++) {
+      const y0 = gy * blockStep;
+      const y1 = Math.min(height, y0 + blockStep);
+      for (let gx = 0; gx < gridCols; gx++) {
+        const x0 = gx * blockStep;
+        const x1 = Math.min(width, x0 + blockStep);
+        let cnt = 0;
+        let hits = 0;
+        let posHits = 0;
+        let negHits = 0;
+        for (let py = y0; py < y1; py++) {
+          const row = py * width;
+          for (let px = x0; px < x1; px++) {
+            const idx = row + px;
+            cnt++;
+            if (creaseMask[idx] > 0.35) hits++;
+            const nv = norm[idx];
+            if (nv > 0.26) posHits++;
+            else if (nv < -0.26) negHits++;
+          }
+        }
+        const gi = gy * gridCols + gx;
+        blockCreaseFrac[gi] = cnt > 0 ? hits / cnt : 0;
+        if (cnt > 0) {
+          const minSideFrac = Math.min(posHits, negHits) / cnt;
+          blockOscFactor[gi] = Math.max(0.05, Math.min(1, minSideFrac / 0.22));
+        }
+      }
     }
   }
-  const isSkinPhoto = centerSkinCount > 0 && centerSkinSum / centerSkinCount > 0.34;
+
+  // 5b. Compute soft per-pixel skin mask ONLY for real finger photos (skipped in inkpadMode)
   let skinMask: Float32Array | null = null;
-  if (isSkinPhoto) {
-    const rawSkin = new Float32Array(total);
-    for (let i = 0; i < total; i++) {
-      const p = i * 4;
-      rawSkin[i] = computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+  if (!inkpadMode) {
+    let centerSkinSum = 0;
+    let centerSkinCount = 0;
+    const scX0 = Math.max(0, Math.floor((mask.cx - mask.rx * 0.45) * width));
+    const scX1 = Math.min(width - 1, Math.ceil((mask.cx + mask.rx * 0.45) * width));
+    const scY0 = Math.max(0, Math.floor((mask.cy - mask.ry * 0.45) * height));
+    const scY1 = Math.min(height - 1, Math.ceil((mask.cy + mask.ry * 0.45) * height));
+    for (let y = scY0; y <= scY1; y += 3) {
+      for (let x = scX0; x <= scX1; x += 3) {
+        const p = (y * width + x) * 4;
+        centerSkinSum += computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+        centerSkinCount++;
+      }
     }
-    skinMask = boxBlurFloat(rawSkin, width, height, Math.max(4, Math.round(Math.min(width, height) * 0.008)));
+    const isSkinPhoto = centerSkinCount > 0 && centerSkinSum / centerSkinCount > 0.34;
+    if (isSkinPhoto) {
+      const rawSkin = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const p = i * 4;
+        rawSkin[i] = computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+      }
+      skinMask = boxBlurFloat(
+        rawSkin,
+        width,
+        height,
+        Math.max(4, Math.round(Math.min(width, height) * 0.008)),
+      );
+    }
   }
 
   // 6. Oriented 2D Gabor filtering strictly inside the padded fingertip mask
+  //    while computing pixel confidence strictly from PRE-GABOR, crease-guarded ridge evidence!
   const numOrientations = 16;
   const { halfSize, size, kernels } = buildGaborBank(ridgeWavelengthPx, numOrientations);
 
@@ -655,6 +1408,15 @@ export function computeForensicRidgeField(params: {
 
   let maskPixels = 0;
   let coherentMaskPixels = 0;
+  let clippedMaskPixels = 0;
+  let creaseMaskPixels = 0;
+  let readableMaskPixels = 0;
+
+  // Track per-block readable, crease & clipped counters inside mask for connected-core BFS
+  const blockMaskPx = new Uint32Array(gridTotal);
+  const blockReadPx = new Uint32Array(gridTotal);
+  const blockClipPx = new Uint32Array(gridTotal);
+  const blockCreasePx = new Uint32Array(gridTotal);
 
   // Compute slightly padded bounding box around fingertip ellipse
   const maxR = Math.max(mask.rx, mask.ry) * 1.12;
@@ -676,6 +1438,21 @@ export function computeForensicRidgeField(params: {
       if (dist2 > 1.14) continue;
 
       const idx = rowOffset + x;
+      const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
+      const gi = gy * gridCols + gx;
+      const isClipped = clippedMask[idx] === 1;
+
+      if (dist2 <= 1.0 && isClipped) {
+        maskPixels++;
+        clippedMaskPixels++;
+        blockMaskPx[gi]++;
+        blockClipPx[gi]++;
+        // Never invent ridges inside specularly blown-out glare regions
+        confidence[idx] = 0;
+        response[idx] = 0;
+        continue;
+      }
+
       let skinWeight = 1;
       if (skinMask) {
         const s = skinMask[idx];
@@ -683,18 +1460,12 @@ export function computeForensicRidgeField(params: {
         skinWeight = s < 0.55 ? (s - 0.16) / 0.39 : 1;
       }
 
-      const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
-      const gi = gy * gridCols + gx;
-      const coh = smoothCoh[gi];
-      const eng = blockRidgeEnergy[gi];
+      // Pre-Gabor, crease-cleaned ridge evidence for honest authenticity confidence
+      const preCoh = preTensor.smoothCoh[gi];
+      const preEng = preTensor.blockRidgeEnergy[gi];
 
-      if (dist2 <= 1.0) {
-        maskPixels++;
-        if (coh >= 0.25 && eng >= 0.05) coherentMaskPixels++;
-      }
-
-      // Quantize local normal angle into 16 precomputed zero-phase Gabor kernels
-      const theta = blockAngle[gi];
+      // Quantize local normal angle from crease-cleaned tensor into 16 zero-phase Gabor kernels
+      const theta = gaborTensor.blockAngle[gi];
       const orientIdx = Math.round((theta / Math.PI) * numOrientations) % numOrientations;
       const kernel = kernels[orientIdx];
 
@@ -711,24 +1482,549 @@ export function computeForensicRidgeField(params: {
       // while preserving exact minutiae junctions at 1:1 original pixel coordinates
       response[idx] = sum * 0.94 + norm[idx] * 0.06;
 
-      // Local ridge confidence suppresses smooth non-ridge skin areas & background edges
-      const engFactor = Math.min(1, eng / 0.16);
-      const cohFactor = Math.max(0, Math.min(1, (coh - 0.18) / 0.34));
-      confidence[idx] = Math.min(1, engFactor * (0.2 + 0.8 * cohFactor) * skinWeight);
+      // Local pre-Gabor ridge confidence with strict pre-Gabor crease damping:
+      // Pixels on deep/parallel aging creases are strictly capped below READABLE_CONFIDENCE_THRESHOLD
+      // so creases render Amber (never Green) and can never inflate readablePercent / largestCorePercent.
+      const engFactor = Math.min(1, preEng / 0.16);
+      const cohFactor = Math.max(0, Math.min(1, (preCoh - 0.18) / 0.34));
+      const oscFactor = blockOscFactor[gi];
+      const isCreasePixel = creaseMask[idx] > 0.35;
+      const isCreaseHeavyBlock = blockCreaseFrac[gi] >= 0.32;
+
+      let confVal = isClipped
+        ? 0
+        : Math.min(1, engFactor * (0.2 + 0.8 * cohFactor) * skinWeight * oscFactor);
+
+      if (isCreasePixel) {
+        const damp = Math.max(0.22, 1 - creaseMask[idx] * 0.78);
+        confVal = Math.min(confVal * damp, READABLE_CONFIDENCE_THRESHOLD - 0.06);
+      } else if (isCreaseHeavyBlock && preEng < 0.14) {
+        confVal = Math.min(confVal * 0.72, READABLE_CONFIDENCE_THRESHOLD - 0.04);
+      }
+
+      confidence[idx] = confVal;
+
+      if (dist2 <= 1.0) {
+        maskPixels++;
+        blockMaskPx[gi]++;
+        if (isCreasePixel) {
+          creaseMaskPixels++;
+          blockCreasePx[gi]++;
+        }
+        if (!isCreasePixel && preCoh >= 0.25 && preEng >= 0.05) {
+          coherentMaskPixels++;
+        }
+        if (!isCreasePixel && confVal >= READABLE_CONFIDENCE_THRESHOLD) {
+          readableMaskPixels++;
+          blockReadPx[gi]++;
+        }
+      }
     }
   }
 
-  const ridgeCoverage = maskPixels > 0 ? coherentMaskPixels / maskPixels : 0;
+  // 7. Largest contiguous readable core via 4-connected BFS on fingertip blocks
+  //    (excludes scattered edge islands AND crease-dominated blocks from inflating authenticity)
+  const blockReadable = new Uint8Array(gridTotal);
+  let totalMaskBlocks = 0;
+  for (let gi = 0; gi < gridTotal; gi++) {
+    if (blockMaskPx[gi] < 6) continue;
+    totalMaskBlocks++;
+    const readFrac = blockReadPx[gi] / blockMaskPx[gi];
+    const clipFrac = blockClipPx[gi] / blockMaskPx[gi];
+    const creaseFrac = blockCreasePx[gi] / blockMaskPx[gi];
+    if (readFrac >= 0.45 && clipFrac < 0.35 && creaseFrac < 0.38) {
+      blockReadable[gi] = 1;
+    }
+  }
+
+  const visited = new Uint8Array(gridTotal);
+  const queue = new Int32Array(gridTotal);
+  let largestClusterBlocks = 0;
+  for (let gi = 0; gi < gridTotal; gi++) {
+    if (blockReadable[gi] !== 1 || visited[gi] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = gi;
+    visited[gi] = 1;
+    let clusterSize = 0;
+    while (head < tail) {
+      const curr = queue[head++];
+      clusterSize++;
+      const cx = curr % gridCols;
+      const cy = Math.floor(curr / gridCols);
+      const neighbors = [
+        cx > 0 ? curr - 1 : -1,
+        cx + 1 < gridCols ? curr + 1 : -1,
+        cy > 0 ? curr - gridCols : -1,
+        cy + 1 < gridRows ? curr + gridCols : -1,
+      ];
+      for (let k = 0; k < 4; k++) {
+        const nb = neighbors[k];
+        if (nb >= 0 && blockReadable[nb] === 1 && visited[nb] === 0) {
+          visited[nb] = 1;
+          queue[tail++] = nb;
+        }
+      }
+    }
+    if (clusterSize > largestClusterBlocks) {
+      largestClusterBlocks = clusterSize;
+    }
+  }
+
+  const denom = Math.max(1, maskPixels);
+  const ridgeCoverage = coherentMaskPixels / denom;
+  const readablePercent = Math.round((readableMaskPixels / denom) * 100);
+  const largestCorePercent = Math.round(
+    (largestClusterBlocks / Math.max(1, totalMaskBlocks)) * 100,
+  );
+  const clippedPercent = Math.round((clippedMaskPixels / denom) * 100);
+  const creasePercent = Math.round((creaseMaskPixels / denom) * 100);
+
+  let aiHallucinationRisk: AiHallucinationRisk = 'low';
+  if (readablePercent < 25 || largestCorePercent < 15 || clippedPercent >= 10) {
+    aiHallucinationRisk = 'high';
+  } else if (
+    readablePercent < 50 ||
+    largestCorePercent < 30 ||
+    clippedPercent >= 4 ||
+    (!inkpadMode && creasePercent >= 16)
+  ) {
+    aiHallucinationRisk = 'medium';
+  }
+
+  const roundedWavelength = Math.round(ridgeWavelengthPx * 10) / 10;
+
+  const diagnostics: ForensicDiagnostics = {
+    readablePercent,
+    largestCorePercent,
+    clippedPercent,
+    creasePercent,
+    ridgeWavelengthPx: roundedWavelength,
+    selectedChannel,
+    captureProfile: inkpadMode ? 'inkpad' : 'skin',
+    aiHallucinationRisk,
+  };
+
+  const field: CachedRidgeField = {
+    width,
+    height,
+    response,
+    confidence,
+    clippedMask,
+    creaseMask,
+    mask,
+    ridgeWavelengthPx: roundedWavelength,
+    ridgeCoverage,
+    diagnostics,
+  };
+
+  return {
+    field,
+    rawRidgeNorm: norm instanceof Float32Array ? norm : new Float32Array(norm),
+    blockStep,
+    gridCols,
+    gridRows,
+    blockVx: gaborTensor.rawVx,
+    blockVy: gaborTensor.rawVy,
+  };
+}
+
+/**
+ * Computes the complete pixel-exact 1:1 forensic Gabor ridge field for an image.
+ * Cached by callers so live slider updates (contrast/brightness/edgeSoftness) run in < 5ms.
+ */
+export function computeForensicRidgeField(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  explicitMask?: Partial<FingertipMask> | null;
+  channelMode?: RidgeChannelMode;
+  suppressCreases?: boolean;
+  inkpadMode?: boolean;
+}): CachedRidgeField {
+  return computeForensicRidgeFieldInternal(params).field;
+}
+
+/**
+ * Extracts all pre-Gabor ridge components (illumination-normalized ridge signal,
+ * pre-Gabor confidence, glare mask, crease mask, per-pixel doubled-angle orientation
+ * vector field) plus the single-frame CachedRidgeField in one unified pass for
+ * deterministic multi-view ridge-field fusion.
+ */
+export function extractPreGaborRidgeComponents(params: {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  explicitMask?: Partial<FingertipMask> | null;
+  channelMode?: RidgeChannelMode;
+  suppressCreases?: boolean;
+  inkpadMode?: boolean;
+}): PreGaborRidgeComponents {
+  const internal = computeForensicRidgeFieldInternal(params);
+  const { field, rawRidgeNorm, blockStep, gridCols, gridRows, blockVx, blockVy } = internal;
+  const { width, height } = field;
+  const total = width * height;
+
+  // Upsample smoothed block doubled-angle orientation vector onto pixel grid so it warps cleanly
+  const smoothBlockVx = boxBlurFloat(blockVx, gridCols, gridRows, 2);
+  const smoothBlockVy = boxBlurFloat(blockVy, gridCols, gridRows, 2);
+  const orientVx = new Float32Array(total);
+  const orientVy = new Float32Array(total);
+
+  for (let y = 0; y < height; y++) {
+    const gy = Math.min(gridRows - 1, Math.max(0, Math.floor(y / blockStep)));
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
+      const gi = gy * gridCols + gx;
+      const vx = smoothBlockVx[gi];
+      const vy = smoothBlockVy[gi];
+      const mag = Math.hypot(vx, vy);
+      if (mag > 1e-6) {
+        orientVx[row + x] = vx / mag;
+        orientVy[row + x] = vy / mag;
+      }
+    }
+  }
+
+  return {
+    width,
+    height,
+    rawRidgeNorm,
+    preGaborConf: field.confidence,
+    glareMask: field.clippedMask,
+    creaseMask: field.creaseMask,
+    orientVx,
+    orientVy,
+    mask: field.mask,
+    selectedChannel: field.diagnostics.selectedChannel,
+    ridgeWavelengthPx: field.ridgeWavelengthPx,
+    blockStep,
+    gridCols,
+    gridRows,
+    singleField: field,
+  };
+}
+
+/**
+ * Runs ONE final zero-phase 16-angle oriented Gabor pass over a deterministically fused
+ * normalized ridge field, strictly preserving pre-Gabor fused confidence and leaving
+ * residual blind zones (`residualUnreadableMask === 1`) at zero response & zero confidence.
+ */
+export function finalizeRidgeFieldFromFusedNorm(params: {
+  fusedNorm: Float32Array;
+  fusedPreGaborConfidence: Float32Array;
+  fusedOrientVx: Float32Array;
+  fusedOrientVy: Float32Array;
+  residualUnreadableMask: Uint8Array;
+  fusedCreaseMask: Float32Array;
+  width: number;
+  height: number;
+  mask: FingertipMask;
+  selectedChannel: ResolvedRidgeChannel;
+  fallbackWavelengthPx: number;
+  inkpadMode?: boolean;
+}): CachedRidgeField {
+  const {
+    fusedNorm,
+    fusedPreGaborConfidence,
+    fusedOrientVx,
+    fusedOrientVy,
+    residualUnreadableMask,
+    fusedCreaseMask,
+    width,
+    height,
+    mask,
+    selectedChannel,
+    fallbackWavelengthPx,
+    inkpadMode = false,
+  } = params;
+
+  const total = width * height;
+  const blockStep = Math.max(8, Math.min(16, Math.round(Math.min(width, height) * 0.018)));
+  const gridCols = Math.max(4, Math.floor(width / blockStep));
+  const gridRows = Math.max(4, Math.floor(height / blockStep));
+  const gridTotal = gridCols * gridRows;
+
+  // Smooth fused doubled-angle orientation field gently across neighborhoods
+  const smoothRadius = Math.max(3, Math.min(10, Math.round(blockStep * 0.7)));
+  const smoothVx = boxBlurFloat(fusedOrientVx, width, height, smoothRadius);
+  const smoothVy = boxBlurFloat(fusedOrientVy, width, height, smoothRadius);
+
+  // Also compute block tensor on fusedNorm to refine wavelength and fallback orientation if vector sum is tiny
+  const fusedTensor = computeBlockStructureTensor(
+    fusedNorm,
+    width,
+    height,
+    blockStep,
+    gridCols,
+    gridRows,
+  );
+
+  const estimatedLambda = estimateRidgeWavelength({
+    norm: fusedNorm,
+    width,
+    height,
+    gridCols,
+    gridRows,
+    blockStep,
+    blockAngle: fusedTensor.blockAngle,
+    blockCoherence: fusedTensor.smoothCoh,
+    mask,
+    creaseMask: fusedCreaseMask,
+    clippedMask: residualUnreadableMask,
+  });
+  const ridgeWavelengthPx =
+    Number.isFinite(estimatedLambda) && estimatedLambda >= 4.5 && estimatedLambda <= 14
+      ? Math.round(((estimatedLambda + fallbackWavelengthPx) * 0.5) * 10) / 10
+      : fallbackWavelengthPx;
+
+  const numOrientations = 16;
+  const { halfSize, size, kernels } = buildGaborBank(ridgeWavelengthPx, numOrientations);
+
+  const response = new Float32Array(total);
+  const confidence = new Float32Array(total);
+  const clippedMask = new Uint8Array(residualUnreadableMask);
+
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  let maskPixels = 0;
+  let coherentMaskPixels = 0;
+  let clippedMaskPixels = 0;
+  let creaseMaskPixels = 0;
+  let readableMaskPixels = 0;
+
+  const blockMaskPx = new Uint32Array(gridTotal);
+  const blockReadPx = new Uint32Array(gridTotal);
+  const blockClipPx = new Uint32Array(gridTotal);
+  const blockCreasePx = new Uint32Array(gridTotal);
+
+  const maxR = Math.max(mask.rx, mask.ry) * 1.12;
+  const yStart = Math.max(halfSize, Math.floor((mask.cy - maxR) * height));
+  const yEnd = Math.min(height - 1 - halfSize, Math.ceil((mask.cy + maxR) * height));
+  const xStart = Math.max(halfSize, Math.floor((mask.cx - maxR) * width));
+  const xEnd = Math.min(width - 1 - halfSize, Math.ceil((mask.cx + maxR) * width));
+
+  for (let y = yStart; y <= yEnd; y++) {
+    const gy = Math.min(gridRows - 1, Math.max(0, Math.floor(y / blockStep)));
+    const ny = y / height - mask.cy;
+    const rowOffset = y * width;
+
+    for (let x = xStart; x <= xEnd; x++) {
+      const nx = x / width - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      const dist2 = rxLoc * rxLoc + ryLoc * ryLoc;
+      if (dist2 > 1.14) continue;
+
+      const idx = rowOffset + x;
+      const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
+      const gi = gy * gridCols + gx;
+
+      if (residualUnreadableMask[idx] === 1) {
+        response[idx] = 0;
+        confidence[idx] = 0;
+        if (dist2 <= 1.0) {
+          maskPixels++;
+          clippedMaskPixels++;
+          blockMaskPx[gi]++;
+          blockClipPx[gi]++;
+        }
+        continue;
+      }
+
+      const vx = smoothVx[idx];
+      const vy = smoothVy[idx];
+      let theta =
+        vx * vx + vy * vy > 1e-6 ? 0.5 * Math.atan2(vy, vx) : fusedTensor.blockAngle[gi];
+      if (theta < 0) theta += Math.PI;
+      const orientIdx = Math.round((theta / Math.PI) * numOrientations) % numOrientations;
+      const kernel = kernels[orientIdx];
+
+      let sum = 0;
+      let kIdx = 0;
+      for (let ky = -halfSize; ky <= halfSize; ky++) {
+        const srcRow = (y + ky) * width + x - halfSize;
+        for (let kx = 0; kx < size; kx++) {
+          sum += fusedNorm[srcRow + kx] * kernel[kIdx++];
+        }
+      }
+
+      response[idx] = sum * 0.94 + fusedNorm[idx] * 0.06;
+
+      // Strictly preserve pre-Gabor fused confidence (never inflated by Gabor output!)
+      const isCreasePixel = fusedCreaseMask[idx] > 0.35;
+      let confVal = Math.max(0, Math.min(1, fusedPreGaborConfidence[idx]));
+      if (isCreasePixel) {
+        confVal = Math.min(confVal, READABLE_CONFIDENCE_THRESHOLD - 0.06);
+      }
+      confidence[idx] = confVal;
+
+      if (dist2 <= 1.0) {
+        maskPixels++;
+        blockMaskPx[gi]++;
+        if (isCreasePixel) {
+          creaseMaskPixels++;
+          blockCreasePx[gi]++;
+        }
+        if (!isCreasePixel && confVal >= 0.22) {
+          coherentMaskPixels++;
+        }
+        if (!isCreasePixel && confVal >= READABLE_CONFIDENCE_THRESHOLD) {
+          readableMaskPixels++;
+          blockReadPx[gi]++;
+        }
+      }
+    }
+  }
+
+  // Largest contiguous readable core via 4-connected BFS on fingertip blocks
+  const blockReadable = new Uint8Array(gridTotal);
+  let totalMaskBlocks = 0;
+  for (let gi = 0; gi < gridTotal; gi++) {
+    if (blockMaskPx[gi] < 6) continue;
+    totalMaskBlocks++;
+    const readFrac = blockReadPx[gi] / blockMaskPx[gi];
+    const clipFrac = blockClipPx[gi] / blockMaskPx[gi];
+    const creaseFrac = blockCreasePx[gi] / blockMaskPx[gi];
+    if (readFrac >= 0.45 && clipFrac < 0.35 && creaseFrac < 0.38) {
+      blockReadable[gi] = 1;
+    }
+  }
+
+  const visited = new Uint8Array(gridTotal);
+  const queue = new Int32Array(gridTotal);
+  let largestClusterBlocks = 0;
+  for (let gi = 0; gi < gridTotal; gi++) {
+    if (blockReadable[gi] !== 1 || visited[gi] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = gi;
+    visited[gi] = 1;
+    let clusterSize = 0;
+    while (head < tail) {
+      const curr = queue[head++];
+      clusterSize++;
+      const cx = curr % gridCols;
+      const cy = Math.floor(curr / gridCols);
+      const neighbors = [
+        cx > 0 ? curr - 1 : -1,
+        cx + 1 < gridCols ? curr + 1 : -1,
+        cy > 0 ? curr - gridCols : -1,
+        cy + 1 < gridRows ? curr + gridCols : -1,
+      ];
+      for (let k = 0; k < 4; k++) {
+        const nb = neighbors[k];
+        if (nb >= 0 && blockReadable[nb] === 1 && visited[nb] === 0) {
+          visited[nb] = 1;
+          queue[tail++] = nb;
+        }
+      }
+    }
+    if (clusterSize > largestClusterBlocks) {
+      largestClusterBlocks = clusterSize;
+    }
+  }
+
+  const denom = Math.max(1, maskPixels);
+  const ridgeCoverage = coherentMaskPixels / denom;
+  const readablePercent = Math.round((readableMaskPixels / denom) * 100);
+  const largestCorePercent = Math.round(
+    (largestClusterBlocks / Math.max(1, totalMaskBlocks)) * 100,
+  );
+  const clippedPercent = Math.round((clippedMaskPixels / denom) * 100);
+  const creasePercent = Math.round((creaseMaskPixels / denom) * 100);
+
+  let aiHallucinationRisk: AiHallucinationRisk = 'low';
+  if (readablePercent < 25 || largestCorePercent < 15 || clippedPercent >= 10) {
+    aiHallucinationRisk = 'high';
+  } else if (
+    readablePercent < 50 ||
+    largestCorePercent < 30 ||
+    clippedPercent >= 4 ||
+    (!inkpadMode && creasePercent >= 16)
+  ) {
+    aiHallucinationRisk = 'medium';
+  }
+
+  const diagnostics: ForensicDiagnostics = {
+    readablePercent,
+    largestCorePercent,
+    clippedPercent,
+    creasePercent,
+    ridgeWavelengthPx,
+    selectedChannel,
+    captureProfile: inkpadMode ? 'inkpad' : 'skin',
+    aiHallucinationRisk,
+  };
 
   return {
     width,
     height,
     response,
     confidence,
+    clippedMask,
+    creaseMask: fusedCreaseMask,
     mask,
     ridgeWavelengthPx,
     ridgeCoverage,
+    diagnostics,
   };
+}
+
+/**
+ * Renders a 1:1 RGBA authenticity confidence overlay aligned with the photo:
+ * - Emerald Green: verified coherent papillary ridges
+ * - Warm Amber: borderline or deep-crease damped zones (aging creases are NEVER green)
+ * - Crimson Red: blown-out specular glare or empty unreadable skin (no real ridge data)
+ */
+export function renderConfidenceOverlayRgba(field: CachedRidgeField): Uint8ClampedArray {
+  const { width, height, confidence, clippedMask, creaseMask, mask } = field;
+  const out = new Uint8ClampedArray(width * height * 4);
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height - mask.cy;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      if (rxLoc * rxLoc + ryLoc * ryLoc > 1.0) continue;
+
+      const idx = row + x;
+      const p = idx * 4;
+      const conf = confidence[idx];
+      const clipped = clippedMask[idx] === 1;
+      const crease = creaseMask[idx];
+
+      if (clipped || conf < 0.14) {
+        // Red: specular glare or missing ridge detail
+        out[p] = 220;
+        out[p + 1] = 38;
+        out[p + 2] = 38;
+        out[p + 3] = clipped ? 160 : 120;
+      } else if (crease > 0.35 || conf < READABLE_CONFIDENCE_THRESHOLD) {
+        // Amber: deep/parallel aging crease damped or weak contrast zone
+        out[p] = 217;
+        out[p + 1] = 119;
+        out[p + 2] = 6;
+        out[p + 3] = 115;
+      } else {
+        // Emerald Green: verified coherent papillary ridges
+        out[p] = 22;
+        out[p + 1] = 163;
+        out[p + 2] = 74;
+        out[p + 3] = 105;
+      }
+    }
+  }
+
+  return out;
 }
 
 export interface FineTuneThresholdParams {
@@ -1008,6 +2304,381 @@ export function renderHighResAlphaFromRidgeField(
   return { width: outW, height: outH, alpha };
 }
 
+export interface SilhouetteAlignmentResult {
+  status: PostMaskAlignmentStatus;
+  /** Intersection over Union [0..1] of centered, aspect-preserving 64x64 binary silhouettes */
+  iou: number;
+  /** Relative aspect-ratio difference [0..1] between AI ink silhouette and original fingertip */
+  aspectRatioDiff: number;
+}
+
+export interface AiConfidencePostMaskResult {
+  rgba: Uint8ClampedArray;
+  /** Number of dark AI pixels erased because the original photo lacked ridge evidence there */
+  erasedPixels: number;
+  totalMaskedPixels: number;
+  /** Silhouette alignment verification status ('mismatch_warning' skips blind mask shifting) */
+  alignmentStatus: PostMaskAlignmentStatus;
+  alignmentIou: number;
+  aspectRatioDiff: number;
+  /** Subtle semi-transparent diagnostic overlay highlighting zones protected/erased by post-masking */
+  erasedOverlayRgba?: Uint8ClampedArray;
+}
+
+/**
+ * Verifies geometric silhouette consistency between an AI-generated ink print and the
+ * original fingertip mask on centered, aspect-preserving 64x64 binary grids before applying
+ * spatial post-masking. Rejects shifted, rotated, cropped, or squashed AI outputs so a
+ * confidence mask is never blindly mapped onto mismatched geometry.
+ */
+export function evaluateSilhouetteAlignment(params: {
+  aiRgba: Uint8ClampedArray;
+  aiWidth: number;
+  aiHeight: number;
+  aiBounds: { x: number; y: number; width: number; height: number };
+  field: CachedRidgeField;
+  fieldBounds: { x: number; y: number; width: number; height: number };
+}): SilhouetteAlignmentResult {
+  const { aiRgba, aiWidth, aiHeight, aiBounds, field, fieldBounds } = params;
+  const aiAspect = aiBounds.width / Math.max(1, aiBounds.height);
+  const fieldAspect = fieldBounds.width / Math.max(1, fieldBounds.height);
+  const aspectRatioDiff =
+    Math.abs(aiAspect - fieldAspect) / Math.max(0.001, Math.max(aiAspect, fieldAspect));
+
+  const gridSize = 64;
+  const gridTotal = gridSize * gridSize;
+  const aiRaw = new Uint8Array(gridTotal);
+  const fieldGrid = new Uint8Array(gridTotal);
+
+  const aiCx = aiBounds.x + aiBounds.width * 0.5;
+  const aiCy = aiBounds.y + aiBounds.height * 0.5;
+  const aiSpan = Math.max(1, aiBounds.width, aiBounds.height);
+  const aiStep = aiSpan / gridSize;
+
+  const fieldCx = fieldBounds.x + fieldBounds.width * 0.5;
+  const fieldCy = fieldBounds.y + fieldBounds.height * 0.5;
+  const fieldSpan = Math.max(1, fieldBounds.width, fieldBounds.height);
+  const fieldStep = fieldSpan / gridSize;
+
+  const { width: fW, height: fH, mask } = field;
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  for (let gy = 0; gy < gridSize; gy++) {
+    const uY = gy + 0.5 - gridSize * 0.5;
+    const baseAy = aiCy + uY * aiStep;
+    const baseFy = fieldCy + uY * fieldStep;
+    const gRow = gy * gridSize;
+
+    for (let gx = 0; gx < gridSize; gx++) {
+      const uX = gx + 0.5 - gridSize * 0.5;
+      const baseAx = aiCx + uX * aiStep;
+      const baseFx = fieldCx + uX * fieldStep;
+
+      // Sample 3x3 sub-points per AI cell so dark papillary ridges register cleanly across white valleys
+      let hasInk = false;
+      for (let sy = -1; sy <= 1 && !hasInk; sy++) {
+        const py = Math.round(baseAy + sy * aiStep * 0.34);
+        if (py < 0 || py >= aiHeight) continue;
+        const rowOffset = py * aiWidth;
+        for (let sx = -1; sx <= 1; sx++) {
+          const px = Math.round(baseAx + sx * aiStep * 0.34);
+          if (px < 0 || px >= aiWidth) continue;
+          const p = (rowOffset + px) * 4;
+          const luma = 0.299 * aiRgba[p] + 0.587 * aiRgba[p + 1] + 0.114 * aiRgba[p + 2];
+          if (luma < 228) {
+            hasInk = true;
+            break;
+          }
+        }
+      }
+      if (hasInk) aiRaw[gRow + gx] = 1;
+
+      if (baseFx >= 0 && baseFx < fW && baseFy >= 0 && baseFy < fH) {
+        const nx = baseFx / fW - mask.cx;
+        const ny = baseFy / fH - mask.cy;
+        const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+        const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+        if (rxLoc * rxLoc + ryLoc * ryLoc <= 1.0) {
+          fieldGrid[gRow + gx] = 1;
+        }
+      }
+    }
+  }
+
+  // 1-cell morphological closing (dilate -> erode) on 64x64 AI grid fills thin inter-ridge valleys
+  // without expanding the outer fingerprint silhouette contour.
+  const aiDilated = new Uint8Array(gridTotal);
+  for (let y = 0; y < gridSize; y++) {
+    const y0 = Math.max(0, y - 1);
+    const y1 = Math.min(gridSize - 1, y + 1);
+    for (let x = 0; x < gridSize; x++) {
+      const x0 = Math.max(0, x - 1);
+      const x1 = Math.min(gridSize - 1, x + 1);
+      let any = 0;
+      for (let ny = y0; ny <= y1 && !any; ny++) {
+        const r = ny * gridSize;
+        for (let nx = x0; nx <= x1; nx++) {
+          if (aiRaw[r + nx] === 1) {
+            any = 1;
+            break;
+          }
+        }
+      }
+      aiDilated[y * gridSize + x] = any;
+    }
+  }
+
+  const aiClosed = new Uint8Array(gridTotal);
+  for (let y = 0; y < gridSize; y++) {
+    const y0 = Math.max(0, y - 1);
+    const y1 = Math.min(gridSize - 1, y + 1);
+    for (let x = 0; x < gridSize; x++) {
+      const x0 = Math.max(0, x - 1);
+      const x1 = Math.min(gridSize - 1, x + 1);
+      let all = 1;
+      for (let ny = y0; ny <= y1 && all; ny++) {
+        const r = ny * gridSize;
+        for (let nx = x0; nx <= x1; nx++) {
+          if (aiDilated[r + nx] === 0) {
+            all = 0;
+            break;
+          }
+        }
+      }
+      aiClosed[y * gridSize + x] = all;
+    }
+  }
+
+  let intersection = 0;
+  let union = 0;
+  for (let i = 0; i < gridTotal; i++) {
+    const a = aiClosed[i] === 1;
+    const b = fieldGrid[i] === 1;
+    if (a && b) intersection++;
+    if (a || b) union++;
+  }
+
+  const iou = union > 0 ? intersection / union : 0;
+  const status: PostMaskAlignmentStatus =
+    iou < AI_SILHOUETTE_MIN_IOU || aspectRatioDiff > AI_SILHOUETTE_MAX_ASPECT_DIFF
+      ? 'mismatch_warning'
+      : 'ok';
+
+  return {
+    status,
+    iou: Math.round(iou * 1000) / 1000,
+    aspectRatioDiff: Math.round(aspectRatioDiff * 1000) / 1000,
+  };
+}
+
+/**
+ * Hard mathematical Post-Masking for generative AI ink prints:
+ * 1. Verifies 64x64 silhouette IoU & aspect ratio whenever bounds are supplied so shifted/distorted
+ *    AI silhouettes trigger `mismatch_warning` instead of blind mask displacement.
+ * 2. Enforces strict pre-Gabor readability threshold (`AI_POST_MASK_STRICT_MIN_CONFIDENCE = 0.28`)
+ *    aligned with the Prüf-Karte so uncertain zones and ALL glare pixels (`clippedMask === 1`)
+ *    are wiped cleanly to pure `#FFFFFF` (0.0 weight on glare — zero ghosting).
+ * 3. Uses a resolution-scaled feather radius (`Math.max(2, round(maxDim * 0.0025))`) and returns
+ *    an optional diagnostic overlay showing the exact protected zones for Office inspection.
+ */
+export function applyConfidenceMaskToAiInkRgba(params: {
+  aiRgba: Uint8ClampedArray;
+  aiWidth: number;
+  aiHeight: number;
+  field: CachedRidgeField;
+  minConfidence?: number;
+  /** Optional bounding box of the fingertip ink inside aiRgba (maps proportionally to fieldBounds) */
+  aiBounds?: { x: number; y: number; width: number; height: number };
+  /** Optional bounding box of the fingertip ellipse inside field */
+  fieldBounds?: { x: number; y: number; width: number; height: number };
+  /** Explicitly enable/disable silhouette alignment guard (defaults to true when both bounds are provided) */
+  checkSilhouetteAlignment?: boolean;
+}): AiConfidencePostMaskResult {
+  const {
+    aiRgba,
+    aiWidth,
+    aiHeight,
+    field,
+    minConfidence = AI_POST_MASK_STRICT_MIN_CONFIDENCE,
+    aiBounds,
+    fieldBounds,
+    checkSilhouetteAlignment = Boolean(aiBounds && fieldBounds),
+  } = params;
+  const { width: fW, height: fH, confidence, clippedMask, mask } = field;
+  const fTotal = fW * fH;
+
+  const srcBox = aiBounds ?? { x: 0, y: 0, width: aiWidth, height: aiHeight };
+  const dstBox = fieldBounds ?? { x: 0, y: 0, width: fW, height: fH };
+
+  let alignmentStatus: PostMaskAlignmentStatus = 'ok';
+  let alignmentIou = 1;
+  let aspectRatioDiff = 0;
+
+  if (checkSilhouetteAlignment) {
+    const alignment = evaluateSilhouetteAlignment({
+      aiRgba,
+      aiWidth,
+      aiHeight,
+      aiBounds: srcBox,
+      field,
+      fieldBounds: dstBox,
+    });
+    alignmentStatus = alignment.status;
+    alignmentIou = alignment.iou;
+    aspectRatioDiff = alignment.aspectRatioDiff;
+    if (alignment.status === 'mismatch_warning') {
+      return {
+        rgba: new Uint8ClampedArray(aiRgba),
+        erasedPixels: 0,
+        totalMaskedPixels: 0,
+        alignmentStatus: 'mismatch_warning',
+        alignmentIou: alignment.iou,
+        aspectRatioDiff: alignment.aspectRatioDiff,
+      };
+    }
+  }
+
+  // Build soft validity map at field resolution using strict readability cutoff
+  const rawValid = new Float32Array(fTotal);
+  const inEllipseMask = new Uint8Array(fTotal);
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+  const rampSpan = 0.10;
+
+  for (let y = 0; y < fH; y++) {
+    const ny = y / fH - mask.cy;
+    const row = y * fW;
+    for (let x = 0; x < fW; x++) {
+      const nx = x / fW - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      const d2 = rxLoc * rxLoc + ryLoc * ryLoc;
+      if (d2 > 1.08) continue;
+
+      const idx = row + x;
+      if (d2 <= 1.0) inEllipseMask[idx] = 1;
+      if (clippedMask[idx] === 1) {
+        rawValid[idx] = 0;
+        continue;
+      }
+      const conf = confidence[idx];
+      if (conf < minConfidence) {
+        rawValid[idx] = 0;
+      } else if (conf >= minConfidence + rampSpan) {
+        rawValid[idx] = 1;
+      } else {
+        rawValid[idx] = (conf - minConfidence) / rampSpan;
+      }
+    }
+  }
+
+  // Resolution-scaled feather (~3-4px on 1200-1600px images) while forcing clipped glare strictly to 0 (#FFFFFF)
+  const fieldFeatherRadius = Math.max(2, Math.round(Math.max(fW, fH) * 0.0025));
+  const feathered = boxBlurFloat(rawValid, fW, fH, fieldFeatherRadius);
+  for (let i = 0; i < fTotal; i++) {
+    if (clippedMask[i] === 1) {
+      feathered[i] = 0;
+    }
+  }
+
+  const out = new Uint8ClampedArray(aiRgba);
+  const erasedOverlayRgba = new Uint8ClampedArray(aiWidth * aiHeight * 4);
+  let erasedPixels = 0;
+  let totalMaskedPixels = 0;
+
+  const xScale = dstBox.width / Math.max(1, srcBox.width);
+  const yScale = dstBox.height / Math.max(1, srcBox.height);
+  const maxFx = fW - 1;
+  const maxFy = fH - 1;
+
+  for (let y = 0; y < aiHeight; y++) {
+    const fyRaw = dstBox.y + (y - srcBox.y + 0.5) * yScale - 0.5;
+    const dstRow = y * aiWidth;
+
+    for (let x = 0; x < aiWidth; x++) {
+      const fxRaw = dstBox.x + (x - srcBox.x + 0.5) * xScale - 0.5;
+      let keep = 0;
+      let inEllipse = false;
+      let isGlare = false;
+
+      if (fxRaw >= 0 && fxRaw <= maxFx && fyRaw >= 0 && fyRaw <= maxFy) {
+        const x0 = Math.floor(fxRaw);
+        const y0 = Math.floor(fyRaw);
+        const x1 = Math.min(maxFx, x0 + 1);
+        const y1 = Math.min(maxFy, y0 + 1);
+        const wx = fxRaw - x0;
+        const wy = fyRaw - y0;
+        const wx0 = 1 - wx;
+        const wy0 = 1 - wy;
+        const fRow0 = y0 * fW;
+        const fRow1 = y1 * fW;
+
+        const nearIdx = Math.round(fyRaw) * fW + Math.round(fxRaw);
+        inEllipse = inEllipseMask[nearIdx] === 1;
+        isGlare = clippedMask[nearIdx] === 1;
+
+        if (isGlare) {
+          keep = 0;
+        } else {
+          keep =
+            feathered[fRow0 + x0] * wx0 * wy0 +
+            feathered[fRow0 + x1] * wx * wy0 +
+            feathered[fRow1 + x0] * wx0 * wy +
+            feathered[fRow1 + x1] * wx * wy;
+        }
+      }
+
+      if (keep >= 0.995) continue;
+
+      const p = (dstRow + x) * 4;
+      const r = out[p];
+      const g = out[p + 1];
+      const b = out[p + 2];
+      const origLuma = 0.299 * r + 0.587 * g + 0.114 * b;
+
+      if (keep < 0.25) {
+        totalMaskedPixels++;
+        if (origLuma < 210) erasedPixels++;
+      }
+
+      // Blend smoothly toward pure paper white #FFFFFF (keep===0 yields exact 255,255,255)
+      out[p] = Math.round(255 - (255 - r) * keep);
+      out[p + 1] = Math.round(255 - (255 - g) * keep);
+      out[p + 2] = Math.round(255 - (255 - b) * keep);
+      out[p + 3] = 255;
+
+      // Mark protected/erased regions inside the fingertip ellipse for optional Office visual overlay
+      if (inEllipse && keep < 0.72) {
+        const strength = Math.min(1, (0.72 - keep) / 0.72);
+        if (isGlare) {
+          erasedOverlayRgba[p] = 220;
+          erasedOverlayRgba[p + 1] = 38;
+          erasedOverlayRgba[p + 2] = 38;
+          erasedOverlayRgba[p + 3] = Math.round(118 * strength);
+        } else {
+          erasedOverlayRgba[p] = 217;
+          erasedOverlayRgba[p + 1] = 119;
+          erasedOverlayRgba[p + 2] = 6;
+          erasedOverlayRgba[p + 3] = Math.round(96 * strength);
+        }
+      }
+    }
+  }
+
+  return {
+    rgba: out,
+    erasedPixels,
+    totalMaskedPixels,
+    alignmentStatus,
+    alignmentIou,
+    aspectRatioDiff,
+    erasedOverlayRgba,
+  };
+}
+
 /**
  * Convenience all-in-one forensic extraction helper (used by unit tests & one-shot callers).
  */
@@ -1017,8 +2688,18 @@ export function extractForensicRidges(params: {
   height: number;
   fineTune: FineTuneSettings;
   explicitMask?: Partial<FingertipMask> | null;
+  inkpadMode?: boolean;
 }): ForensicExtractionResult {
-  const field = computeForensicRidgeField(params);
+  const inkpadMode = params.inkpadMode ?? params.fineTune.captureProfile === 'inkpad';
+  const field = computeForensicRidgeField({
+    rgba: params.rgba,
+    width: params.width,
+    height: params.height,
+    explicitMask: params.explicitMask,
+    channelMode: params.fineTune.channelMode ?? 'auto',
+    suppressCreases: params.fineTune.suppressCreases ?? true,
+    inkpadMode,
+  });
   const alpha = renderAlphaFromRidgeField(field, params.fineTune);
   return {
     width: field.width,
@@ -1027,5 +2708,6 @@ export function extractForensicRidges(params: {
     mask: field.mask,
     ridgeWavelengthPx: field.ridgeWavelengthPx,
     ridgeCoverage: field.ridgeCoverage,
+    diagnostics: field.diagnostics,
   };
 }

@@ -5,6 +5,28 @@ export type FieldSyncStatus = 'local_saved' | 'syncing' | 'synced';
 export type FingerType = 'Daumen' | 'Zeigefinger' | 'Mittelfinger';
 export type FingerSide = 'Links' | 'Rechts';
 
+export type SeriesRole = 'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90';
+export type SeriesSensorMode = 'gyro' | 'manual_visual';
+
+export interface CaptureSeriesMeta {
+  /** Eindeutige Gruppen-ID für alle Aufnahmen desselben Fingers in einer Serie, z. B. "grp-1798500000000-a1b2" */
+  captureGroupId: string;
+  /** Position in der Serie (0..3) */
+  seriesIndex: number;
+  /** Rolle der Aufnahme innerhalb des geführten Ablaufs */
+  seriesRole: SeriesRole;
+  /** Gemessene relative Kipp-/Drehänderung ggü. Basisbild in Grad (gerundet auf 0.1) */
+  rollDeltaDeg?: number;
+  pitchDeltaDeg?: number;
+  yawDeltaDeg?: number;
+  /** Ob die eingebaute Smartphone-LED aktiv war */
+  torchUsed: boolean;
+  /** Kennzeichnet eine automatisch oder manuell gestartete Härtefall-Serie */
+  isHardCaseSeries: true;
+  /** Ob Winkelsensor-Daten oder der manuelle/visuelle Fallback genutzt wurden */
+  sensorMode: SeriesSensorMode;
+}
+
 export interface FieldCapture {
   captureId: string;
   /** Unmodified full-resolution original JPEG Data URL */
@@ -20,6 +42,16 @@ export interface FieldCapture {
   capturedAt: string; // ISO timestamp
   width: number;
   height: number;
+  /** 'skin' for live finger camera photos, 'inkpad' for photographed paper/ink-pad cards */
+  captureSource?: 'skin' | 'inkpad';
+  /** Flat optional hard-case series metadata (backward-compatible) */
+  captureGroupId?: string;
+  seriesRole?: SeriesRole;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  isHardCaseSeries?: boolean;
+  sensorMode?: SeriesSensorMode;
 }
 
 /**
@@ -47,6 +79,10 @@ export interface FieldSettings {
   officeServerUrl: string;
   offlineSimulation: boolean;
   triggerSensitivity: TriggerSensitivity;
+  /** Optimizes exposure (starts at -0.7 EV, steps down on glare), burst stacking, and faint ridge sensitivity */
+  seniorSkinMode?: boolean;
+  /** Optional exposure compensation override in EV (-2.0 .. +0.5); null uses mode default */
+  exposureOffsetEv?: number | null;
 }
 
 const BUILD_OFFICE_SERVER_URL =
@@ -63,6 +99,8 @@ export const DEFAULT_FIELD_SETTINGS: FieldSettings = {
   officeServerUrl: BUILD_OFFICE_SERVER_URL,
   offlineSimulation: false,
   triggerSensitivity: 'normal',
+  seniorSkinMode: false,
+  exposureOffsetEv: null,
 };
 
 export const SYNC_STATUS_META: Record<

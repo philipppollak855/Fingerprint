@@ -81,3 +81,235 @@ test('Firestore rules enforce User-ID PII isolation, Team Leader governance, and
   assert.match(rules, /incoming\(\)\.createdAt == request\.time/);
   assert.match(rules, /incoming\(\)\.updatedAt == request\.time/);
 });
+
+/**
+ * Mirrors `isValidCasePhoto` and photo `allow update` key constraints parsed directly from
+ * `firestore.rules` so every required allow/reject payload in Section 7.5 is exercised in Node.
+ */
+function simulateCasePhotoValidation(
+  rules: string,
+  data: Record<string, unknown>,
+  caseId: string,
+): boolean {
+  // Confirm every rule constraint actually exists in firestore.rules
+  assert.match(rules, /'captureGroupId'/);
+  assert.match(rules, /'seriesRole'/);
+  assert.match(rules, /'seriesIndex'/);
+  assert.match(rules, /'angleDeltaDeg'/);
+  assert.match(rules, /'torchUsed'/);
+  assert.match(rules, /'isHardCaseSeries'/);
+  assert.match(rules, /'sensorMode'/);
+
+  const required = [
+    'ownerId',
+    'caseId',
+    'label',
+    'capturedAt',
+    'quality',
+    'selectedForProcessing',
+    'originalDataUrl',
+    'createdAt',
+    'updatedAt',
+  ];
+  const allowed = new Set([
+    ...required,
+    'templateId',
+    'processedMode',
+    'fineTune',
+    'fingertipMask',
+    'aiQualityNote',
+    'aiInkPrintDataUrl',
+    'approvedForHandover',
+    'captureGroupId',
+    'seriesRole',
+    'seriesIndex',
+    'angleDeltaDeg',
+    'torchUsed',
+    'isHardCaseSeries',
+    'sensorMode',
+  ]);
+  for (const k of required) {
+    if (!(k in data)) return false;
+  }
+  for (const k of Object.keys(data)) {
+    if (!allowed.has(k)) return false;
+  }
+  if (typeof data.ownerId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(data.ownerId)) return false;
+  if (data.caseId !== caseId) return false;
+  if (typeof data.label !== 'string' || data.label.length < 1 || data.label.length > 80) return false;
+  if (
+    typeof data.capturedAt !== 'string' ||
+    data.capturedAt.length < 4 ||
+    data.capturedAt.length > 20
+  ) {
+    return false;
+  }
+  if (!['Sehr scharf', 'Gut geeignet', 'Prüfen empfohlen'].includes(String(data.quality))) return false;
+  if (typeof data.selectedForProcessing !== 'boolean') return false;
+  if (
+    typeof data.originalDataUrl !== 'string' ||
+    data.originalDataUrl.length < 20 ||
+    data.originalDataUrl.length > 750000
+  ) {
+    return false;
+  }
+  if ('captureGroupId' in data) {
+    if (
+      typeof data.captureGroupId !== 'string' ||
+      data.captureGroupId.length < 4 ||
+      data.captureGroupId.length > 64 ||
+      !/^[A-Za-z0-9_-]+$/.test(data.captureGroupId)
+    ) {
+      return false;
+    }
+  }
+  if ('seriesRole' in data) {
+    if (!['base', 'tilt_left', 'tilt_right', 'torch_rot90'].includes(String(data.seriesRole))) {
+      return false;
+    }
+  }
+  if ('seriesIndex' in data) {
+    if (
+      typeof data.seriesIndex !== 'number' ||
+      !Number.isInteger(data.seriesIndex) ||
+      data.seriesIndex < 0 ||
+      data.seriesIndex > 5
+    ) {
+      return false;
+    }
+  }
+  if ('angleDeltaDeg' in data) {
+    if (
+      typeof data.angleDeltaDeg !== 'number' ||
+      !Number.isFinite(data.angleDeltaDeg) ||
+      data.angleDeltaDeg < -180 ||
+      data.angleDeltaDeg > 180
+    ) {
+      return false;
+    }
+  }
+  if ('torchUsed' in data && typeof data.torchUsed !== 'boolean') return false;
+  if ('isHardCaseSeries' in data && typeof data.isHardCaseSeries !== 'boolean') return false;
+  if ('sensorMode' in data && !['gyro', 'manual_visual'].includes(String(data.sensorMode))) {
+    return false;
+  }
+  return true;
+}
+
+test('Firestore rules accept valid CasePhoto documents both WITH and WITHOUT optional hard-case series fields', () => {
+  const rules = readRules();
+
+  // Verify exact rule predicates in firestore.rules
+  assert.match(
+    rules,
+    /data\.captureGroupId\.size\(\) >= 4 && data\.captureGroupId\.size\(\) <= 64 && data\.captureGroupId\.matches\('\^\[A-Za-z0-9_\\\\-\]\+\$'\)/,
+  );
+  assert.match(rules, /data\.seriesRole in \['base', 'tilt_left', 'tilt_right', 'torch_rot90'\]/);
+  assert.match(rules, /data\.seriesIndex is int && data\.seriesIndex >= 0 && data\.seriesIndex <= 5/);
+  assert.match(
+    rules,
+    /\(data\.angleDeltaDeg is int \|\| data\.angleDeltaDeg is float\) && data\.angleDeltaDeg >= -180 && data\.angleDeltaDeg <= 180/,
+  );
+  assert.match(rules, /data\.torchUsed is bool/);
+  assert.match(rules, /data\.isHardCaseSeries is bool/);
+  assert.match(rules, /data\.sensorMode in \['gyro', 'manual_visual'\]/);
+
+  const basePhoto: Record<string, unknown> = {
+    ownerId: 'uid_staff_1',
+    caseId: 'FA-2026-200',
+    label: 'Daumen rechts',
+    capturedAt: '2026-12-29',
+    quality: 'Sehr scharf',
+    selectedForProcessing: true,
+    originalDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(64),
+    createdAt: 'SERVER_TS',
+    updatedAt: 'SERVER_TS',
+  };
+
+  // Backward-compatible single photo without series fields
+  assert.equal(simulateCasePhotoValidation(rules, basePhoto, 'FA-2026-200'), true);
+
+  // Full hard-case series photo with all 7 optional fields
+  const seriesPhoto: Record<string, unknown> = {
+    ...basePhoto,
+    captureGroupId: 'grp-1798500000000-a1b2',
+    seriesRole: 'torch_rot90',
+    seriesIndex: 3,
+    angleDeltaDeg: 91.5,
+    torchUsed: true,
+    isHardCaseSeries: true,
+    sensorMode: 'gyro',
+  };
+  assert.equal(simulateCasePhotoValidation(rules, seriesPhoto, 'FA-2026-200'), true);
+});
+
+test('Firestore rules reject invalid series fields, oversized originalDataUrl, and post-upload series mutations on update', () => {
+  const rules = readRules();
+  const basePhoto: Record<string, unknown> = {
+    ownerId: 'uid_staff_1',
+    caseId: 'FA-2026-200',
+    label: 'Daumen rechts',
+    capturedAt: '2026-12-29',
+    quality: 'Gut geeignet',
+    selectedForProcessing: true,
+    originalDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(64),
+    createdAt: 'SERVER_TS',
+    updatedAt: 'SERVER_TS',
+  };
+
+  // Reject invalid seriesRole
+  assert.equal(
+    simulateCasePhotoValidation(rules, { ...basePhoto, seriesRole: 'invalid_role' }, 'FA-2026-200'),
+    false,
+  );
+  // Reject seriesIndex: 6 (> 5)
+  assert.equal(
+    simulateCasePhotoValidation(rules, { ...basePhoto, seriesIndex: 6 }, 'FA-2026-200'),
+    false,
+  );
+  // Reject angleDeltaDeg: 250 (> 180)
+  assert.equal(
+    simulateCasePhotoValidation(rules, { ...basePhoto, angleDeltaDeg: 250 }, 'FA-2026-200'),
+    false,
+  );
+  // Reject invalid characters in captureGroupId
+  assert.equal(
+    simulateCasePhotoValidation(
+      rules,
+      { ...basePhoto, captureGroupId: 'grp/../../bad$id' },
+      'FA-2026-200',
+    ),
+    false,
+  );
+  // Reject oversized originalDataUrl (> 750000)
+  assert.equal(
+    simulateCasePhotoValidation(
+      rules,
+      { ...basePhoto, originalDataUrl: 'data:image/jpeg;base64,' + 'A'.repeat(750050) },
+      'FA-2026-200',
+    ),
+    false,
+  );
+
+  // Verify photo `allow update` block NEVER permits mutating any of the 7 series fields
+  const photoUpdateSectionMatch = /match \/photos\/\{photoId\}[\s\S]*allow update:([\s\S]*?)allow delete:/.exec(
+    rules,
+  );
+  assert.ok(photoUpdateSectionMatch, 'Expected match /photos/{photoId} allow update block');
+  const photoUpdateBlock = photoUpdateSectionMatch[1];
+  for (const immutableSeriesKey of [
+    'captureGroupId',
+    'seriesRole',
+    'seriesIndex',
+    'angleDeltaDeg',
+    'torchUsed',
+    'isHardCaseSeries',
+    'sensorMode',
+  ]) {
+    assert.equal(
+      photoUpdateBlock.includes(`'${immutableSeriesKey}'`),
+      false,
+      `Series metadata key '${immutableSeriesKey}' must remain immutable and NOT appear in photo allow update affectedKeys`,
+    );
+  }
+});

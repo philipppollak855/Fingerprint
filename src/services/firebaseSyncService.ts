@@ -23,6 +23,8 @@ import type {
   FingerprintPhoto,
   FingertipMaskRect,
   QualityRating,
+  SeriesRole,
+  SeriesSensorMode,
   StandardAttachment,
   StyleTemplateId,
 } from '../types';
@@ -176,6 +178,72 @@ function sanitizeMask(mask?: FingertipMaskRect): FingertipMaskRect | undefined {
     ry: Math.max(0.05, Math.min(0.6, mask.ry)),
     angleDeg: Math.max(-45, Math.min(45, mask.angleDeg)),
   };
+}
+
+const VALID_CLOUD_SERIES_ROLES = new Set<SeriesRole>([
+  'base',
+  'tilt_left',
+  'tilt_right',
+  'torch_rot90',
+]);
+const VALID_CLOUD_SENSOR_MODES = new Set<SeriesSensorMode>(['gyro', 'manual_visual']);
+const CLOUD_SERIES_GROUP_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+
+/**
+ * Sanitizes optional flat hard-case series fields so outgoing Firestore writes match
+ * `firebase-blueprint.json` and `firestore.rules` verbatim and never pass `undefined`.
+ */
+function sanitizeSeriesCloudFields(src: {
+  captureGroupId?: string;
+  seriesRole?: string;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  isHardCaseSeries?: boolean;
+  sensorMode?: string;
+}): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (
+    typeof src.captureGroupId === 'string' &&
+    CLOUD_SERIES_GROUP_ID_RE.test(src.captureGroupId.trim())
+  ) {
+    out.captureGroupId = src.captureGroupId.trim();
+  }
+  if (
+    typeof src.seriesRole === 'string' &&
+    VALID_CLOUD_SERIES_ROLES.has(src.seriesRole as SeriesRole)
+  ) {
+    out.seriesRole = src.seriesRole;
+  }
+  if (
+    typeof src.seriesIndex === 'number' &&
+    Number.isInteger(src.seriesIndex) &&
+    src.seriesIndex >= 0 &&
+    src.seriesIndex <= 5
+  ) {
+    out.seriesIndex = src.seriesIndex;
+  }
+  if (
+    typeof src.angleDeltaDeg === 'number' &&
+    Number.isFinite(src.angleDeltaDeg) &&
+    src.angleDeltaDeg >= -180 &&
+    src.angleDeltaDeg <= 180
+  ) {
+    out.angleDeltaDeg = Math.round(src.angleDeltaDeg * 10) / 10;
+  }
+  if (typeof src.torchUsed === 'boolean') {
+    out.torchUsed = src.torchUsed;
+  }
+  if (typeof src.isHardCaseSeries === 'boolean') {
+    out.isHardCaseSeries = src.isHardCaseSeries;
+  }
+  if (
+    typeof src.sensorMode === 'string' &&
+    VALID_CLOUD_SENSOR_MODES.has(src.sensorMode as SeriesSensorMode)
+  ) {
+    out.sensorMode = src.sensorMode;
+  }
+  return out;
 }
 
 function mapDocToCaseItem(caseId: string, d: Record<string, unknown>, photos: FingerprintPhoto[]): CaseItem {
@@ -349,6 +417,12 @@ export async function uploadFieldCaseToCloud(
     handleFirestoreError(error, OperationType.LIST, photosColPath);
   }
 
+  const hadExistingPhotosBefore = existingPhotoIds.size > 0;
+  const firstUploadGroupId =
+    !hadExistingPhotosBefore && fieldCase.captures[0]?.captureGroupId
+      ? fieldCase.captures[0].captureGroupId.trim()
+      : null;
+
   let uploadedPhotos = 0;
   for (let i = 0; i < fieldCase.captures.length; i++) {
     const cap = fieldCase.captures[i];
@@ -358,6 +432,11 @@ export async function uploadFieldCaseToCloud(
     const compressedDataUrl = await compressDataUrlForCloud(cap.originalDataUrl);
     const photoPath = `${photosColPath}/${photoDocId}`;
     const photoRef = doc(db, 'cases', caseDocId, 'photos', photoDocId);
+    const seriesFields = sanitizeSeriesCloudFields(cap);
+    const selectedInitial =
+      !hadExistingPhotosBefore &&
+      (uploadedPhotos === 0 ||
+        (firstUploadGroupId !== null && seriesFields.captureGroupId === firstUploadGroupId));
 
     try {
       await setDoc(photoRef, {
@@ -366,9 +445,10 @@ export async function uploadFieldCaseToCloud(
         label: clampStr(cap.fingerLabel || `Fingerabdruck ${i + 1}`, 80),
         capturedAt: clampStr(cap.capturedAt.slice(0, 10), 20) || capturedAt,
         quality: mapQualityRating(cap.qualityScore),
-        selectedForProcessing: existingPhotoIds.size === 0 && uploadedPhotos === 0,
+        selectedForProcessing: selectedInitial,
         originalDataUrl: compressedDataUrl,
         fineTune: sanitizeFineTune(DEFAULT_FINE_TUNE),
+        ...seriesFields,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -572,6 +652,7 @@ export async function upsertPhotoToCloud(
 
   if (!snap.exists()) {
     const compressed = await compressDataUrlForCloud(photo.originalDataUrl);
+    const seriesFields = sanitizeSeriesCloudFields(photo);
     try {
       await setDoc(photoRef, {
         ownerId: user.uid,
@@ -581,6 +662,7 @@ export async function upsertPhotoToCloud(
         quality: photo.quality || 'Gut geeignet',
         originalDataUrl: compressed,
         ...optionalUpdate,
+        ...seriesFields,
         createdAt: serverTimestamp(),
       });
       if (uploadedInkSource) {
@@ -747,6 +829,15 @@ export async function fetchCloudCasePhotos(
       if (cloudAiInk) {
         syncedAiInkByPhotoKey.set(`${caseDocId}/${docSnap.id}`, cloudAiInk);
       }
+      const rawSeries = sanitizeSeriesCloudFields({
+        captureGroupId: typeof d.captureGroupId === 'string' ? d.captureGroupId : undefined,
+        seriesRole: typeof d.seriesRole === 'string' ? d.seriesRole : undefined,
+        seriesIndex: typeof d.seriesIndex === 'number' ? d.seriesIndex : undefined,
+        angleDeltaDeg: typeof d.angleDeltaDeg === 'number' ? d.angleDeltaDeg : undefined,
+        torchUsed: typeof d.torchUsed === 'boolean' ? d.torchUsed : undefined,
+        isHardCaseSeries: typeof d.isHardCaseSeries === 'boolean' ? d.isHardCaseSeries : undefined,
+        sensorMode: typeof d.sensorMode === 'string' ? d.sensorMode : undefined,
+      });
       photos.push({
         id: docSnap.id,
         label: String(d.label || 'Fingerabdruck'),
@@ -762,6 +853,23 @@ export async function fetchCloudCasePhotos(
         aiInkPrintDataUrl: cloudAiInk,
         exportInkJpgDataUrl: cloudAiInk,
         approvedForHandover: typeof d.approvedForHandover === 'boolean' ? d.approvedForHandover : undefined,
+        ...(typeof rawSeries.captureGroupId === 'string'
+          ? { captureGroupId: rawSeries.captureGroupId }
+          : {}),
+        ...(typeof rawSeries.seriesRole === 'string'
+          ? { seriesRole: rawSeries.seriesRole as SeriesRole }
+          : {}),
+        ...(typeof rawSeries.seriesIndex === 'number' ? { seriesIndex: rawSeries.seriesIndex } : {}),
+        ...(typeof rawSeries.angleDeltaDeg === 'number'
+          ? { angleDeltaDeg: rawSeries.angleDeltaDeg }
+          : {}),
+        ...(typeof rawSeries.torchUsed === 'boolean' ? { torchUsed: rawSeries.torchUsed } : {}),
+        ...(typeof rawSeries.isHardCaseSeries === 'boolean'
+          ? { isHardCaseSeries: rawSeries.isHardCaseSeries }
+          : {}),
+        ...(typeof rawSeries.sensorMode === 'string'
+          ? { sensorMode: rawSeries.sensorMode as SeriesSensorMode }
+          : {}),
       });
     });
     return photos;

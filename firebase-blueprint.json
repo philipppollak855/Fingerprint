@@ -519,6 +519,39 @@
           "type": "boolean",
           "description": "Whether this photo is approved for handover."
         },
+        "captureGroupId": {
+          "type": "string",
+          "description": "Optional group ID linking multiple angle/LED captures of the same finger in a hard-case series (immutable after upload).",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_\\-]+$"
+        },
+        "seriesRole": {
+          "type": "string",
+          "description": "Optional role of this capture inside a hard-case series (immutable after upload).",
+          "enum": ["base", "tilt_left", "tilt_right", "torch_rot90"]
+        },
+        "seriesIndex": {
+          "type": "integer",
+          "description": "Optional zero-based position (0..5) inside a hard-case series (immutable after upload)."
+        },
+        "angleDeltaDeg": {
+          "type": "number",
+          "description": "Optional dominant relative tilt or rotation delta in degrees (-180..180) vs base frame (immutable after upload)."
+        },
+        "torchUsed": {
+          "type": "boolean",
+          "description": "Optional flag indicating whether built-in smartphone LED was active during capture (immutable after upload)."
+        },
+        "isHardCaseSeries": {
+          "type": "boolean",
+          "description": "Optional flag marking photos captured as part of a guided hard-case series (immutable after upload)."
+        },
+        "sensorMode": {
+          "type": "string",
+          "description": "Optional orientation guidance mode used during capture (immutable after upload).",
+          "enum": ["gyro", "manual_visual"]
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

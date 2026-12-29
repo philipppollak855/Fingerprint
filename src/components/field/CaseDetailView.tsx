@@ -9,6 +9,7 @@ import {
   Contrast,
   Download,
   Eye,
+  Layers,
   Loader2,
   LogIn,
   Trash2,
@@ -16,6 +17,10 @@ import {
 import type { FieldCase } from '../../field/types';
 import { formatGermanDateTime, formatSortedPersonName } from '../../field/nameParser';
 import { exportCaseAsDesktopZip } from '../../services/syncService';
+import {
+  getSeriesRoleLabel,
+  groupFieldCapturesBySeries,
+} from '../../utils/seriesGrouping';
 import { SyncStatusBadge } from './VaultHome';
 
 interface CaseDetailViewProps {
@@ -29,6 +34,7 @@ interface CaseDetailViewProps {
   onBack: () => void;
   onAddMoreFingers: () => void;
   onDeleteCapture: (captureId: string) => void;
+  onDeleteCaptureGroup?: (captureGroupId: string) => void;
   onDeleteCase?: () => void;
   onSendToOffice: () => void;
 }
@@ -44,11 +50,14 @@ export function CaseDetailView({
   onBack,
   onAddMoreFingers,
   onDeleteCapture,
+  onDeleteCaptureGroup,
   onDeleteCase,
   onSendToOffice,
 }: CaseDetailViewProps) {
   const [showContrastMap, setShowContrastMap] = useState<Record<string, boolean>>({});
+  const [selectedGroupAngle, setSelectedGroupAngle] = useState<Record<string, number>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDeleteGroupId, setConfirmDeleteGroupId] = useState<string | null>(null);
   const [confirmDeleteCase, setConfirmDeleteCase] = useState(false);
   const [zipBusy, setZipBusy] = useState(false);
   const [zipNotice, setZipNotice] = useState<string | null>(null);
@@ -56,6 +65,8 @@ export function CaseDetailView({
   // Mobile zero-scroll step state: 0 = Aufnahmen (single-stage carousel), 1 = Übertragen & Export
   const [mobileTab, setMobileTab] = useState<0 | 1>(0);
   const [mobileCaptureIdx, setMobileCaptureIdx] = useState(0);
+
+  const groupedEntries = groupFieldCapturesBySeries(fieldCase.captures);
 
   useEffect(() => {
     if (mobileCaptureIdx >= fieldCase.captures.length) {
@@ -180,6 +191,11 @@ export function CaseDetailView({
                     <div className="min-w-0">
                       <p className="truncate text-sm font-semibold text-[#23221F]">
                         {mobileCaptureIdx + 1}. {activeMobileCapture.fingerLabel}
+                        {activeMobileCapture.seriesRole && (
+                          <span className="ml-1.5 inline-flex items-center rounded-md bg-[#EDF3F0] px-1.5 py-0.5 text-[10px] font-semibold text-[#234334]">
+                            {getSeriesRoleLabel(activeMobileCapture.seriesRole)}
+                          </span>
+                        )}
                       </p>
                       <p className="truncate text-[11px] font-medium text-[#2E5C42]">
                         {activeMobileCapture.qualityLabel}
@@ -623,7 +639,162 @@ export function CaseDetailView({
             </div>
           ) : (
             <div className="grid grid-cols-3 gap-4">
-              {fieldCase.captures.map((cap, idx) => {
+              {groupedEntries.map((entry, idx) => {
+                if (entry.kind === 'series') {
+                  const activeAngleIdx = Math.min(
+                    selectedGroupAngle[entry.groupId] ?? 0,
+                    entry.items.length - 1,
+                  );
+                  const cap = entry.items[activeAngleIdx] ?? entry.items[0];
+                  const showContrast = Boolean(showContrastMap[cap.captureId]);
+                  const isConfirmingShot = confirmDeleteId === cap.captureId;
+                  const isConfirmingGroup = confirmDeleteGroupId === entry.groupId;
+
+                  return (
+                    <article
+                      key={entry.groupId}
+                      data-testid={`field-series-card-${entry.groupId}`}
+                      className="flex flex-col overflow-hidden rounded-2xl border border-[#C8D7CE] bg-white"
+                    >
+                      <div className="relative aspect-[4/4.6] bg-[#181715]">
+                        <img
+                          src={
+                            showContrast && cap.contrastPreviewDataUrl
+                              ? cap.contrastPreviewDataUrl
+                              : cap.originalDataUrl
+                          }
+                          alt={`${entry.label} – ${getSeriesRoleLabel(cap.seriesRole)}`}
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-contain"
+                        />
+                        <span className="absolute top-3 left-3 inline-flex items-center gap-1 rounded-lg bg-[#1F3D2F]/90 px-2.5 py-1 text-xs font-semibold text-[#ECFDF5] backdrop-blur-xs">
+                          <Layers className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            Serie ({entry.items.length} Winkel{entry.hasTorch ? ' · Licht' : ''})
+                          </span>
+                        </span>
+                      </div>
+
+                      <div className="space-y-3 p-4">
+                        <div>
+                          <h4 className="text-base font-semibold text-[#23221F]">
+                            {idx + 1}. {entry.label} · Serie ({entry.items.length} Winkel)
+                          </h4>
+                          <p className="mt-0.5 text-xs text-[#2E5C42] font-medium">
+                            {getSeriesRoleLabel(cap.seriesRole)} · {cap.qualityLabel}
+                          </p>
+                        </div>
+
+                        {/* Angle selector strip */}
+                        <div className="flex flex-wrap items-center gap-1">
+                          {entry.items.map((member, mIdx) => (
+                            <button
+                              key={member.captureId}
+                              type="button"
+                              onClick={() =>
+                                setSelectedGroupAngle((prev) => ({
+                                  ...prev,
+                                  [entry.groupId]: mIdx,
+                                }))
+                              }
+                              className={`rounded-lg px-2 py-1 text-[11px] font-semibold transition-colors ${
+                                mIdx === activeAngleIdx
+                                  ? 'bg-[#4A6B5D] text-white'
+                                  : 'border border-[#E5E0D5] bg-[#FAF8F4] text-[#46443F] hover:bg-[#EFEBE2]'
+                              }`}
+                            >
+                              {getSeriesRoleLabel(member.seriesRole)}
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setShowContrastMap((prev) => ({
+                                ...prev,
+                                [cap.captureId]: !prev[cap.captureId],
+                              }))
+                            }
+                            className="flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-[#DDD7CA] bg-[#FAF8F4] px-2.5 text-xs font-semibold text-[#2F2D29] hover:bg-[#EFEBE2]"
+                          >
+                            {showContrast ? (
+                              <>
+                                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Original</span>
+                              </>
+                            ) : (
+                              <>
+                                <Contrast className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>Linien</span>
+                              </>
+                            )}
+                          </button>
+
+                          {isConfirmingShot ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteCapture(cap.captureId);
+                                setConfirmDeleteId(null);
+                              }}
+                              className="min-h-[42px] rounded-xl bg-[#B42318] px-2.5 text-xs font-semibold text-white"
+                            >
+                              Winkel löschen
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(cap.captureId)}
+                              title="Nur diesen einzelnen Winkel löschen"
+                              aria-label={`${getSeriesRoleLabel(cap.seriesRole)} löschen`}
+                              className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl border border-[#EAE4D9] text-[#78746B] hover:border-[#E5C1BC] hover:bg-[#FDF2F2] hover:text-[#B42318]"
+                            >
+                              <Trash2 className="h-4 w-4" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+
+                        {onDeleteCaptureGroup && (
+                          <div className="flex justify-end">
+                            {isConfirmingGroup ? (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteGroupId(null)}
+                                  className="rounded-lg border border-[#DCD6C9] bg-white px-2 py-1 text-[11px] font-medium text-[#46443F]"
+                                >
+                                  Abbrechen
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeleteCaptureGroup(entry.groupId);
+                                    setConfirmDeleteGroupId(null);
+                                  }}
+                                  className="rounded-lg bg-[#B42318] px-2 py-1 text-[11px] font-semibold text-white"
+                                >
+                                  Ganze Serie löschen
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteGroupId(entry.groupId)}
+                                className="text-[11px] font-medium text-[#8B4B4B] hover:text-[#B42318]"
+                              >
+                                Ganze Serie entfernen
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                }
+
+                const cap = entry.item;
                 const showContrast = Boolean(showContrastMap[cap.captureId]);
                 const isConfirming = confirmDeleteId === cap.captureId;
 

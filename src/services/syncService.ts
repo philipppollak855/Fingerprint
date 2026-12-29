@@ -52,6 +52,16 @@ function stripCaptureForUpload(cap: FieldCapture) {
     capturedAt: cap.capturedAt,
     width: cap.width,
     height: cap.height,
+    ...(cap.captureSource ? { captureSource: cap.captureSource } : {}),
+    ...(cap.captureGroupId ? { captureGroupId: cap.captureGroupId } : {}),
+    ...(cap.seriesRole ? { seriesRole: cap.seriesRole } : {}),
+    ...(typeof cap.seriesIndex === 'number' ? { seriesIndex: cap.seriesIndex } : {}),
+    ...(typeof cap.angleDeltaDeg === 'number' ? { angleDeltaDeg: cap.angleDeltaDeg } : {}),
+    ...(typeof cap.torchUsed === 'boolean' ? { torchUsed: cap.torchUsed } : {}),
+    ...(typeof cap.isHardCaseSeries === 'boolean'
+      ? { isHardCaseSeries: cap.isHardCaseSeries }
+      : {}),
+    ...(cap.sensorMode ? { sensorMode: cap.sensorMode } : {}),
   };
 }
 
@@ -221,6 +231,16 @@ export async function exportCaseAsDesktopZip(fieldCase: FieldCase): Promise<{
       height: cap.height,
       originalFile: `original/${origFilename}`,
       contrastPreviewFile: `vorschau/${previewFilename}`,
+      ...(cap.captureSource ? { captureSource: cap.captureSource } : {}),
+      ...(cap.captureGroupId ? { captureGroupId: cap.captureGroupId } : {}),
+      ...(cap.seriesRole ? { seriesRole: cap.seriesRole } : {}),
+      ...(typeof cap.seriesIndex === 'number' ? { seriesIndex: cap.seriesIndex } : {}),
+      ...(typeof cap.angleDeltaDeg === 'number' ? { angleDeltaDeg: cap.angleDeltaDeg } : {}),
+      ...(typeof cap.torchUsed === 'boolean' ? { torchUsed: cap.torchUsed } : {}),
+      ...(typeof cap.isHardCaseSeries === 'boolean'
+        ? { isHardCaseSeries: cap.isHardCaseSeries }
+        : {}),
+      ...(cap.sensorMode ? { sensorMode: cap.sensorMode } : {}),
     };
   });
 

@@ -171,6 +171,10 @@ export interface FrozenShotVerificationInput {
   previewQualityLevel?: CaptureQualityLevel;
   /** 0..100 native 1:1 unscaled optical sharpness score from snapshot center crop */
   nativeSharpnessScore?: number;
+  /** True when blown-out specular highlights were detected inside the fingertip core */
+  highlightClippingDetected?: boolean;
+  /** Gently relaxes thresholds for faint elderly skin while keeping glare rejection strict */
+  seniorSkinMode?: boolean;
 }
 
 export interface FrozenShotVerificationResult {
@@ -182,18 +186,19 @@ export interface FrozenShotVerificationResult {
 
 /**
  * Strictly evaluates a frozen high-resolution still frame immediately after capture.
- * Auto-triggered shots MUST pass exposure, ridge clarity, ridge coverage, preview quality,
- * AND native 1:1 unscaled focus crispness. If any check fails, the frozen shot is rejected,
- * autofocus is triggered, and the camera immediately returns to live mode.
+ * Auto-triggered shots MUST pass exposure, highlight clipping, ridge clarity, ridge coverage,
+ * preview quality, AND native 1:1 unscaled focus crispness. If any check fails, the frozen shot
+ * is rejected, autofocus is triggered, and the camera immediately returns to live mode.
  * Manual shutter presses always allow the operator to proceed while reporting crispness honestly.
  */
 export function evaluateFrozenShot(
   input: FrozenShotVerificationInput,
 ): FrozenShotVerificationResult {
-  const minScore = input.sensitivity === 'gentle' ? 36 : 42;
-  const minCoverage = input.sensitivity === 'gentle' ? 0.13 : 0.16;
-  const minNativeFocus = input.sensitivity === 'gentle' ? 22 : 26;
+  const minScore = input.seniorSkinMode ? 28 : input.sensitivity === 'gentle' ? 36 : 42;
+  const minCoverage = input.seniorSkinMode ? 0.11 : input.sensitivity === 'gentle' ? 0.13 : 0.16;
+  const minNativeFocus = input.seniorSkinMode ? 17 : input.sensitivity === 'gentle' ? 22 : 26;
 
+  const noGlare = !input.highlightClippingDetected;
   const coverageOk = input.ridgeCoverage === undefined || input.ridgeCoverage >= minCoverage;
   const previewOk =
     input.previewQualityLevel === undefined || input.previewQualityLevel !== 'poor';
@@ -201,6 +206,7 @@ export function evaluateFrozenShot(
     input.nativeSharpnessScore === undefined || input.nativeSharpnessScore >= minNativeFocus;
 
   const isCrisp =
+    noGlare &&
     input.lightOk &&
     input.sharpnessOk &&
     input.sharpnessScore >= minScore &&
@@ -230,8 +236,10 @@ export function evaluateFrozenShot(
     accepted: false,
     isCrisp: false,
     shouldRefocus: true,
-    feedbackText: !input.lightOk
-      ? 'Licht unruhig – fokussiere neu…'
-      : 'Unscharf – fokussiere neu…',
+    feedbackText: input.highlightClippingDetected
+      ? 'Spiegelung erkannt – Winkel leicht drehen…'
+      : !input.lightOk
+        ? 'Licht unruhig – fokussiere neu…'
+        : 'Unscharf – fokussiere neu…',
   };
 }

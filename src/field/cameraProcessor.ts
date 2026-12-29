@@ -3,6 +3,13 @@ import {
   type FingerprintPattern,
 } from '../utils/fingerprintGenerator';
 import {
+  computeForensicRidgeField,
+  renderConfidenceOverlayRgba,
+  selectOptimalRidgeChannel,
+  type ForensicDiagnostics,
+} from '../utils/fingerprintExtractor';
+import type { RidgeChannelMode } from '../types';
+import {
   analyzeOvalFrame,
   type CaptureQualityLevel,
 } from './qualityAnalyzer';
@@ -16,8 +23,8 @@ let liveLineSat: Int32Array | null = null;
 
 /**
  * Renders a real-time local-adaptive grayscale ridge view directly onto a target 2D context.
- * Uses pre-allocated Int32Array Summed-Area Table + skin-ridge channel (Green+Blue) with
- * zero per-frame allocations so mobile live Linien-Modus runs smoothly in ~2-3 ms/frame.
+ * Uses pre-allocated Int32Array Summed-Area Table + skin-ridge channel (Green+Blue, Green, or Blue)
+ * with zero per-frame allocations so mobile live Linien-Modus runs smoothly in ~2-3 ms/frame.
  */
 export function renderLiveLineOverlay(params: {
   sourceCanvas?: HTMLCanvasElement;
@@ -25,8 +32,19 @@ export function renderLiveLineOverlay(params: {
   width: number;
   height: number;
   contrastLevel: number; // 0..100, default 65
+  channelMode?: RidgeChannelMode;
+  /** Neutral paper/ink luminance mode for photographed inkpad stamps */
+  inkpadMode?: boolean;
 }) {
-  const { sourceCanvas, targetCtx, width, height, contrastLevel } = params;
+  const {
+    sourceCanvas,
+    targetCtx,
+    width,
+    height,
+    contrastLevel,
+    channelMode = 'gb',
+    inkpadMode = false,
+  } = params;
   if (sourceCanvas) {
     targetCtx.drawImage(sourceCanvas, 0, 0, width, height);
   }
@@ -45,9 +63,31 @@ export function renderLiveLineOverlay(params: {
   const gray = liveLineGray;
   const sat = liveLineSat;
 
-  // Skin-ridge weighted integer channel (~0.66*G + 0.34*B) makes faint ridges pop cleanly
-  for (let i = 0, p = 0; i < total; i++, p += 4) {
-    gray[i] = (data[p + 1] * 170 + data[p + 2] * 86) >> 8;
+  if (inkpadMode) {
+    // Neutral luminance captures black, dark blue, and dark red ink evenly on white paper
+    for (let i = 0, p = 0; i < total; i++, p += 4) {
+      gray[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+    }
+  } else {
+    const resolvedChannel =
+      channelMode === 'auto'
+        ? selectOptimalRidgeChannel(data, width, height, 'auto').selectedChannel
+        : channelMode;
+
+    if (resolvedChannel === 'green') {
+      for (let i = 0, p = 0; i < total; i++, p += 4) {
+        gray[i] = data[p + 1];
+      }
+    } else if (resolvedChannel === 'blue') {
+      for (let i = 0, p = 0; i < total; i++, p += 4) {
+        gray[i] = data[p + 2];
+      }
+    } else {
+      // Skin-ridge weighted integer channel (~0.66*G + 0.34*B) makes faint ridges pop cleanly
+      for (let i = 0, p = 0; i < total; i++, p += 4) {
+        gray[i] = (data[p + 1] * 170 + data[p + 2] * 86) >> 8;
+      }
+    }
   }
 
   // Clear first row of SAT
@@ -99,21 +139,36 @@ export function renderLiveLineOverlay(params: {
 }
 
 /**
- * Generates a lightweight high-contrast grayscale preview Data URL from an unmodified original photo
+ * Generates a lightweight high-contrast grayscale preview Data URL from an unmodified original photo,
+ * renders the 1:1 authenticity confidence overlay (green = readable ridges, red = glare/unreadable),
  * AND evaluates genuine papillary ridge visibility on the actual captured photo.
  */
 export function createContrastPreviewDataUrl(
   originalDataUrl: string,
   contrastLevel = 68,
   sensitivity: TriggerSensitivity = 'normal',
+  options?: {
+    channelMode?: RidgeChannelMode;
+    seniorSkinMode?: boolean;
+    /** Dedicated Paper/Ink profile for photographed inkpad stamps */
+    inkpadMode?: boolean;
+  },
 ): Promise<{
   previewDataUrl: string;
+  confidenceOverlayDataUrl: string;
   width: number;
   height: number;
   qualityScore: number;
   qualityLabel: string;
   qualityLevel: CaptureQualityLevel;
+  highlightClippingDetected: boolean;
+  highlightClipRatio: number;
+  diagnostics: ForensicDiagnostics;
 }> {
+  const channelMode = options?.channelMode ?? 'auto';
+  const seniorSkinMode = options?.seniorSkinMode ?? false;
+  const inkpadMode = options?.inkpadMode ?? false;
+
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -169,7 +224,38 @@ export function createContrastPreviewDataUrl(
         height: evalCanvas.height,
         prevLuma: null,
         sensitivity,
+        seniorSkinMode,
       });
+
+      // Compute compact forensic diagnostics + 1:1 confidence overlay for Review Prüf-Karte
+      const diagMax = 320;
+      const diagScale = Math.min(1, diagMax / Math.max(pw, ph));
+      const dw = Math.max(64, Math.round(pw * diagScale));
+      const dh = Math.max(64, Math.round(ph * diagScale));
+      const diagCanvas = document.createElement('canvas');
+      diagCanvas.width = dw;
+      diagCanvas.height = dh;
+      const dctx = diagCanvas.getContext('2d', { willReadFrequently: true })!;
+      dctx.drawImage(srcCanvas, 0, 0, dw, dh);
+      const diagRgba = dctx.getImageData(0, 0, dw, dh).data;
+
+      const ridgeField = computeForensicRidgeField({
+        rgba: diagRgba,
+        width: dw,
+        height: dh,
+        channelMode: inkpadMode ? 'auto' : channelMode,
+        suppressCreases: !inkpadMode,
+        inkpadMode,
+      });
+
+      const confCanvas = document.createElement('canvas');
+      confCanvas.width = dw;
+      confCanvas.height = dh;
+      const cctx = confCanvas.getContext('2d')!;
+      const confImg = cctx.createImageData(dw, dh);
+      confImg.data.set(renderConfidenceOverlayRgba(ridgeField));
+      cctx.putImageData(confImg, 0, 0);
+      const confidenceOverlayDataUrl = confCanvas.toDataURL('image/png');
 
       const outCanvas = document.createElement('canvas');
       outCanvas.width = pw;
@@ -181,15 +267,48 @@ export function createContrastPreviewDataUrl(
         width: pw,
         height: ph,
         contrastLevel,
+        channelMode: ridgeField.diagnostics.selectedChannel,
+        inkpadMode,
       });
+
+      let qualityScore = metrics.sharpnessScore;
+      let qualityLabel = metrics.qualityRatingText;
+      let qualityLevel: CaptureQualityLevel = metrics.qualityLevel;
+      let highlightClippingDetected = metrics.highlightClippingDetected;
+      let highlightClipRatio = metrics.highlightClipRatio;
+
+      if (inkpadMode) {
+        // White paper is intentional background, never specular skin glare
+        highlightClippingDetected = false;
+        highlightClipRatio = 0;
+        const readable = ridgeField.diagnostics.readablePercent;
+        const core = ridgeField.diagnostics.largestCorePercent;
+        if (readable >= 45 && core >= 25) {
+          qualityLevel = 'good';
+          qualityScore = Math.max(72, Math.min(96, Math.round(50 + readable * 0.5)));
+          qualityLabel = 'Tuschpad-Abdruck klar lesbar';
+        } else if (readable >= 25 && core >= 15) {
+          qualityLevel = 'fair';
+          qualityScore = Math.max(54, Math.min(78, Math.round(42 + readable * 0.5)));
+          qualityLabel = 'Tuschpad-Abdruck brauchbar';
+        } else {
+          qualityLevel = 'poor';
+          qualityScore = Math.max(24, Math.min(45, Math.round(20 + readable * 0.6)));
+          qualityLabel = 'Wenig klare Linien im Tuschpad-Foto';
+        }
+      }
 
       resolve({
         previewDataUrl: outCanvas.toDataURL('image/jpeg', 0.88),
+        confidenceOverlayDataUrl,
         width: origW,
         height: origH,
-        qualityScore: metrics.sharpnessScore,
-        qualityLabel: metrics.qualityRatingText,
-        qualityLevel: metrics.qualityLevel,
+        qualityScore,
+        qualityLabel,
+        qualityLevel,
+        highlightClippingDetected,
+        highlightClipRatio,
+        diagnostics: ridgeField.diagnostics,
       });
     };
     img.onerror = () => reject(new Error('Aufnahme konnte nicht verarbeitet werden.'));
@@ -197,12 +316,12 @@ export function createContrastPreviewDataUrl(
   });
 }
 
-export type DemoCameraCondition = 'optimal' | 'shaky' | 'dark';
+export type DemoCameraCondition = 'optimal' | 'shaky' | 'dark' | 'glare';
 
 /**
  * Generates a realistic live camera simulation canvas when no physical rear camera is available
  * (e.g. desktop testing or denied camera permission), so the entire live quality ring,
- * 0.6s auto-trigger, zoom, torch, and Linien-Ansicht work identically to a real Android phone.
+ * auto-trigger, zoom, torch, glare warning, and Linien-Ansicht work identically to a real phone.
  */
 export class SimulatedFingerprintCamera {
   private baseImg: HTMLImageElement | null = null;
@@ -245,7 +364,7 @@ export class SimulatedFingerprintCamera {
 
     if (!this.baseImg) return;
 
-    // Continuous hand jitter only in 'shaky' test mode; steady in 'optimal' and 'dark' modes.
+    // Continuous hand jitter only in 'shaky' test mode; steady in 'optimal', 'dark', and 'glare'.
     const swayFactor = condition === 'shaky' ? 1 : 0;
     const swayX = Math.sin(elapsed * 13) * 18 * swayFactor;
     const swayY = Math.cos(elapsed * 11) * 14 * swayFactor;
@@ -267,10 +386,32 @@ export class SimulatedFingerprintCamera {
       ctx.filter = 'none';
     }
     ctx.drawImage(this.baseImg, dx, dy, drawW, drawH);
+
+    // Simulate blown-out specular glare streak (typical with black gloves + frontal LED light)
+    if (condition === 'glare') {
+      ctx.filter = 'none';
+      const grad = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.48,
+        width * 0.04,
+        width * 0.5,
+        height * 0.48,
+        width * 0.24,
+      );
+      grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+      grad.addColorStop(0.55, 'rgba(255, 254, 252, 0.96)');
+      grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+    }
     ctx.restore();
   }
 
-  public captureFullResolution(zoom: number, torchOn: boolean): {
+  public captureFullResolution(
+    zoom: number,
+    torchOn: boolean,
+    condition: DemoCameraCondition = 'optimal',
+  ): {
     dataUrl: string;
     width: number;
     height: number;
@@ -287,7 +428,7 @@ export class SimulatedFingerprintCamera {
       height,
       zoom,
       torchOn,
-      condition: 'optimal',
+      condition,
     });
     return {
       dataUrl: canvas.toDataURL('image/jpeg', 0.94),

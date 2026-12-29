@@ -11,6 +11,10 @@ export interface OvalQualityMetrics {
   lightOk: boolean;
   steadyOk: boolean;
   backlightDetected: boolean;
+  /** Fraction (0..1) of blown-out specular highlight pixels inside the inner fingertip core */
+  highlightClipRatio: number;
+  /** True when specular glare (>4.5% clipped core pixels) destroys ridge detail */
+  highlightClippingDetected: boolean;
   /** Fraction (0..1) of fingertip core blocks containing coherent periodic papillary ridges */
   ridgeCoverage: number;
   /** Median papillary ridge period in pixels on the analysis canvas (optical distance ruler for auto-zoom) */
@@ -126,8 +130,11 @@ export function analyzeOvalFrame(params: {
   prevLuma: Float32Array | null;
   sensitivity: TriggerSensitivity;
   stillnessLevel?: StillnessLevel;
+  /** Enables gentler contrast thresholds for faint elderly skin ridges while keeping glare rejection strict */
+  seniorSkinMode?: boolean;
 }): OvalQualityMetrics {
-  const { rgba, width, height, prevLuma, sensitivity, stillnessLevel } = params;
+  const { rgba, width, height, prevLuma, sensitivity, stillnessLevel, seniorSkinMode = false } =
+    params;
   const total = width * height;
   const lumaFrame = new Float32Array(total);
   const skinRidge = new Float32Array(total);
@@ -154,6 +161,7 @@ export function analyzeOvalFrame(params: {
   let coreLumaSum = 0;
   let coreDarkPixels = 0;
   let coreBrightPixels = 0;
+  let coreClippedPixels = 0;
   let motionSum = 0;
 
   let outerCount = 0;
@@ -180,6 +188,14 @@ export function analyzeOvalFrame(params: {
         coreLumaSum += c;
         if (c < 52) coreDarkPixels++;
         if (c > 240) coreBrightPixels++;
+        const p = idx * 4;
+        const r = rgba[p];
+        const g = rgba[p + 1];
+        const b = rgba[p + 2];
+        const minChan = r <= g ? (r <= b ? r : b) : g <= b ? g : b;
+        // True specular white glare washes out all channels (minRGB >= 242) or saturates the
+        // Green ridge channel (G >= 248). High R alone on reddish elderly skin is NOT glare!
+        if (minChan >= 242 || g >= 248 || (c >= 246 && g >= 242)) coreClippedPixels++;
         if (hasPrev && prevLuma) {
           motionSum += Math.abs(c - prevLuma[idx]);
         }
@@ -201,6 +217,8 @@ export function analyzeOvalFrame(params: {
       lightOk: false,
       steadyOk: false,
       backlightDetected: false,
+      highlightClipRatio: 0,
+      highlightClippingDetected: false,
       ridgeCoverage: 0,
       medianLag: 0,
       opticalFocusOk: false,
@@ -217,6 +235,7 @@ export function analyzeOvalFrame(params: {
   const brightnessMean = coreLumaSum / coreCount;
   const coreDarkRatio = coreDarkPixels / coreCount;
   const coreBrightRatio = coreBrightPixels / coreCount;
+  const highlightClipRatio = coreClippedPixels / coreCount;
   const outerMean = outerCount > 0 ? outerLumaSum / outerCount : brightnessMean;
   const motionDelta = hasPrev ? motionSum / coreCount : 0;
 
@@ -224,8 +243,10 @@ export function analyzeOvalFrame(params: {
     (outerMean - brightnessMean >= 55 && brightnessMean < 105) ||
     (outerMean > 175 && coreDarkRatio > 0.35);
 
+  const highlightClipLimit = seniorSkinMode ? 0.035 : 0.048;
+  const highlightClippingDetected = highlightClipRatio > highlightClipLimit;
   const isTooDark = brightnessMean < 64 || coreDarkRatio > 0.45;
-  const isTooBright = brightnessMean > 232 || coreBrightRatio > 0.5;
+  const isTooBright = brightnessMean > 232 || coreBrightRatio > 0.5 || highlightClippingDetected;
   const lightOk = !isTooDark && !isTooBright && !backlightDetected;
 
   // ---------------------------------------------------------------------------
@@ -313,11 +334,11 @@ export function analyzeOvalFrame(params: {
   const coreStartY = Math.max(blockHalf + 2, Math.floor(cy - coreRy));
   const coreEndY = Math.min(height - blockHalf - 3, Math.ceil(cy + coreRy));
 
-  const minBlockContrast = sensitivity === 'gentle' ? 0.9 : 1.05;
-  const minGradEnergy = sensitivity === 'gentle' ? 0.6 : 0.85;
-  const minBlockCoherence = sensitivity === 'gentle' ? 0.48 : 0.54;
-  const minTangentPersistence = sensitivity === 'gentle' ? 0.46 : 0.52;
-  const minPeriodicityScore = sensitivity === 'gentle' ? 0.92 : 1.06;
+  const minBlockContrast = seniorSkinMode ? 0.62 : sensitivity === 'gentle' ? 0.9 : 1.05;
+  const minGradEnergy = seniorSkinMode ? 0.38 : sensitivity === 'gentle' ? 0.6 : 0.85;
+  const minBlockCoherence = seniorSkinMode ? 0.44 : sensitivity === 'gentle' ? 0.48 : 0.54;
+  const minTangentPersistence = seniorSkinMode ? 0.42 : sensitivity === 'gentle' ? 0.46 : 0.52;
+  const minPeriodicityScore = seniorSkinMode ? 0.84 : sensitivity === 'gentle' ? 0.92 : 1.06;
 
   let totalBlocks = 0;
   const candidates: CandidateRidgeBlock[] = [];
@@ -534,8 +555,8 @@ export function analyzeOvalFrame(params: {
   // Sharp farther ridges have high lapRatio (0.95..2.8) and pass cleanly!
   const opticalFocusOk =
     validRidgeBlocks > 0 &&
-    meanLapRatio >= (sensitivity === 'gentle' ? 0.5 : 0.56) &&
-    meanLapRms >= (sensitivity === 'gentle' ? 0.85 : 1.0);
+    meanLapRatio >= (seniorSkinMode ? 0.46 : sensitivity === 'gentle' ? 0.5 : 0.56) &&
+    meanLapRms >= (seniorSkinMode ? 0.62 : sensitivity === 'gentle' ? 0.85 : 1.0);
   const focusMultiplier = opticalFocusOk
     ? 1
     : Math.max(0.25, Math.min(0.68, meanLapRatio / 0.65));
@@ -551,18 +572,22 @@ export function analyzeOvalFrame(params: {
     focusMultiplier;
   const sharpnessScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
-  const sharpGreenMin = sensitivity === 'gentle' ? 32 : 38;
-  const sharpYellowMin = sensitivity === 'gentle' ? 18 : 22;
+  const sharpGreenMin = seniorSkinMode ? 26 : sensitivity === 'gentle' ? 32 : 38;
+  const sharpYellowMin = seniorSkinMode ? 15 : sensitivity === 'gentle' ? 18 : 22;
   // Crisp farther fingers with very high optical acutance can pass cleanly from ~15% oval fill
   const minCoverageForGreen =
     meanLapRatio >= 0.85
-      ? sensitivity === 'gentle'
-        ? 0.13
-        : 0.16
-      : sensitivity === 'gentle'
-        ? 0.18
-        : 0.22;
-  const minCoverageForYellow = 0.1;
+      ? seniorSkinMode
+        ? 0.11
+        : sensitivity === 'gentle'
+          ? 0.13
+          : 0.16
+      : seniorSkinMode
+        ? 0.14
+        : sensitivity === 'gentle'
+          ? 0.18
+          : 0.22;
+  const minCoverageForYellow = seniorSkinMode ? 0.08 : 0.1;
 
   const stillnessCfg = stillnessLevel ? STILLNESS_CONFIG[stillnessLevel] : null;
   const motionGreenMax = stillnessCfg
@@ -592,6 +617,9 @@ export function analyzeOvalFrame(params: {
   } else if (isTooDark) {
     state = 'red';
     guidanceText = 'Mehr Licht einschalten';
+  } else if (highlightClippingDetected) {
+    state = 'red';
+    guidanceText = 'Spiegelung / zu hell – Winkel leicht drehen';
   } else if (isTooBright) {
     state = 'red';
     guidanceText = 'Zu hell – Licht etwas reduzieren';
@@ -621,6 +649,9 @@ export function analyzeOvalFrame(params: {
   if (backlightDetected) {
     qualityLevel = 'poor';
     qualityRatingText = 'Gegenlicht – Finger zu dunkel, bitte Licht einschalten';
+  } else if (highlightClippingDetected) {
+    qualityLevel = 'poor';
+    qualityRatingText = 'Spiegelung / überbelichtet – Winkel leicht drehen oder Blitz aus';
   } else if (!lightOk) {
     qualityLevel = 'poor';
     qualityRatingText = isTooDark
@@ -632,7 +663,10 @@ export function analyzeOvalFrame(params: {
   } else if (sharpnessScore >= 54 && ridgeCoverage >= (meanLapRatio >= 0.85 ? 0.2 : 0.28)) {
     qualityLevel = 'good';
     qualityRatingText = 'Sehr klare Linien erkannt';
-  } else if (sharpnessScore >= 36 && ridgeCoverage >= (meanLapRatio >= 0.85 ? 0.14 : 0.19)) {
+  } else if (
+    sharpnessScore >= (seniorSkinMode ? 28 : 36) &&
+    ridgeCoverage >= (meanLapRatio >= 0.85 ? (seniorSkinMode ? 0.11 : 0.14) : seniorSkinMode ? 0.15 : 0.19)
+  ) {
     qualityLevel = 'fair';
     qualityRatingText = 'Gute Aufnahme – Linien sichtbar';
   } else {
@@ -647,6 +681,8 @@ export function analyzeOvalFrame(params: {
     lightOk,
     steadyOk,
     backlightDetected,
+    highlightClipRatio,
+    highlightClippingDetected,
     ridgeCoverage,
     medianLag,
     opticalFocusOk,

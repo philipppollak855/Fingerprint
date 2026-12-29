@@ -290,6 +290,13 @@ service cloud.firestore {
           'aiQualityNote',
           'aiInkPrintDataUrl',
           'approvedForHandover',
+          'captureGroupId',
+          'seriesRole',
+          'seriesIndex',
+          'angleDeltaDeg',
+          'torchUsed',
+          'isHardCaseSeries',
+          'sensorMode',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -307,6 +314,13 @@ service cloud.firestore {
         (!('aiQualityNote' in data) || (data.aiQualityNote is string && data.aiQualityNote.size() <= 240)) &&
         (!('aiInkPrintDataUrl' in data) || (data.aiInkPrintDataUrl is string && data.aiInkPrintDataUrl.size() >= 20 && data.aiInkPrintDataUrl.size() <= 180000)) &&
         (!('approvedForHandover' in data) || data.approvedForHandover is bool) &&
+        (!('captureGroupId' in data) || (data.captureGroupId is string && data.captureGroupId.size() >= 4 && data.captureGroupId.size() <= 64 && data.captureGroupId.matches('^[A-Za-z0-9_\\-]+$'))) &&
+        (!('seriesRole' in data) || data.seriesRole in ['base', 'tilt_left', 'tilt_right', 'torch_rot90']) &&
+        (!('seriesIndex' in data) || (data.seriesIndex is int && data.seriesIndex >= 0 && data.seriesIndex <= 5)) &&
+        (!('angleDeltaDeg' in data) || ((data.angleDeltaDeg is int || data.angleDeltaDeg is float) && data.angleDeltaDeg >= -180 && data.angleDeltaDeg <= 180)) &&
+        (!('torchUsed' in data) || data.torchUsed is bool) &&
+        (!('isHardCaseSeries' in data) || data.isHardCaseSeries is bool) &&
+        (!('sensorMode' in data) || data.sensorMode in ['gyro', 'manual_visual']) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }

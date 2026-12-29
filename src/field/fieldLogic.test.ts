@@ -523,6 +523,163 @@ test('analyzeOvalFrame recognizes crisp fine ridges at farther distance and reje
   assert.notEqual(closeRes.state, 'green');
 });
 
+test('analyzeOvalFrame triggers Highlight-Clipping-Gate when black gloves cause blown-out glare streak on fingertip', () => {
+  const w = 280;
+  const h = 350;
+  const buf = new Uint8ClampedArray(w * h * 4);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x - cx) / (w * 0.24);
+      const ny = (y - cy) / (h * 0.34);
+      const inFinger = nx * nx + ny * ny <= 1.0;
+      const p = (y * w + x) * 4;
+
+      if (inFinger) {
+        // Blown-out specular glare stripe across upper/middle fingertip (~14% of core)
+        const inGlare = Math.abs(x - cx) < w * 0.08 && Math.abs(y - (cy - h * 0.04)) < h * 0.14;
+        if (inGlare) {
+          buf[p] = 255;
+          buf[p + 1] = 253;
+          buf[p + 2] = 250;
+        } else {
+          const dist = Math.hypot((x - cx) * 1.1, (y - cy) * 0.9);
+          const ridge = Math.sin((dist * 2 * Math.PI) / 5.8) * 6.0;
+          buf[p] = Math.max(0, Math.min(255, Math.round(198 + ridge * 0.5)));
+          buf[p + 1] = Math.max(0, Math.min(255, Math.round(145 + ridge)));
+          buf[p + 2] = Math.max(0, Math.min(255, Math.round(130 + ridge)));
+        }
+      } else {
+        // Black nitrile glove surround
+        buf[p] = 18;
+        buf[p + 1] = 20;
+        buf[p + 2] = 22;
+      }
+      buf[p + 3] = 255;
+    }
+  }
+
+  const res = analyzeOvalFrame({
+    rgba: buf,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+  });
+
+  assert.equal(res.highlightClippingDetected, true);
+  assert.ok(res.highlightClipRatio > 0.05, `Expected clip ratio > 0.05, got ${res.highlightClipRatio}`);
+  assert.equal(res.lightOk, false);
+  assert.equal(res.state, 'red');
+  assert.ok(res.guidanceText.includes('Spiegelung'));
+});
+
+test('analyzeOvalFrame seniorSkinMode rescues very faint elderly ridges (±1.6 levels) while still rejecting smooth skin', () => {
+  const w = 280;
+  const h = 350;
+  const faintBuf = new Uint8ClampedArray(w * h * 4);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x - cx) / (w * 0.23);
+      const ny = (y - cy) / (h * 0.32);
+      const inFinger = nx * nx + ny * ny <= 1.0;
+      const p = (y * w + x) * 4;
+      if (inFinger) {
+        const shading = -14 * nx - 8 * ny;
+        const dist = Math.hypot((x - cx) * 1.1, (y - cy) * 0.9);
+        const ridge = Math.sin((dist * 2 * Math.PI) / 5.4) * 1.6;
+        faintBuf[p] = Math.max(0, Math.min(255, Math.round(190 + shading + ridge * 0.4)));
+        faintBuf[p + 1] = Math.max(0, Math.min(255, Math.round(140 + shading + ridge * 1.05)));
+        faintBuf[p + 2] = Math.max(0, Math.min(255, Math.round(126 + shading + ridge * 1.05)));
+      } else {
+        faintBuf[p] = 155;
+        faintBuf[p + 1] = 148;
+        faintBuf[p + 2] = 140;
+      }
+      faintBuf[p + 3] = 255;
+    }
+  }
+
+  const seniorRes = analyzeOvalFrame({
+    rgba: faintBuf,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+    seniorSkinMode: true,
+  });
+  assert.equal(seniorRes.lightOk, true);
+  assert.equal(
+    seniorRes.sharpnessOk,
+    true,
+    `Expected seniorSkinMode to accept genuine faint ridges, got score=${seniorRes.sharpnessScore} cov=${seniorRes.ridgeCoverage}`,
+  );
+  assert.equal(seniorRes.state, 'green');
+
+  // Smooth flat skin with zero ridges must STILL be strictly rejected even in seniorSkinMode
+  const smoothRes = analyzeOvalFrame({
+    rgba: createUniformFrame(w, h, 145),
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+    seniorSkinMode: true,
+  });
+  assert.equal(smoothRes.sharpnessOk, false);
+  assert.equal(smoothRes.state, 'red');
+});
+
+test('analyzeOvalFrame does NOT falsely flag reddish elderly skin (R=253, G=160, B=150) as specular glare clipping', () => {
+  const w = 280;
+  const h = 350;
+  const reddishBuf = new Uint8ClampedArray(w * h * 4);
+  const cx = w * 0.5;
+  const cy = h * 0.5;
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x - cx) / (w * 0.24);
+      const ny = (y - cy) / (h * 0.34);
+      const inFinger = nx * nx + ny * ny <= 1.0;
+      const p = (y * w + x) * 4;
+      if (inFinger) {
+        const dist = Math.hypot((x - cx) * 1.1, (y - cy) * 0.9);
+        const ridge = Math.sin((dist * 2 * Math.PI) / 5.6) * 5.5;
+        // High Red channel (253) due to warm light / flushed elderly skin, clean Green (160) & Blue (148)
+        reddishBuf[p] = 253;
+        reddishBuf[p + 1] = Math.max(0, Math.min(255, Math.round(160 + ridge)));
+        reddishBuf[p + 2] = Math.max(0, Math.min(255, Math.round(148 + ridge)));
+      } else {
+        reddishBuf[p] = 140;
+        reddishBuf[p + 1] = 135;
+        reddishBuf[p + 2] = 130;
+      }
+      reddishBuf[p + 3] = 255;
+    }
+  }
+
+  const res = analyzeOvalFrame({
+    rgba: reddishBuf,
+    width: w,
+    height: h,
+    prevLuma: null,
+    sensitivity: 'normal',
+    seniorSkinMode: true,
+  });
+
+  assert.equal(res.highlightClippingDetected, false);
+  assert.equal(res.highlightClipRatio, 0);
+  assert.equal(res.lightOk, true);
+  assert.equal(res.sharpnessOk, true);
+  assert.equal(res.state, 'green');
+});
+
+
 
 
 

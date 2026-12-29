@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveConfinedPath, sanitizeFsSegment } from './security';
 
+export type StoredSeriesRole = 'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90';
+export type StoredSeriesSensorMode = 'gyro' | 'manual_visual';
+
 export interface StoredFieldCapture {
   captureId: string;
   fingerLabel: string;
@@ -15,6 +18,14 @@ export interface StoredFieldCapture {
   /** Relative path under uploads/, e.g. "FA-2026-102/cap-1.jpg" */
   originalRelPath: string;
   mimeType: string;
+  captureSource?: 'skin' | 'inkpad';
+  captureGroupId?: string;
+  seriesRole?: StoredSeriesRole;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  isHardCaseSeries?: boolean;
+  sensorMode?: StoredSeriesSensorMode;
 }
 
 export interface StoredFieldCaseRecord {
@@ -38,6 +49,14 @@ export interface IncomingFieldCapturePayload {
   capturedAt?: string;
   width?: number;
   height?: number;
+  captureSource?: string;
+  captureGroupId?: string;
+  seriesRole?: string;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  isHardCaseSeries?: boolean;
+  sensorMode?: string;
 }
 
 export interface IncomingFieldCasePayload {
@@ -91,6 +110,60 @@ function parseImageDataUrl(dataUrl: string): { mimeType: string; ext: string; bu
   const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
   if (buffer.length === 0) return null;
   return { mimeType, ext, buffer };
+}
+
+const VALID_SERIES_ROLES = new Set<StoredSeriesRole>([
+  'base',
+  'tilt_left',
+  'tilt_right',
+  'torch_rot90',
+]);
+const VALID_SENSOR_MODES = new Set<StoredSeriesSensorMode>(['gyro', 'manual_visual']);
+const SERIES_GROUP_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
+
+function sanitizeIncomingSeriesFields(rawCap: IncomingFieldCapturePayload): Partial<StoredFieldCapture> {
+  const out: Partial<StoredFieldCapture> = {};
+  if (rawCap.captureSource === 'skin' || rawCap.captureSource === 'inkpad') {
+    out.captureSource = rawCap.captureSource;
+  }
+  if (typeof rawCap.captureGroupId === 'string' && SERIES_GROUP_ID_RE.test(rawCap.captureGroupId.trim())) {
+    out.captureGroupId = rawCap.captureGroupId.trim();
+  }
+  if (
+    typeof rawCap.seriesRole === 'string' &&
+    VALID_SERIES_ROLES.has(rawCap.seriesRole as StoredSeriesRole)
+  ) {
+    out.seriesRole = rawCap.seriesRole as StoredSeriesRole;
+  }
+  if (
+    typeof rawCap.seriesIndex === 'number' &&
+    Number.isInteger(rawCap.seriesIndex) &&
+    rawCap.seriesIndex >= 0 &&
+    rawCap.seriesIndex <= 5
+  ) {
+    out.seriesIndex = rawCap.seriesIndex;
+  }
+  if (
+    typeof rawCap.angleDeltaDeg === 'number' &&
+    Number.isFinite(rawCap.angleDeltaDeg) &&
+    rawCap.angleDeltaDeg >= -180 &&
+    rawCap.angleDeltaDeg <= 180
+  ) {
+    out.angleDeltaDeg = Math.round(rawCap.angleDeltaDeg * 10) / 10;
+  }
+  if (typeof rawCap.torchUsed === 'boolean') {
+    out.torchUsed = rawCap.torchUsed;
+  }
+  if (typeof rawCap.isHardCaseSeries === 'boolean') {
+    out.isHardCaseSeries = rawCap.isHardCaseSeries;
+  }
+  if (
+    typeof rawCap.sensorMode === 'string' &&
+    VALID_SENSOR_MODES.has(rawCap.sensorMode as StoredSeriesSensorMode)
+  ) {
+    out.sensorMode = rawCap.sensorMode as StoredSeriesSensorMode;
+  }
+  return out;
 }
 
 export function createDiskStore(baseDataDir: string) {
@@ -162,6 +235,7 @@ export function createDiskStore(baseDataDir: string) {
         height: typeof rawCap.height === 'number' ? rawCap.height : 1160,
         originalRelPath: path.posix.join(safeCaseSeg, filename),
         mimeType: parsed.mimeType,
+        ...sanitizeIncomingSeriesFields(rawCap),
       });
       knownCaptureIds.add(rawCap.captureId);
       addedCaptures++;
@@ -215,6 +289,18 @@ export function createDiskStore(baseDataDir: string) {
               width: cap.width,
               height: cap.height,
               originalDataUrl: `data:${cap.mimeType};base64,${b64}`,
+              ...(cap.captureSource ? { captureSource: cap.captureSource } : {}),
+              ...(cap.captureGroupId ? { captureGroupId: cap.captureGroupId } : {}),
+              ...(cap.seriesRole ? { seriesRole: cap.seriesRole } : {}),
+              ...(typeof cap.seriesIndex === 'number' ? { seriesIndex: cap.seriesIndex } : {}),
+              ...(typeof cap.angleDeltaDeg === 'number'
+                ? { angleDeltaDeg: cap.angleDeltaDeg }
+                : {}),
+              ...(typeof cap.torchUsed === 'boolean' ? { torchUsed: cap.torchUsed } : {}),
+              ...(typeof cap.isHardCaseSeries === 'boolean'
+                ? { isHardCaseSeries: cap.isHardCaseSeries }
+                : {}),
+              ...(cap.sensorMode ? { sensorMode: cap.sensorMode } : {}),
             };
           } catch {
             return null;

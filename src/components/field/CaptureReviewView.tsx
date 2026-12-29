@@ -1,22 +1,33 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   CloudUpload,
   Contrast,
   Eye,
+  ImagePlus,
+  Layers,
   Plus,
   RotateCcw,
+  ShieldCheck,
+  X,
 } from 'lucide-react';
 import type { FingerSide, FingerType } from '../../field/types';
+import type { RidgeChannelMode } from '../../types';
 import { formatFingerTag } from '../../field/nameParser';
+import { createContrastPreviewDataUrl } from '../../field/cameraProcessor';
+import { evaluateCompletedSeries } from '../../field/hardCasePolicy';
+import { getSeriesRoleLabel } from '../../utils/seriesGrouping';
 import type { RawCapturedShot } from './CameraAssistantView';
 
 interface CaptureReviewViewProps {
   personDisplayName: string;
   existingCaptureCount: number;
   shot: RawCapturedShot;
+  series?: RawCapturedShot[] | null;
+  onRemoveSeriesShot?: (index: number) => void;
   onRetake: () => void;
+  onReplaceShot?: (nextShot: RawCapturedShot) => void;
   onSaveAndNextFinger: (meta: {
     fingerType?: FingerType;
     fingerSide?: FingerSide;
@@ -39,17 +50,131 @@ const FINGER_SIDES: { id: FingerSide; short: string }[] = [
   { id: 'Rechts', short: 'R' },
 ];
 
+const CHANNEL_OPTIONS: { id: RidgeChannelMode; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'green', label: 'Grün' },
+  { id: 'blue', label: 'Blau' },
+];
+
 export function CaptureReviewView({
   personDisplayName,
   existingCaptureCount,
   shot,
+  series,
+  onRemoveSeriesShot,
   onRetake,
+  onReplaceShot,
   onSaveAndNextFinger,
   onFinishAndSend,
 }: CaptureReviewViewProps) {
-  const [viewMode, setViewMode] = useState<'contrast' | 'original'>('contrast');
+  const isSeries = Boolean(series && series.length >= 2);
+  const [selectedSeriesIdx, setSelectedSeriesIdx] = useState(0);
+  const safeSeriesIdx = isSeries
+    ? Math.max(0, Math.min(selectedSeriesIdx, (series?.length ?? 1) - 1))
+    : 0;
+  const activeShot = isSeries && series ? series[safeSeriesIdx] ?? shot : shot;
+
+  const [viewMode, setViewMode] = useState<'contrast' | 'confidence' | 'original'>('contrast');
+  const [channelMode, setChannelMode] = useState<RidgeChannelMode>('auto');
+  const [inkpadMode, setInkpadMode] = useState<boolean>(activeShot.captureSource === 'inkpad');
+  const [activePreviewUrl, setActivePreviewUrl] = useState<string>(activeShot.contrastPreviewDataUrl);
+  const [activeConfidenceUrl, setActiveConfidenceUrl] = useState<string | undefined>(
+    activeShot.confidenceOverlayDataUrl,
+  );
+  const [activeDiagnostics, setActiveDiagnostics] = useState(activeShot.diagnostics);
   const [fingerType, setFingerType] = useState<FingerType | undefined>(undefined);
   const [fingerSide, setFingerSide] = useState<FingerSide | undefined>(undefined);
+  const inkPadInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setActivePreviewUrl(activeShot.contrastPreviewDataUrl);
+    setActiveConfidenceUrl(activeShot.confidenceOverlayDataUrl);
+    setActiveDiagnostics(activeShot.diagnostics);
+    setInkpadMode(activeShot.captureSource === 'inkpad');
+    setChannelMode('auto');
+  }, [activeShot]);
+
+  useEffect(() => {
+    if (isSeries && series && selectedSeriesIdx >= series.length) {
+      setSelectedSeriesIdx(Math.max(0, series.length - 1));
+    }
+  }, [isSeries, series, selectedSeriesIdx]);
+
+  async function handleChannelChange(nextMode: RidgeChannelMode) {
+    setChannelMode(nextMode);
+    try {
+      const updated = await createContrastPreviewDataUrl(activeShot.originalDataUrl, 68, 'normal', {
+        channelMode: nextMode,
+        inkpadMode,
+      });
+      setActivePreviewUrl(updated.previewDataUrl);
+      setActiveConfidenceUrl(updated.confidenceOverlayDataUrl);
+      setActiveDiagnostics(updated.diagnostics);
+    } catch {
+      // keep existing preview on error
+    }
+  }
+
+  async function handleToggleInkpadMode() {
+    const nextInkpad = !inkpadMode;
+    setInkpadMode(nextInkpad);
+    try {
+      const updated = await createContrastPreviewDataUrl(activeShot.originalDataUrl, 68, 'normal', {
+        channelMode: nextInkpad ? 'auto' : channelMode,
+        inkpadMode: nextInkpad,
+      });
+      setActivePreviewUrl(updated.previewDataUrl);
+      setActiveConfidenceUrl(updated.confidenceOverlayDataUrl);
+      setActiveDiagnostics(updated.diagnostics);
+      onReplaceShot?.({
+        ...activeShot,
+        contrastPreviewDataUrl: updated.previewDataUrl,
+        confidenceOverlayDataUrl: updated.confidenceOverlayDataUrl,
+        qualityScore: updated.qualityScore,
+        qualityLabel: updated.qualityLabel,
+        qualityLevel: updated.qualityLevel,
+        highlightClippingDetected: updated.highlightClippingDetected,
+        diagnostics: updated.diagnostics,
+        captureSource: nextInkpad ? 'inkpad' : 'skin',
+      });
+    } catch {
+      // keep existing preview on error
+    }
+  }
+
+  async function handleImportInkPadPhoto(files: FileList | null) {
+    if (!files || files.length === 0 || !onReplaceShot) return;
+    const file = files[0];
+    if (!file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = String(reader.result || '');
+      if (!dataUrl) return;
+      try {
+        const preview = await createContrastPreviewDataUrl(dataUrl, 68, 'normal', {
+          channelMode: 'auto',
+          inkpadMode: true,
+        });
+        setInkpadMode(true);
+        onReplaceShot({
+          originalDataUrl: dataUrl,
+          contrastPreviewDataUrl: preview.previewDataUrl,
+          confidenceOverlayDataUrl: preview.confidenceOverlayDataUrl,
+          qualityScore: preview.qualityScore,
+          qualityLabel: preview.qualityLabel,
+          qualityLevel: preview.qualityLevel,
+          highlightClippingDetected: preview.highlightClippingDetected,
+          diagnostics: preview.diagnostics,
+          captureSource: 'inkpad',
+          width: preview.width,
+          height: preview.height,
+        });
+      } catch {
+        // ignore invalid file
+      }
+    };
+    reader.readAsDataURL(file);
+  }
 
   const currentMeta = {
     fingerType,
@@ -57,8 +182,33 @@ export function CaptureReviewView({
     fingerLabel: formatFingerTag(fingerType, fingerSide),
   };
 
-  const totalAfterSave = existingCaptureCount + 1;
-  const isPoor = shot.qualityLevel === 'poor' || shot.qualityScore < 46;
+  const addedCount = isSeries && series ? series.length : 1;
+  const totalAfterSave = existingCaptureCount + addedCount;
+
+  const seriesCombinedReadable =
+    shot.combinedReadableEstimatePercent ??
+    (isSeries && series
+      ? Math.max(...series.map((s) => s.diagnostics?.readablePercent ?? 0))
+      : activeDiagnostics?.readablePercent ?? 60);
+  const seriesRemainingGlare =
+    shot.remainingGlarePercent ?? activeDiagnostics?.clippedPercent ?? 0;
+  const seriesEval = isSeries
+    ? evaluateCompletedSeries({
+        combinedReadablePercent: seriesCombinedReadable,
+        remainingGlarePercent: seriesRemainingGlare,
+        shotCount: series?.length,
+      })
+    : null;
+  const seriesNotice = shot.seriesNotice ?? null;
+
+  const highRisk = activeDiagnostics?.aiHallucinationRisk === 'high';
+  const mediumRisk = activeDiagnostics?.aiHallucinationRisk === 'medium';
+  const isPoor = isSeries
+    ? Boolean(seriesEval?.recommendAlternative)
+    : activeShot.qualityLevel === 'poor' ||
+      activeShot.qualityScore < 46 ||
+      (!inkpadMode && Boolean(activeShot.highlightClippingDetected)) ||
+      highRisk;
 
   return (
     <div
@@ -102,35 +252,148 @@ export function CaptureReviewView({
         </span>
       </nav>
 
-      <main className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col gap-2.5 px-3.5 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:px-6 lg:gap-5 lg:py-5 lg:pb-8">
+      <main className="mx-auto flex w-full max-w-3xl flex-1 min-h-0 flex-col gap-2.5 px-3.5 py-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:px-6 lg:gap-4 lg:py-5 lg:pb-8">
+        {/* Series thumbnail strip when 2-4 guided angles were captured */}
+        {isSeries && series && (
+          <div
+            data-testid="review-series-strip"
+            className="shrink-0 space-y-1.5 rounded-2xl border border-[#DCE5DF] bg-white px-3 py-2"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#234334]">
+                <Layers className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
+                <span>
+                  Härtefall-Serie · {series.length} Winkel
+                  {series.some((s) => s.torchUsed) ? ' (mit Licht)' : ''}
+                </span>
+              </span>
+              <span className="font-medium text-[#5F5C55] tabular-nums">
+                Lesbar ~{seriesCombinedReadable} %
+              </span>
+            </div>
+            <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+              {series.map((item, idx) => {
+                const selected = idx === safeSeriesIdx;
+                return (
+                  <div key={`${item.seriesRole ?? 'shot'}-${idx}`} className="relative shrink-0">
+                    <button
+                      type="button"
+                      data-testid={`review-series-thumb-${idx}`}
+                      onClick={() => setSelectedSeriesIdx(idx)}
+                      className={`flex items-center gap-1.5 rounded-xl border p-1 pr-2 text-left transition-colors ${
+                        selected
+                          ? 'border-[#4A6B5D] bg-[#EDF3F0]'
+                          : 'border-[#E5E0D5] bg-[#FAF8F4] hover:bg-[#F2EFE8]'
+                      }`}
+                    >
+                      <img
+                        src={item.originalDataUrl}
+                        alt={getSeriesRoleLabel(item.seriesRole)}
+                        className="h-9 w-8 rounded-lg object-cover bg-[#181715]"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold text-[#23221F] leading-tight">
+                          {getSeriesRoleLabel(item.seriesRole)}
+                        </p>
+                        {typeof item.angleDeltaDeg === 'number' && Math.abs(item.angleDeltaDeg) >= 1 && (
+                          <p className="text-[10px] text-[#6E6A61] tabular-nums">
+                            {item.angleDeltaDeg > 0 ? '+' : ''}
+                            {Math.round(item.angleDeltaDeg)}°
+                          </p>
+                        )}
+                      </div>
+                    </button>
+                    {onRemoveSeriesShot && series.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveSeriesShot(idx)}
+                        aria-label={`${getSeriesRoleLabel(item.seriesRole)} entfernen`}
+                        className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-[#E5E0D5] bg-white text-[#6E6A61] shadow-xs hover:bg-[#FDF2F2] hover:text-[#B42318]"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            {seriesNotice && (
+              <p className="rounded-lg bg-[#FAF8F4] px-2.5 py-1 text-[11px] text-[#5F5C55]">
+                {seriesNotice}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Flexible Image Stage (auto-fits remaining height with zero scroll) */}
         <div className="flex flex-1 min-h-0 flex-col overflow-hidden rounded-2xl border border-[#E5E0D5] bg-white shadow-xs lg:flex-none lg:rounded-3xl">
           <div className="relative flex-1 min-h-0 w-full bg-[#151615] lg:aspect-[4/4.2] lg:max-h-[420px]">
             <img
               src={
-                viewMode === 'contrast' && shot.contrastPreviewDataUrl
-                  ? shot.contrastPreviewDataUrl
-                  : shot.originalDataUrl
+                viewMode === 'contrast' && activePreviewUrl
+                  ? activePreviewUrl
+                  : activeShot.originalDataUrl
               }
-              alt={`Aufgenommener Fingerabdruck (${viewMode === 'contrast' ? 'Linien-Vorschau' : 'Original'})`}
+              alt={`Aufgenommener Fingerabdruck (${
+                viewMode === 'contrast'
+                  ? 'Linien-Vorschau'
+                  : viewMode === 'confidence'
+                    ? 'Prüf-Karte'
+                    : 'Original'
+              })`}
               referrerPolicy="no-referrer"
               className="h-full w-full object-contain"
             />
+            {viewMode === 'confidence' && activeConfidenceUrl && (
+              <img
+                src={activeConfidenceUrl}
+                alt="Lesbarkeits-Karte: Grün für echte Hautlinien, Rot für Glanz oder fehlende Bereiche"
+                className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+              />
+            )}
+
+            {/* Compact legend overlay when Prüf-Karte is active */}
+            {viewMode === 'confidence' && (
+              <div
+                data-testid="review-confidence-legend"
+                className="absolute bottom-2 left-1/2 flex -translate-x-1/2 items-center gap-2.5 rounded-full bg-black/75 px-3 py-1 text-[11px] font-medium text-white backdrop-blur-md whitespace-nowrap"
+              >
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2.5 w-2.5 rounded-full bg-[#16A34A]" />
+                  <span>Linien</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2.5 w-2.5 rounded-full bg-[#D97706]" />
+                  <span>Falten</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2.5 w-2.5 rounded-full bg-[#DC2626]" />
+                  <span>Glanz/Leer</span>
+                </span>
+                {activeDiagnostics && (
+                  <span className="border-l border-white/25 pl-2 font-semibold tabular-nums">
+                    {activeDiagnostics.readablePercent} % · Kern {activeDiagnostics.largestCorePercent} %
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="shrink-0 flex items-center justify-between gap-2 border-t border-[#EFEBE2] px-3 py-2 lg:px-4 lg:py-3">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#EFEBE2] px-3 py-2 lg:px-4 lg:py-3">
             {isPoor ? (
               <div
                 role="alert"
                 className="flex items-center gap-1.5 min-w-0 text-xs font-semibold text-[#9A3412] lg:text-sm"
               >
                 <AlertTriangle className="h-4 w-4 shrink-0 text-[#C2410C]" aria-hidden="true" />
-                <span className="truncate">{shot.qualityLabel}</span>
+                <span className="truncate">{activeShot.qualityLabel}</span>
               </div>
             ) : (
               <div className="flex items-center gap-1.5 min-w-0 text-xs font-semibold text-[#225838] lg:text-sm">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-[#2E7D4B]" aria-hidden="true" />
-                <span className="truncate">{shot.qualityLabel}</span>
+                <span className="truncate">
+                  {isSeries ? `Serie bereit (${series?.length} Winkel)` : activeShot.qualityLabel}
+                </span>
               </div>
             )}
 
@@ -142,9 +405,10 @@ export function CaptureReviewView({
               <button
                 type="button"
                 role="tab"
+                data-testid="review-tab-contrast"
                 aria-selected={viewMode === 'contrast'}
                 onClick={() => setViewMode('contrast')}
-                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
+                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
                   viewMode === 'contrast'
                     ? 'bg-white text-[#23221F] shadow-xs'
                     : 'text-[#615D56]'
@@ -153,12 +417,30 @@ export function CaptureReviewView({
                 <Contrast className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Linien</span>
               </button>
+              {activeConfidenceUrl && (
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="review-tab-confidence"
+                  aria-selected={viewMode === 'confidence'}
+                  onClick={() => setViewMode('confidence')}
+                  className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
+                    viewMode === 'confidence'
+                      ? 'bg-white text-[#23221F] shadow-xs'
+                      : 'text-[#615D56]'
+                  }`}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Prüf-Karte</span>
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
+                data-testid="review-tab-original"
                 aria-selected={viewMode === 'original'}
                 onClick={() => setViewMode('original')}
-                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
+                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg px-2 text-[11px] font-semibold transition-colors whitespace-nowrap lg:min-h-[36px] lg:px-3 lg:text-xs ${
                   viewMode === 'original'
                     ? 'bg-white text-[#23221F] shadow-xs'
                     : 'text-[#615D56]'
@@ -169,7 +451,108 @@ export function CaptureReviewView({
               </button>
             </div>
           </div>
+
+          {/* Subtle channel switcher & Paper/Ink Tuschpad profile bar */}
+          {viewMode === 'contrast' && (
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-t border-[#F4F0E8] bg-[#FAF8F4] px-3 py-1.5 text-[11px] text-[#5F5C55] lg:px-4">
+              {inkpadMode ? (
+                <span
+                  data-testid="review-inkpad-badge"
+                  className="font-semibold text-[#2A483B]"
+                >
+                  Tuschpad-Profil (Papier/Tinte)
+                </span>
+              ) : (
+                <span className="font-medium">
+                  Farbkanal
+                  {activeDiagnostics
+                    ? ` (${
+                        activeDiagnostics.selectedChannel === 'green'
+                          ? 'Grün'
+                          : activeDiagnostics.selectedChannel === 'blue'
+                            ? 'Blau'
+                            : 'Grün+Blau'
+                      })`
+                    : ''}
+                </span>
+              )}
+              <div className="inline-flex items-center gap-1">
+                {!inkpadMode &&
+                  CHANNEL_OPTIONS.map((ch) => (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      data-testid={`review-channel-${ch.id}`}
+                      aria-pressed={channelMode === ch.id}
+                      onClick={() => void handleChannelChange(ch.id)}
+                      className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                        channelMode === ch.id
+                          ? 'bg-[#4A6B5D] text-white'
+                          : 'bg-white text-[#46443F] border border-[#E5E0D5] hover:bg-[#EFEBE2]'
+                      }`}
+                    >
+                      {ch.label}
+                    </button>
+                  ))}
+                <button
+                  type="button"
+                  data-testid="review-inkpad-toggle"
+                  aria-pressed={inkpadMode}
+                  onClick={() => void handleToggleInkpadMode()}
+                  className={`rounded-lg px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                    inkpadMode
+                      ? 'bg-[#2D4D3F] text-white'
+                      : 'bg-white text-[#46443F] border border-[#E5E0D5] hover:bg-[#EFEBE2]'
+                  }`}
+                >
+                  {inkpadMode ? 'Tuschpad aktiv' : 'Tuschpad'}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
+
+        {/* Honest fallback advice when specular glare or weak elderly skin leaves large unreadable areas */}
+        {isPoor ? (
+          <div
+            data-testid="review-difficult-skin-hint"
+            className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#F0D5B5] bg-[#FEF8F0] px-3 py-2 text-[11px] leading-snug text-[#7C3E0A] lg:px-4 lg:py-2.5 lg:text-xs"
+          >
+            <p className="min-w-0 flex-1">
+              {seriesEval?.notice ||
+                'Wenig klare Hautlinien erkannt. Tipp: Mit seitlichem Licht (ohne Blitz) neu aufnehmen, Daumen/Ringfinger testen oder ein Foto vom Stempelkissen-Abdruck laden.'}
+            </p>
+            {onReplaceShot && (
+              <>
+                <input
+                  ref={inkPadInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => void handleImportInkPadPhoto(e.target.files)}
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  data-testid="review-import-inkpad-btn"
+                  onClick={() => inkPadInputRef.current?.click()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#D9A773] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#7C3E0A] hover:bg-[#FDF2E4] whitespace-nowrap"
+                >
+                  <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Tuschpad-Foto</span>
+                </button>
+              </>
+            )}
+          </div>
+        ) : mediumRisk && activeDiagnostics ? (
+          <div
+            data-testid="review-medium-caution-hint"
+            className="shrink-0 rounded-2xl border border-[#EFE2B8] bg-[#FCF9EE] px-3 py-2 text-[11px] leading-snug text-[#6E5310] lg:px-4 lg:py-2 lg:text-xs"
+          >
+            Teils schwache Linien ({activeDiagnostics.readablePercent} % lesbar, Kern{' '}
+            {activeDiagnostics.largestCorePercent} %). Falls möglich, noch einen zweiten Finger als
+            Reserve aufnehmen.
+          </div>
+        ) : null}
 
         {/* Compact single-row optional finger chips */}
         <div className="shrink-0 rounded-2xl border border-[#E5E0D5] bg-white px-3 py-2.5 space-y-2 lg:p-4">

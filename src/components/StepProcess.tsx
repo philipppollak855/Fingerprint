@@ -1,13 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
   ChevronUp,
   Contrast,
+  Flashlight,
   KeyRound,
+  Layers,
   Loader2,
   RotateCcw,
   RotateCw,
@@ -22,15 +25,26 @@ import type {
   FingerprintPhoto,
   FingertipMaskRect,
   MemorialCardText,
+  RidgeChannelMode,
   StyleTemplateId,
   ViewerMode,
 } from '../types';
 import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../types';
 import { formatCardFullName } from '../utils/caseLogic';
+import type { ForensicDiagnostics } from '../utils/fingerprintExtractor';
 import {
+  applyConfidencePostMaskToAiInk,
+  fuseSeriesPhotoDataUrls,
   processFingerprintOutputs,
   rasterizeSvgDataUrlToWhitePng,
+  type SeriesFusionBundle,
 } from '../utils/imageProcessor';
+import { SOURCE_OWNER_PALETTE } from '../utils/multiViewFusion';
+import {
+  deduplicateOfficeProcessingUnits,
+  getSeriesMembersForPhoto,
+  getSeriesRoleLabel,
+} from '../utils/seriesGrouping';
 import {
   ALL_STYLE_TEMPLATE_IDS,
   getPhotoSelectedTemplates,
@@ -58,7 +72,7 @@ import {
   requestAiInkHandprint,
   requestAutomaticExtraction,
 } from '../services/geminiService';
-import { CompareSlider } from './CompareSlider';
+import { CompareSlider, type SourceMapLegendItem } from './CompareSlider';
 
 interface StepProcessProps {
   caseItem: CaseItem;
@@ -135,8 +149,14 @@ export function StepProcess({
   onApproveAndContinue,
   onOpenAiSettings,
 }: StepProcessProps) {
-  const selectedPhotos = caseItem.photos.filter((p) => p.selectedForProcessing);
-  const workingPhotos = caseItem.photos.length > 0 ? caseItem.photos : selectedPhotos;
+  const selectedPhotos = useMemo(
+    () => caseItem.photos.filter((p) => p.selectedForProcessing),
+    [caseItem.photos],
+  );
+  const workingPhotos = useMemo(() => {
+    const baseList = caseItem.photos.length > 0 ? caseItem.photos : selectedPhotos;
+    return deduplicateOfficeProcessingUnits(baseList);
+  }, [caseItem.photos, selectedPhotos]);
   const preferredDefaultPhotoId = initialPhotoId ?? selectedPhotos[0]?.id ?? workingPhotos[0]?.id ?? null;
 
   const [activePhotoId, setActivePhotoId] = useState<string>(() =>
@@ -144,6 +164,12 @@ export function StepProcess({
   );
   const activePhoto =
     workingPhotos.find((p) => p.id === activePhotoId) ?? workingPhotos[0];
+
+  const activeSeriesMembers = useMemo(
+    () => (activePhoto ? getSeriesMembersForPhoto(caseItem.photos, activePhoto) : []),
+    [caseItem.photos, activePhoto],
+  );
+  const isHardCaseSeries = activeSeriesMembers.length >= 2;
 
   const [selectedTemplates, setSelectedTemplates] = useState<StyleTemplateId[]>(() =>
     getPhotoSelectedTemplates(activePhoto),
@@ -161,6 +187,23 @@ export function StepProcess({
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [inkSuccessNotice, setInkSuccessNotice] = useState<string | null>(null);
   const [redOverlayMap, setRedOverlayMap] = useState<Record<string, string>>({});
+  const [confidenceOverlayMap, setConfidenceOverlayMap] = useState<Record<string, string>>({});
+  const [diagnosticsMap, setDiagnosticsMap] = useState<Record<string, ForensicDiagnostics>>({});
+  const [fusionBundleMap, setFusionBundleMap] = useState<Record<string, SeriesFusionBundle>>({});
+  const [seriesViewSource, setSeriesViewSource] = useState<'fused' | 'single_best'>('fused');
+  const [showConfidenceMap, setShowConfidenceMap] = useState(false);
+  const [showSourceMap, setShowSourceMap] = useState(false);
+  const [showPostMaskOverlay, setShowPostMaskOverlay] = useState(false);
+  const [pendingHighRiskInk, setPendingHighRiskInk] = useState<{
+    photo: FingerprintPhoto;
+    svgDataUrl: string;
+    templatesList: StyleTemplateId[];
+    targetPreview: StyleTemplateId;
+    cardTextOverride?: MemorialCardText;
+  } | null>(null);
+  const diagnosticsRef = useRef<Record<string, ForensicDiagnostics>>({});
+  const fusionBundleRef = useRef<Record<string, SeriesFusionBundle>>({});
+  const seriesViewSourceRef = useRef<'fused' | 'single_best'>(seriesViewSource);
   const renderJobRef = useRef(0);
   const inkAiJobRef = useRef(0);
   const isInkAiRunningRef = useRef(false);
@@ -173,6 +216,7 @@ export function StepProcess({
   activePhotoRef.current = activePhoto;
   selectedTemplateRef.current = selectedTemplate;
   selectedTemplatesRef.current = selectedTemplates;
+  seriesViewSourceRef.current = seriesViewSource;
   if (activePhoto?.aiInkPrintDataUrl) {
     aiInkByPhotoRef.current[activePhoto.id] = activePhoto.aiInkPrintDataUrl;
   }
@@ -193,6 +237,11 @@ export function StepProcess({
         setErrorBanner(null);
         setErrorCode(null);
         setInkSuccessNotice(null);
+        setShowConfidenceMap(false);
+        setShowSourceMap(false);
+        setShowPostMaskOverlay(false);
+        setSeriesViewSource('fused');
+        setPendingHighRiskInk(null);
       }
     }
   }, [caseItem.id, activePhotoId, initialPhotoId, workingPhotos]);
@@ -209,6 +258,10 @@ export function StepProcess({
     aiQualityNote?: string,
     cardTextOverride?: MemorialCardText,
     aiInkOverride?: string | null,
+    seriesOptions?: {
+      membersOverride?: FingerprintPhoto[];
+      viewSourceOverride?: 'fused' | 'single_best';
+    },
   ) => {
     const jobId = ++renderJobRef.current;
     const effectiveCardText = cardTextOverride !== undefined ? cardTextOverride : photo.cardText;
@@ -220,9 +273,40 @@ export function StepProcess({
     if (effectiveAiInk) {
       aiInkByPhotoRef.current[photo.id] = effectiveAiInk;
     }
-    // ALWAYS extract 1:1 directly from the unmodified original photo!
+
+    const members =
+      seriesOptions?.membersOverride ?? getSeriesMembersForPhoto(caseItem.photos, photo);
+    const viewSource = seriesOptions?.viewSourceOverride ?? seriesViewSourceRef.current;
+    const inkpadMode = (fineTune.captureProfile ?? photo.captureSource) === 'inkpad';
+    const suppressCreases = inkpadMode ? false : (fineTune.suppressCreases ?? true);
+    const channelMode = fineTune.channelMode ?? 'auto';
+
+    let fusionBundle: SeriesFusionBundle | null = null;
+    if (members.length >= 2) {
+      fusionBundle = await fuseSeriesPhotoDataUrls({
+        photos: members,
+        explicitMask: fingertipMask,
+        channelMode,
+        suppressCreases,
+        inkpadMode,
+      });
+      if (jobId !== renderJobRef.current) return null;
+      fusionBundleRef.current[photo.id] = fusionBundle;
+      setFusionBundleMap((prev) => ({
+        ...prev,
+        [photo.id]: fusionBundle!,
+      }));
+    }
+
+    const overrideRidgeField = fusionBundle
+      ? viewSource === 'single_best'
+        ? fusionBundle.fused.bestSingleField
+        : fusionBundle.fused.field
+      : undefined;
+
+    // ALWAYS extract 1:1 directly from unmodified original photo(s) (deterministic fused field for hard-case series)
     const bundle = await processFingerprintOutputs({
-      sourceDataUrl: photo.originalDataUrl,
+      sourceDataUrl: fusionBundle?.anchorDataUrl || photo.originalDataUrl,
       templateId,
       selectedTemplates: templatesList,
       fullName,
@@ -230,6 +314,7 @@ export function StepProcess({
       fineTune,
       fingertipMask,
       existingAiInkDataUrl: effectiveAiInk,
+      overrideRidgeField,
     });
 
     if (jobId !== renderJobRef.current) return null;
@@ -244,6 +329,18 @@ export function StepProcess({
       ...prev,
       [photo.id]: bundle.redOverlayDataUrl,
     }));
+    setConfidenceOverlayMap((prev) => ({
+      ...prev,
+      [photo.id]: bundle.confidenceOverlayDataUrl,
+    }));
+    diagnosticsRef.current[photo.id] = bundle.diagnostics;
+    setDiagnosticsMap((prev) => ({
+      ...prev,
+      [photo.id]: bundle.diagnostics,
+    }));
+    if (bundle.diagnostics.aiHallucinationRisk !== 'high') {
+      setPendingHighRiskInk((prev) => (prev?.photo.id === photo.id ? null : prev));
+    }
 
     onUpdatePhoto(photo.id, (current) => {
       const keptAiInk =
@@ -282,7 +379,21 @@ export function StepProcess({
     templatesList: StyleTemplateId[],
     targetPreview: StyleTemplateId,
     cardTextOverride?: MemorialCardText,
+    options?: { allowHighRiskOverride?: boolean },
   ) => {
+    const diag = diagnosticsRef.current[photo.id];
+    if (diag && diag.aiHallucinationRisk === 'high' && !options?.allowHighRiskOverride) {
+      setPendingHighRiskInk({
+        photo,
+        svgDataUrl,
+        templatesList,
+        targetPreview,
+        cardTextOverride,
+      });
+      return;
+    }
+
+    setPendingHighRiskInk(null);
     const inkJobId = ++inkAiJobRef.current;
     isInkAiRunningRef.current = true;
     setErrorBanner(null);
@@ -309,8 +420,45 @@ export function StepProcess({
         return;
       }
 
-      const generatedUrl = res.imageDataUrl;
+      let generatedUrl = res.imageDataUrl;
+      let postMaskAlignmentStatus: 'ok' | 'mismatch_warning' = 'ok';
+      let postMaskAlignmentIou: number | undefined;
+      let postMaskErasedOverlayDataUrl: string | undefined;
+      try {
+        const activeFusion = fusionBundleRef.current[photo.id];
+        const postMasked = await applyConfidencePostMaskToAiInk({
+          aiInkDataUrl: generatedUrl,
+          sourceDataUrl: activeFusion?.anchorDataUrl || photo.originalDataUrl,
+          explicitMask: photo.fingertipMask,
+          fineTune: photo.fineTune,
+          overrideRidgeField: activeFusion?.fused.field,
+          overrideUnreadableMask: activeFusion?.fused.residualUnreadableMask,
+        });
+        generatedUrl = postMasked.dataUrl;
+        postMaskAlignmentStatus = postMasked.alignmentStatus;
+        postMaskAlignmentIou = postMasked.alignmentIou;
+        postMaskErasedOverlayDataUrl = postMasked.erasedOverlayDataUrl;
+      } catch {
+        // Fallback to raw AI output if post-masking canvas fails
+      }
+      if (inkJobId !== inkAiJobRef.current) return;
+
       aiInkByPhotoRef.current[photo.id] = generatedUrl;
+
+      const overrideAudit =
+        options?.allowHighRiskOverride && diag
+          ? {
+              manualOverride: true,
+              readablePercent: diag.readablePercent,
+              largestCorePercent: diag.largestCorePercent,
+              clippedPercent: diag.clippedPercent,
+              selectedChannel: diag.selectedChannel,
+              overriddenAt: new Date().toISOString(),
+            }
+          : undefined;
+      const overrideNote = overrideAudit
+        ? `Manuelle KI-Freigabe (${overrideAudit.readablePercent} % lesbar, Kern ${overrideAudit.largestCorePercent} %)`
+        : undefined;
 
       // Immediately persist the generated AI ink print so reloads, template switches, or cloud echoes can never lose it.
       onUpdatePhoto(photo.id, (current) => {
@@ -325,6 +473,12 @@ export function StepProcess({
           selectedTemplates: current.selectedTemplates ?? templatesList,
           aiInkPrintDataUrl: generatedUrl,
           exportInkJpgDataUrl: generatedUrl,
+          postMaskAlignmentStatus,
+          postMaskAlignmentIou,
+          postMaskErasedOverlayDataUrl,
+          postMaskAlignmentConfirmed: postMaskAlignmentStatus === 'mismatch_warning' ? false : undefined,
+          ...(overrideAudit ? { aiOverrideAudit: overrideAudit } : {}),
+          ...(overrideNote ? { aiQualityNote: overrideNote } : {}),
           finalPreviewDataUrl: previewIsInk ? generatedUrl : current.finalPreviewDataUrl,
         };
       });
@@ -467,54 +621,95 @@ export function StepProcess({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fullName]);
 
-  // Ensure red overlay & high-res SVG exist if a photo was loaded from storage already processed
+  // Ensure red overlay, series fusion bundle & high-res SVG exist if a photo was loaded already processed
   useEffect(() => {
-    if (
-      !activePhoto ||
-      !activePhoto.finalPreviewDataUrl ||
-      (redOverlayMap[activePhoto.id] && activePhoto.exportSvgDataUrl)
-    ) {
+    if (!activePhoto || !activePhoto.finalPreviewDataUrl) {
+      return;
+    }
+    const needsSeriesFusion = isHardCaseSeries && !fusionBundleMap[activePhoto.id];
+    if (!needsSeriesFusion && redOverlayMap[activePhoto.id] && activePhoto.exportSvgDataUrl) {
       return;
     }
     const existingAiInk = activePhoto.aiInkPrintDataUrl || aiInkByPhotoRef.current[activePhoto.id];
-    processFingerprintOutputs({
-      sourceDataUrl: activePhoto.originalDataUrl,
-      templateId: activePhoto.templateId ?? selectedTemplate,
-      selectedTemplates: getPhotoSelectedTemplates(activePhoto),
-      fullName,
-      cardText: activePhoto.cardText,
-      fineTune: activePhoto.fineTune,
-      fingertipMask: activePhoto.fingertipMask,
-      existingAiInkDataUrl: existingAiInk,
-    })
-      .then((bundle) => {
-        setRedOverlayMap((prev) => ({
+    const runHydrate = async () => {
+      let fusionBundle: SeriesFusionBundle | null = null;
+      if (isHardCaseSeries) {
+        const inkpadMode =
+          (activePhoto.fineTune.captureProfile ?? activePhoto.captureSource) === 'inkpad';
+        fusionBundle = await fuseSeriesPhotoDataUrls({
+          photos: activeSeriesMembers,
+          explicitMask: activePhoto.fingertipMask,
+          channelMode: activePhoto.fineTune.channelMode ?? 'auto',
+          suppressCreases: inkpadMode ? false : (activePhoto.fineTune.suppressCreases ?? true),
+          inkpadMode,
+        });
+        fusionBundleRef.current[activePhoto.id] = fusionBundle;
+        setFusionBundleMap((prev) => ({
           ...prev,
-          [activePhoto.id]: bundle.redOverlayDataUrl,
+          [activePhoto.id]: fusionBundle!,
         }));
-        if (!activePhoto.exportSvgDataUrl) {
-          onUpdatePhoto(activePhoto.id, (cur) => {
-            const keptAiInk = cur.aiInkPrintDataUrl || existingAiInk;
-            return {
-              ...cur,
-              aiInkPrintDataUrl: keptAiInk,
-              exportJpgDataUrl: bundle.exportJpgDataUrl,
-              ...(keptAiInk || bundle.exportInkJpgDataUrl
-                ? { exportInkJpgDataUrl: keptAiInk || bundle.exportInkJpgDataUrl }
-                : {}),
-              exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
-              exportSvgDataUrl: bundle.exportSvgDataUrl,
-              ...(bundle.exportCardPngDataUrl
-                ? { exportCardPngDataUrl: bundle.exportCardPngDataUrl }
-                : {}),
-            };
-          });
-        }
-      })
-      .catch(() => {
-        // ignore background preview hydration error
+      }
+      const bundle = await processFingerprintOutputs({
+        sourceDataUrl: fusionBundle?.anchorDataUrl || activePhoto.originalDataUrl,
+        templateId: activePhoto.templateId ?? selectedTemplate,
+        selectedTemplates: getPhotoSelectedTemplates(activePhoto),
+        fullName,
+        cardText: activePhoto.cardText,
+        fineTune: activePhoto.fineTune,
+        fingertipMask: activePhoto.fingertipMask,
+        existingAiInkDataUrl: existingAiInk,
+        overrideRidgeField: fusionBundle
+          ? seriesViewSource === 'single_best'
+            ? fusionBundle.fused.bestSingleField
+            : fusionBundle.fused.field
+          : undefined,
       });
-  }, [activePhoto, fullName, onUpdatePhoto, redOverlayMap, selectedTemplate]);
+      setRedOverlayMap((prev) => ({
+        ...prev,
+        [activePhoto.id]: bundle.redOverlayDataUrl,
+      }));
+      setConfidenceOverlayMap((prev) => ({
+        ...prev,
+        [activePhoto.id]: bundle.confidenceOverlayDataUrl,
+      }));
+      diagnosticsRef.current[activePhoto.id] = bundle.diagnostics;
+      setDiagnosticsMap((prev) => ({
+        ...prev,
+        [activePhoto.id]: bundle.diagnostics,
+      }));
+      if (!activePhoto.exportSvgDataUrl) {
+        onUpdatePhoto(activePhoto.id, (cur) => {
+          const keptAiInk = cur.aiInkPrintDataUrl || existingAiInk;
+          return {
+            ...cur,
+            aiInkPrintDataUrl: keptAiInk,
+            exportJpgDataUrl: bundle.exportJpgDataUrl,
+            ...(keptAiInk || bundle.exportInkJpgDataUrl
+              ? { exportInkJpgDataUrl: keptAiInk || bundle.exportInkJpgDataUrl }
+              : {}),
+            exportTransparentPngDataUrl: bundle.exportTransparentPngDataUrl,
+            exportSvgDataUrl: bundle.exportSvgDataUrl,
+            ...(bundle.exportCardPngDataUrl
+              ? { exportCardPngDataUrl: bundle.exportCardPngDataUrl }
+              : {}),
+          };
+        });
+      }
+    };
+    void runHydrate().catch(() => {
+      // ignore background preview hydration error
+    });
+  }, [
+    activePhoto,
+    activeSeriesMembers,
+    fullName,
+    fusionBundleMap,
+    isHardCaseSeries,
+    onUpdatePhoto,
+    redOverlayMap,
+    selectedTemplate,
+    seriesViewSource,
+  ]);
 
   if (!activePhoto) {
     return null;
@@ -574,6 +769,7 @@ export function StepProcess({
       }
 
       const nextFineTune: FineTuneSettings = {
+        ...activePhoto.fineTune,
         contrast: result.recommendedContrast ?? activePhoto.fineTune.contrast,
         brightness: result.recommendedBrightness ?? activePhoto.fineTune.brightness,
         edgeSoftness: activePhoto.fineTune.edgeSoftness,
@@ -827,8 +1023,110 @@ export function StepProcess({
   const cardFooterVal = currentCardText.footerLine ?? '';
 
   const hasProcessedAny = workingPhotos.some((p) => Boolean(p.finalPreviewDataUrl));
+  const hasUnconfirmedPostMaskMismatch = workingPhotos.some(
+    (p) =>
+      Boolean(p.aiInkPrintDataUrl) &&
+      p.postMaskAlignmentStatus === 'mismatch_warning' &&
+      !p.postMaskAlignmentConfirmed,
+  );
+  const activePhotoHasMismatch =
+    Boolean(resolvedAiInkPrint) &&
+    activePhoto.postMaskAlignmentStatus === 'mismatch_warning' &&
+    !activePhoto.postMaskAlignmentConfirmed;
+  const activeFusionBundle = isHardCaseSeries ? fusionBundleMap[activePhoto.id] ?? null : null;
+  const activeSourceMapLegend: SourceMapLegendItem[] = activeFusionBundle
+    ? activeFusionBundle.fused.members
+        .map((m, idx) => {
+          const rgb = SOURCE_OWNER_PALETTE[idx % SOURCE_OWNER_PALETTE.length];
+          return {
+            status: m.status,
+            label: getSeriesRoleLabel(m.seriesRole),
+            colorCss: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`,
+            percent: m.contributedAreaPercent,
+          };
+        })
+        .filter((item) => item.status === 'anchor' || item.status === 'aligned')
+        .map(({ label, colorCss, percent }) => ({ label, colorCss, percent }))
+    : [];
+
+  async function handleToggleExcludeSeriesMember(memberId: string) {
+    if (!activePhoto || !isHardCaseSeries) return;
+    const currentlyActiveCount = activeSeriesMembers.filter((m) => !m.excludedFromFusion).length;
+    const target = activeSeriesMembers.find((m) => m.id === memberId);
+    if (!target) return;
+    const nextExcluded = !target.excludedFromFusion;
+    if (nextExcluded && currentlyActiveCount <= 1) return;
+
+    const nextMembers = activeSeriesMembers.map((m) =>
+      m.id === memberId ? { ...m, excludedFromFusion: nextExcluded } : m,
+    );
+    onUpdatePhoto(memberId, (cur) => ({ ...cur, excludedFromFusion: nextExcluded }));
+    setIsLocalRunning(true);
+    try {
+      await applyCanvasRendering(
+        activePhoto,
+        selectedTemplate,
+        selectedTemplates,
+        activePhoto.fineTune,
+        activePhoto.processedMode || 'local',
+        activePhoto.fingertipMask,
+        undefined,
+        undefined,
+        undefined,
+        { membersOverride: nextMembers, viewSourceOverride: seriesViewSource },
+      );
+    } finally {
+      setIsLocalRunning(false);
+    }
+  }
+
+  async function handleSwitchSeriesViewSource(nextSource: 'fused' | 'single_best') {
+    if (!activePhoto || !isHardCaseSeries) return;
+    setSeriesViewSource(nextSource);
+    seriesViewSourceRef.current = nextSource;
+    setShowSourceMap(false);
+    setIsLocalRunning(true);
+    try {
+      await applyCanvasRendering(
+        activePhoto,
+        selectedTemplate,
+        selectedTemplates,
+        activePhoto.fineTune,
+        activePhoto.processedMode || 'local',
+        activePhoto.fingertipMask,
+        undefined,
+        undefined,
+        undefined,
+        { membersOverride: activeSeriesMembers, viewSourceOverride: nextSource },
+      );
+    } finally {
+      setIsLocalRunning(false);
+    }
+  }
+
   const hasCurrentProcessed = Boolean(activePhoto.finalPreviewDataUrl);
   const currentRedOverlay = redOverlayMap[activePhoto.id] || activePhoto.exportTransparentPngDataUrl || '';
+  const currentConfidenceOverlay = confidenceOverlayMap[activePhoto.id] || '';
+  const currentDiagnostics = diagnosticsMap[activePhoto.id] ?? null;
+  const activeChannelMode: RidgeChannelMode = activePhoto.fineTune.channelMode ?? 'auto';
+  const inkpadModeEnabled =
+    (activePhoto.fineTune.captureProfile ?? activePhoto.captureSource) === 'inkpad';
+  const suppressCreasesEnabled = !inkpadModeEnabled && activePhoto.fineTune.suppressCreases !== false;
+  const resolvedChannelLabel = inkpadModeEnabled
+    ? 'Papier/Tinte'
+    : currentDiagnostics?.selectedChannel === 'green'
+      ? 'Grün'
+      : currentDiagnostics?.selectedChannel === 'blue'
+        ? 'Blau'
+        : 'Grün+Blau';
+  const showHighRiskWarning =
+    currentDiagnostics?.aiHallucinationRisk === 'high' &&
+    (Boolean(pendingHighRiskInk && pendingHighRiskInk.photo.id === activePhoto.id) ||
+      selectedTemplate === 'ink-handprint');
+  const showMediumCaution =
+    currentDiagnostics?.aiHallucinationRisk === 'medium' &&
+    !showHighRiskWarning &&
+    (selectedTemplate === 'ink-handprint' || showConfidenceMap);
 
   return (
     <section aria-labelledby="step-process-heading" className="space-y-6">
@@ -1574,9 +1872,112 @@ export function StepProcess({
                   />
                 </div>
 
+                <div className="space-y-1.5 border-t border-[#EFEBE2] pt-3.5">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-medium text-[#3A3833]">Farbkanal (Schwierige Haut)</span>
+                    <span className="text-[11px] text-[#78746B]">
+                      {activeChannelMode === 'auto' ? `Auto (${resolvedChannelLabel})` : resolvedChannelLabel}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto' },
+                        { id: 'green', label: 'Grün' },
+                        { id: 'blue', label: 'Blau' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`office-channel-${opt.id}`}
+                        aria-pressed={activeChannelMode === opt.id}
+                        onClick={() => handleFineTuneChange({ channelMode: opt.id })}
+                        className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                          activeChannelMode === opt.id
+                            ? 'border-[#4A6B5D] bg-[#EDF3F0] text-[#1F3A2E]'
+                            : 'border-[#DFD9CC] bg-[#FAF8F4] text-[#5F5C55] hover:border-[#4A6B5D]/60'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] leading-snug text-[#78746B]">
+                    Grün klärt gerötete Haut, Blau verstärkt sehr flache Hautlinien.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-[#23221F]">Tuschpad-Foto (Papier/Tinte)</p>
+                    <p className="text-[11px] leading-snug text-[#78746B]">
+                      Für abfotografierte Stempelkissen-Karten: weißes Papier bleibt erhalten, Hautfilter aus.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={inkpadModeEnabled}
+                    data-testid="office-inkpad-mode-toggle"
+                    onClick={() =>
+                      handleFineTuneChange({
+                        captureProfile: inkpadModeEnabled ? 'skin' : 'inkpad',
+                        suppressCreases: inkpadModeEnabled ? true : false,
+                      })
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      inkpadModeEnabled ? 'bg-[#4A6B5D]' : 'bg-[#CFC8B9]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                        inkpadModeEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#EAE5DA] bg-[#FAF8F4] px-3 py-2.5">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-[#23221F]">Tiefenfalten dämpfen</p>
+                    <p className="text-[11px] leading-snug text-[#78746B]">
+                      {inkpadModeEnabled
+                        ? 'Im Tuschpad-Modus automatisch deaktiviert, damit volle Stempellinien erhalten bleiben.'
+                        : 'Schwächt tiefe Alters- und Trockenheitsfalten ab, ohne echte Linien zu verändern.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    disabled={inkpadModeEnabled}
+                    aria-checked={suppressCreasesEnabled}
+                    data-testid="office-suppress-creases-toggle"
+                    onClick={() =>
+                      handleFineTuneChange({ suppressCreases: !suppressCreasesEnabled })
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-45 ${
+                      suppressCreasesEnabled ? 'bg-[#4A6B5D]' : 'bg-[#CFC8B9]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                        suppressCreasesEnabled ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => handleFineTuneChange({ ...DEFAULT_FINE_TUNE })}
+                  onClick={() =>
+                    handleFineTuneChange({
+                      ...DEFAULT_FINE_TUNE,
+                      channelMode: 'auto',
+                      suppressCreases: true,
+                      captureProfile: 'skin',
+                    })
+                  }
                   className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5F5C55] hover:text-[#23221F]"
                 >
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1675,13 +2076,283 @@ export function StepProcess({
                   )}
                 </div>
               )}
+              {showHighRiskWarning && currentDiagnostics && (
+                <div
+                  role="alert"
+                  data-testid="ai-authenticity-warning"
+                  className="space-y-2.5 rounded-xl border border-[#DFB995] bg-[#FDF7F0] px-4 py-3 text-xs text-[#6B3E17]"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[#562F0E]">
+                        KI-Echtheitsschutz: Geringe Liniensicherheit erkannt ({currentDiagnostics.readablePercent} % lesbar,{' '}
+                        Kern {currentDiagnostics.largestCorePercent} %, {currentDiagnostics.clippedPercent} % Spiegelung)
+                      </p>
+                      <p className="leading-relaxed">
+                        In überbelichteten oder stark gefalteten Bereichen werden fehlende Linien nach dem KI-Lauf
+                        automatisch weiß ausgeblendet. Empfohlen: zuerst in der <strong>Prüf-Karte</strong> kontrollieren,
+                        den <strong>Farbkanal (Grün/Blau)</strong> wechseln, einen anderen Finger nutzen oder ein
+                        Tuschpad-Foto verwenden.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                    {currentConfidenceOverlay && !showConfidenceMap && (
+                      <button
+                        type="button"
+                        onClick={() => setShowConfidenceMap(true)}
+                        className="rounded-lg border border-[#D4B896] bg-white px-3 py-1.5 text-xs font-semibold text-[#562F0E] transition-colors hover:bg-[#FAF1E6]"
+                      >
+                        Prüf-Karte öffnen
+                      </button>
+                    )}
+                    {!activePhoto.aiInkPrintDataUrl && (
+                      <button
+                        type="button"
+                        data-testid="ai-authenticity-override-btn"
+                        disabled={isInkAiRunning || isAiRunning}
+                        onClick={() => {
+                          const targetSvg =
+                            pendingHighRiskInk?.svgDataUrl || activePhoto.exportSvgDataUrl;
+                          if (!targetSvg) return;
+                          void triggerAiInkGeneration(
+                            pendingHighRiskInk?.photo ?? activePhoto,
+                            targetSvg,
+                            pendingHighRiskInk?.templatesList ?? selectedTemplates,
+                            pendingHighRiskInk?.targetPreview ?? selectedTemplate,
+                            pendingHighRiskInk?.cardTextOverride,
+                            { allowHighRiskOverride: true },
+                          );
+                        }}
+                        className="rounded-lg border border-[#C6A27E] bg-[#F7E8D8] px-3 py-1.5 text-xs font-semibold text-[#562F0E] transition-colors hover:bg-[#F0D9C0] disabled:opacity-50"
+                      >
+                        Trotzdem KI-Vorschlag erstellen
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {showMediumCaution && currentDiagnostics && (
+                <div
+                  role="status"
+                  data-testid="ai-authenticity-caution"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E5D4A1] bg-[#FDFBF2] px-3.5 py-2.5 text-xs text-[#6B561B]"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B48418]"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      <strong>Hinweis Liniensicherheit:</strong> {currentDiagnostics.readablePercent} % lesbar
+                      (Kern {currentDiagnostics.largestCorePercent} %). Unklare Bereiche bleiben im KI-Abdruck
+                      automatisch weiß — bitte kurz in der Prüf-Karte kontrollieren.
+                    </span>
+                  </div>
+                  {currentConfidenceOverlay && !showConfidenceMap && (
+                    <button
+                      type="button"
+                      onClick={() => setShowConfidenceMap(true)}
+                      className="shrink-0 rounded-lg border border-[#DFC989] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#5E4A14] hover:bg-[#FAF4DF]"
+                    >
+                      Prüf-Karte
+                    </button>
+                  )}
+                </div>
+              )}
+              {activePhoto.aiOverrideAudit?.manualOverride && (
+                <div
+                  data-testid="ai-override-audit-badge"
+                  className="flex items-center gap-2 rounded-xl border border-[#DFC5A4] bg-[#FAF4EB] px-3.5 py-2 text-xs font-medium text-[#6B441C]"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#B45309]" aria-hidden="true" />
+                  <span>
+                    Manuelle KI-Freigabe protokolliert ({activePhoto.aiOverrideAudit.readablePercent} % lesbar, Kern{' '}
+                    {activePhoto.aiOverrideAudit.largestCorePercent} % · bitte 1:1 mit Original abgleichen)
+                  </span>
+                </div>
+              )}
+              {activePhotoHasMismatch && (
+                <div
+                  role="alert"
+                  data-testid="ai-postmask-mismatch-warning"
+                  className="space-y-2.5 rounded-xl border border-[#D9822B] bg-[#FDF5EC] px-4 py-3 text-xs text-[#6B3E17]"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                    <div className="space-y-1">
+                      <p className="font-semibold text-[#562F0E]">
+                        KI-Form weicht vom Original ab – bitte manuell in der Prüf-Karte vergleichen
+                      </p>
+                      <p className="leading-relaxed text-[#6B3E17]">
+                        Um keine echten Linien durch eine verschobene Maske abzuschneiden, wurde die
+                        automatische Schutz-Maskierung ausgesetzt
+                        {typeof activePhoto.postMaskAlignmentIou === 'number'
+                          ? ` (Form-Deckung ${Math.round(activePhoto.postMaskAlignmentIou * 100)} %)`
+                          : ''}
+                        . Bitte prüfen Sie das Ergebnis 1:1 gegen das Originalfoto, bevor Sie den
+                        Abdruck zur Übergabe freigeben.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pl-6">
+                    <button
+                      type="button"
+                      onClick={() => setShowConfidenceMap(true)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4CBB9] bg-white px-3 py-1.5 text-xs font-medium text-[#2E5040] hover:bg-[#EDF3F0]"
+                    >
+                      <span>Prüf-Karte öffnen</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="ai-postmask-mismatch-confirm-btn"
+                      onClick={() =>
+                        onUpdatePhoto(activePhoto.id, (cur) => ({
+                          ...cur,
+                          postMaskAlignmentConfirmed: true,
+                        }))
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#C6A27E] bg-[#F7E8D8] px-3 py-1.5 text-xs font-semibold text-[#562F0E] hover:bg-[#EFD9C0]"
+                    >
+                      <span>Manuell geprüft &amp; freigeben</span>
+                    </button>
+                  </div>
+                </div>
+              )}
               {activePhoto.aiQualityNote && (
                 <p className="rounded-xl border border-[#E5E0D5] bg-[#FAF8F4] px-3.5 py-2 text-xs text-[#4F4C46]">
                   {activePhoto.aiQualityNote}
                 </p>
               )}
+              {isHardCaseSeries && activeFusionBundle && (
+                <div
+                  data-testid="office-series-fusion-bar"
+                  className="space-y-2.5 rounded-xl border border-[#CFE0D7] bg-[#F4F8F5] px-4 py-3 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#1E3A2E]">
+                        <Layers className="h-3.5 w-3.5 text-[#4A6B5D]" aria-hidden="true" />
+                        <span>Härtefall-Serie · {activeSeriesMembers.length} Winkel</span>
+                      </span>
+                      <span
+                        data-testid="office-series-balance-badge"
+                        className="rounded-md border border-[#C6DCCF] bg-white px-2 py-0.5 font-semibold text-[#1E3A2E] tabular-nums"
+                      >
+                        Lesbar: {activeFusionBundle.fused.fusedReadablePercent} % (Bestes Einzelbild:{' '}
+                        {activeFusionBundle.fused.bestSingleReadablePercent} %,{' '}
+                        {activeFusionBundle.fused.readableGainPercent > 0
+                          ? `+${activeFusionBundle.fused.readableGainPercent} %`
+                          : activeFusionBundle.fused.readableGainPercent < 0
+                            ? `${activeFusionBundle.fused.readableGainPercent} %`
+                            : '±0 %'}
+                        )
+                      </span>
+                      {activeFusionBundle.fused.residualClippedPercent > 0 && (
+                        <span className="text-[11px] font-medium text-[#7C4716] tabular-nums">
+                          Rest-Glanz: {activeFusionBundle.fused.residualClippedPercent} %
+                        </span>
+                      )}
+                    </div>
+
+                    <div
+                      role="group"
+                      aria-label="Fusions-Quelle wählen"
+                      className="inline-flex rounded-lg bg-[#E4EDE7] p-0.5"
+                    >
+                      <button
+                        type="button"
+                        data-testid="series-source-fused-btn"
+                        aria-pressed={seriesViewSource === 'fused'}
+                        onClick={() => void handleSwitchSeriesViewSource('fused')}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          seriesViewSource === 'fused'
+                            ? 'bg-white text-[#1E3A2E] shadow-xs'
+                            : 'text-[#4B6358] hover:text-[#1E3A2E]'
+                        }`}
+                      >
+                        Fusioniert
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="series-source-single-btn"
+                        aria-pressed={seriesViewSource === 'single_best'}
+                        onClick={() => void handleSwitchSeriesViewSource('single_best')}
+                        className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          seriesViewSource === 'single_best'
+                            ? 'bg-white text-[#1E3A2E] shadow-xs'
+                            : 'text-[#4B6358] hover:text-[#1E3A2E]'
+                        }`}
+                      >
+                        Einzelbestbild
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Clickable angle chips to inspect status & exclude/include individual shots */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {activeFusionBundle.fused.members.map((member, idx) => {
+                      const rgb = SOURCE_OWNER_PALETTE[idx % SOURCE_OWNER_PALETTE.length];
+                      const isExcludedByUser = member.status === 'excluded_user';
+                      const isExcludedAuto = member.status === 'excluded_alignment';
+                      const isActiveMember =
+                        member.status === 'anchor' || member.status === 'aligned';
+                      const statusLabel =
+                        member.status === 'anchor'
+                          ? 'Anker'
+                          : member.status === 'aligned'
+                            ? `Verbunden · ${member.contributedAreaPercent} %`
+                            : member.status === 'excluded_alignment'
+                              ? 'Ausgeschlossen'
+                              : 'Manuell aus';
+
+                      return (
+                        <button
+                          key={member.photoId}
+                          type="button"
+                          data-testid={`series-angle-chip-${member.photoId}`}
+                          aria-pressed={!isExcludedByUser}
+                          onClick={() => void handleToggleExcludeSeriesMember(member.photoId)}
+                          title="Klicken, um diesen Aufnahmewinkel aus der Fusion ein- oder auszuschließen"
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            isExcludedByUser
+                              ? 'border-[#DFD9CC] bg-white/60 text-[#888379] line-through'
+                              : isExcludedAuto
+                                ? 'border-[#E6C7BA] bg-[#FDF6F2] text-[#8B3A21]'
+                                : 'border-[#C6DCCF] bg-white text-[#23221F] hover:border-[#4A6B5D]'
+                          }`}
+                        >
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor: isActiveMember
+                                ? `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`
+                                : '#B5AFA4',
+                            }}
+                          />
+                          {member.torchUsed && (
+                            <Flashlight className="h-3 w-3 text-[#8A6D3B]" aria-hidden="true" />
+                          )}
+                          <span>{getSeriesRoleLabel(member.seriesRole)}</span>
+                          <span className="text-[10px] text-[#6E6A61]">{statusLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <CompareSlider
-                originalDataUrl={activePhoto.originalDataUrl}
+                originalDataUrl={
+                  activeFusionBundle
+                    ? seriesViewSource === 'single_best'
+                      ? activeFusionBundle.bestSingleDataUrl
+                      : activeFusionBundle.anchorDataUrl
+                    : activePhoto.originalDataUrl
+                }
                 resultDataUrl={
                   selectedTemplate === 'memorial-card'
                     ? activePhoto.exportCardPngDataUrl || activePhoto.finalPreviewDataUrl
@@ -1701,6 +2372,24 @@ export function StepProcess({
                       : activePhoto.finalPreviewDataUrl
                 }
                 redOverlayDataUrl={currentRedOverlay}
+                confidenceOverlayDataUrl={currentConfidenceOverlay}
+                showConfidenceMap={showConfidenceMap}
+                onToggleConfidenceMap={() => {
+                  setShowSourceMap(false);
+                  setShowConfidenceMap((v) => !v);
+                }}
+                sourceMapOverlayDataUrl={activeFusionBundle?.sourceOwnerOverlayDataUrl}
+                showSourceMap={showSourceMap}
+                onToggleSourceMap={() => {
+                  setShowConfidenceMap(false);
+                  setShowSourceMap((v) => !v);
+                }}
+                sourceMapLegend={activeSourceMapLegend}
+                residualGlarePercent={activeFusionBundle?.fused.residualClippedPercent}
+                postMaskOverlayDataUrl={activePhoto.postMaskErasedOverlayDataUrl}
+                showPostMaskOverlay={showPostMaskOverlay}
+                onTogglePostMaskOverlay={() => setShowPostMaskOverlay((v) => !v)}
+                diagnostics={currentDiagnostics}
                 templateId={selectedTemplate}
                 viewerMode={viewerMode}
                 onViewerModeChange={setViewerMode}
@@ -1741,14 +2430,18 @@ export function StepProcess({
         </button>
 
         <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center sm:gap-4">
-          {!hasProcessedAny && (
+          {!hasProcessedAny ? (
             <span className="text-xs text-[#78746B]">
               Bitte stellen Sie mindestens einen Abdruck frei, bevor Sie fortfahren.
             </span>
-          )}
+          ) : hasUnconfirmedPostMaskMismatch ? (
+            <span className="text-xs font-medium text-[#8A4B16]">
+              Bitte zuerst die Abweichung im KI-Abdruck prüfen und bestätigen.
+            </span>
+          ) : null}
           <button
             type="button"
-            disabled={!hasProcessedAny}
+            disabled={!hasProcessedAny || hasUnconfirmedPostMaskMismatch}
             onClick={onApproveAndContinue}
             className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-[#4A6B5D] px-6 py-3 text-[15px] font-medium text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D] whitespace-nowrap"
           >

@@ -715,16 +715,34 @@ export function DesktopOfficeApp({
   }
 
   function handleTogglePhotoSelection(photoId: string) {
-    locallyEditedPhotoIdsRef.current.add(photoId);
     const currentPhoto = selectedCase?.photos.find((p) => p.id === photoId);
-    if (currentPhoto && !currentPhoto.selectedForProcessing) {
+    const targetGroupId = currentPhoto?.captureGroupId;
+    const isSeriesGroup =
+      Boolean(targetGroupId) &&
+      (selectedCase?.photos.filter((p) => p.captureGroupId === targetGroupId).length ?? 0) >= 2;
+    const nextSelected = currentPhoto ? !currentPhoto.selectedForProcessing : true;
+
+    if (isSeriesGroup && selectedCase) {
+      for (const m of selectedCase.photos) {
+        if (m.captureGroupId === targetGroupId) {
+          locallyEditedPhotoIdsRef.current.add(m.id);
+        }
+      }
+    } else {
+      locallyEditedPhotoIdsRef.current.add(photoId);
+    }
+
+    if (nextSelected) {
       setPreferredPhotoId(photoId);
     }
     updateSelectedCase((c) => ({
       ...c,
-      photos: c.photos.map((p) =>
-        p.id === photoId ? { ...p, selectedForProcessing: !p.selectedForProcessing } : p,
-      ),
+      photos: c.photos.map((p) => {
+        if (isSeriesGroup ? p.captureGroupId === targetGroupId : p.id === photoId) {
+          return { ...p, selectedForProcessing: nextSelected };
+        }
+        return p;
+      }),
     }));
   }
 
@@ -743,10 +761,25 @@ export function DesktopOfficeApp({
 
   function handleRemovePhoto(photoId: string) {
     updateSelectedCase((c) => {
-      const remaining = c.photos.filter((p) => p.id !== photoId);
+      const target = c.photos.find((p) => p.id === photoId);
+      const targetGroupId = target?.captureGroupId;
+      const isSeriesGroup =
+        Boolean(targetGroupId) &&
+        c.photos.filter((p) => p.captureGroupId === targetGroupId).length >= 2;
+      const remaining = isSeriesGroup
+        ? c.photos.filter((p) => p.captureGroupId !== targetGroupId)
+        : c.photos.filter((p) => p.id !== photoId);
       if (remaining.length > 0 && !remaining.some((p) => p.selectedForProcessing)) {
-        remaining[0] = { ...remaining[0], selectedForProcessing: true };
-        locallyEditedPhotoIdsRef.current.add(remaining[0].id);
+        const firstGroupId = remaining[0].captureGroupId;
+        const firstIsSeries =
+          Boolean(firstGroupId) &&
+          remaining.filter((p) => p.captureGroupId === firstGroupId).length >= 2;
+        for (let i = 0; i < remaining.length; i++) {
+          if (firstIsSeries ? remaining[i].captureGroupId === firstGroupId : i === 0) {
+            remaining[i] = { ...remaining[i], selectedForProcessing: true };
+            locallyEditedPhotoIdsRef.current.add(remaining[i].id);
+          }
+        }
       }
       return { ...c, photos: remaining };
     });

@@ -8,6 +8,7 @@ import {
   LogOut,
   Monitor,
   SlidersHorizontal,
+  SunDim,
   Users,
   Wifi,
   X,
@@ -265,6 +266,53 @@ export function FieldSettingsSheet({
                 }`}
               />
             </button>
+          </div>
+
+          {/* 2b. Difficult / Elderly Skin Mode */}
+          <div className="space-y-2.5 rounded-2xl border border-[#DCE5DF] bg-[#F4F8F5] p-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <SunDim className="mt-0.5 h-5 w-5 shrink-0 text-[#4A6B5D]" aria-hidden="true" />
+                <div>
+                  <p className="text-sm font-semibold text-[#23221F]">
+                    Schwierige Haut / Senioren-Modus
+                  </p>
+                  <p className="mt-0.5 text-xs leading-relaxed text-[#57544D]">
+                    Startet mit leicht abgesenkter Belichtung (−0,7 EV, bei Glanz automatisch weiter
+                    abgesenkt), kombiniert 5 Aufnahmen gegen Rauschen und erkennt flache Hautlinien
+                    zuverlässiger.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                data-testid="settings-senior-skin-switch"
+                aria-checked={Boolean(draft.seniorSkinMode)}
+                aria-label="Schwierige Haut oder Senioren-Modus"
+                onClick={() =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    seniorSkinMode: !prev.seniorSkinMode,
+                  }))
+                }
+                className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full p-1 transition-colors ${
+                  draft.seniorSkinMode ? 'bg-[#4A6B5D]' : 'bg-[#CFC9BC]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-6 w-6 rounded-full bg-white shadow-xs transition-transform ${
+                    draft.seniorSkinMode ? 'translate-x-6' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+            {draft.seniorSkinMode && (
+              <p className="rounded-xl bg-white/85 px-3 py-2 text-[11px] leading-relaxed text-[#385347]">
+                Praxis-Tipp: Direkten Blitz ausschalten, stattdessen weiches Licht seitlich
+                (15–30°) nutzen und ggf. Daumen, Ringfinger oder die seitliche Kuppe testen.
+              </p>
+            )}
           </div>
 
           {/* 3. Trigger sensitivity */}

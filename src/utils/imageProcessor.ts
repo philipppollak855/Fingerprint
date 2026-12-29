@@ -1,7 +1,10 @@
 import type {
   FineTuneSettings,
+  FingerprintPhoto,
   FingertipMaskRect,
   MemorialCardText,
+  PostMaskAlignmentStatus,
+  RidgeChannelMode,
   StyleTemplateId,
 } from '../types';
 import {
@@ -14,13 +17,24 @@ import {
   wrapCardLines,
 } from './cardText';
 import {
+  AI_POST_MASK_STRICT_MIN_CONFIDENCE,
+  applyConfidenceMaskToAiInkRgba,
   computeForensicRidgeField,
+  evaluateSilhouetteAlignment,
   renderAlphaFromRidgeField,
+  renderConfidenceOverlayRgba,
   renderHighResAlphaFromRidgeField,
   type CachedRidgeField,
   type FingertipMask,
+  type ForensicDiagnostics,
 } from './fingerprintExtractor';
 import { renderRealisticInkPrintCanvas } from './inkPrintRenderer';
+import {
+  fuseFingerprintSeries,
+  renderSourceOwnerOverlayRgba,
+  type FusedSeriesResult,
+  type FusionInputFrame,
+} from './multiViewFusion';
 import { vectorizeRidgeFieldToSvg } from './svgVectorizer';
 
 export interface ProcessedOutputBundle {
@@ -38,8 +52,12 @@ export interface ProcessedOutputBundle {
   exportCardPngDataUrl?: string;
   /** Crimson-tinted transparent ridge layer for 1:1 authenticity overlay */
   redOverlayDataUrl: string;
+  /** 1:1 transparent RGBA authenticity confidence map (green = verified ridges, red = glare/unreadable) */
+  confidenceOverlayDataUrl: string;
   /** Effective fingertip mask used for background removal */
   usedMask: FingertipMaskRect;
+  /** Authenticity, glare-clipping, crease, and channel diagnostics */
+  diagnostics: ForensicDiagnostics;
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -95,18 +113,33 @@ export async function rasterizeSvgDataUrlToWhitePng(
 let cachedFieldKey = '';
 let cachedFieldValue: CachedRidgeField | null = null;
 
-function makeMaskCacheKey(sourceDataUrl: string, mask?: Partial<FingertipMask> | null): string {
+function makeMaskCacheKey(
+  sourceDataUrl: string,
+  mask: Partial<FingertipMask> | null | undefined,
+  channelMode: RidgeChannelMode,
+  suppressCreases: boolean,
+  inkpadMode: boolean,
+): string {
   const mKey = mask
     ? `${mask.cx?.toFixed(3)}:${mask.cy?.toFixed(3)}:${mask.rx?.toFixed(3)}:${mask.ry?.toFixed(3)}:${mask.angleDeg?.toFixed(1)}`
     : 'auto';
-  return `${sourceDataUrl.length}:${sourceDataUrl.slice(0, 48)}:${sourceDataUrl.slice(-32)}|${mKey}`;
+  return `${sourceDataUrl.length}:${sourceDataUrl.slice(0, 48)}:${sourceDataUrl.slice(-32)}|${mKey}|${channelMode}|${suppressCreases ? 'c1' : 'c0'}|${inkpadMode ? 'ink1' : 'ink0'}`;
 }
 
 async function getOrComputeRidgeField(
   sourceDataUrl: string,
   explicitMask?: Partial<FingertipMask> | null,
+  channelMode: RidgeChannelMode = 'auto',
+  suppressCreases = true,
+  inkpadMode = false,
 ): Promise<CachedRidgeField> {
-  const key = makeMaskCacheKey(sourceDataUrl, explicitMask);
+  const key = makeMaskCacheKey(
+    sourceDataUrl,
+    explicitMask,
+    channelMode,
+    suppressCreases,
+    inkpadMode,
+  );
   if (cachedFieldKey === key && cachedFieldValue) {
     return cachedFieldValue;
   }
@@ -135,11 +168,351 @@ async function getOrComputeRidgeField(
     width,
     height,
     explicitMask,
+    channelMode,
+    suppressCreases,
+    inkpadMode,
   });
 
   cachedFieldKey = key;
   cachedFieldValue = field;
   return field;
+}
+
+export interface SeriesFusionBundle {
+  fused: FusedSeriesResult;
+  sourceOwnerOverlayDataUrl: string;
+  confidenceOverlayDataUrl: string;
+  bestSingleDataUrl: string;
+  anchorDataUrl: string;
+}
+
+let cachedSeriesKey = '';
+let cachedSeriesBundle: SeriesFusionBundle | null = null;
+
+function makeSeriesCacheKey(
+  photos: FingerprintPhoto[],
+  explicitMask: Partial<FingertipMask> | null | undefined,
+  channelMode: RidgeChannelMode,
+  suppressCreases: boolean,
+  inkpadMode: boolean,
+  maxWorkingDim: number,
+): string {
+  const mKey = explicitMask
+    ? `${explicitMask.cx?.toFixed(3)}:${explicitMask.cy?.toFixed(3)}:${explicitMask.rx?.toFixed(3)}:${explicitMask.ry?.toFixed(3)}:${explicitMask.angleDeg?.toFixed(1)}`
+    : 'auto';
+  const pKey = photos
+    .map(
+      (p) =>
+        `${p.id}:${p.excludedFromFusion ? 'x' : '1'}:${p.seriesRole ?? ''}:${p.angleDeltaDeg ?? ''}:${p.originalDataUrl.length}:${p.originalDataUrl.slice(-20)}`,
+    )
+    .join(',');
+  return `${pKey}|${mKey}|${channelMode}|${suppressCreases ? 'c1' : 'c0'}|${inkpadMode ? 'ink1' : 'ink0'}|${maxWorkingDim}`;
+}
+
+async function decodePhotoToWorkingRgba(
+  dataUrl: string,
+  maxDim: number,
+): Promise<{ rgba: Uint8ClampedArray; width: number; height: number }> {
+  const img = await loadImage(dataUrl);
+  const origW = img.naturalWidth || img.width || 540;
+  const origH = img.naturalHeight || img.height || 680;
+  const scale = Math.min(1, maxDim / Math.max(origW, origH));
+  const width = Math.max(64, Math.round(origW * scale));
+  const height = Math.max(64, Math.round(origH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Bildverarbeitung im Browser nicht verfügbar.');
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+  ctx.drawImage(img, 0, 0, width, height);
+  return {
+    rgba: ctx.getImageData(0, 0, width, height).data,
+    width,
+    height,
+  };
+}
+
+/**
+ * Decodes and deterministically fuses a multi-angle hard-case series in the browser,
+ * caching the fused ridge field so dragging Feinjustierung sliders re-renders instantly
+ * without re-running frame alignment.
+ */
+export async function fuseSeriesPhotoDataUrls(params: {
+  photos: FingerprintPhoto[];
+  explicitMask?: Partial<FingertipMask> | null;
+  channelMode?: RidgeChannelMode;
+  suppressCreases?: boolean;
+  inkpadMode?: boolean;
+  maxWorkingDim?: number;
+}): Promise<SeriesFusionBundle> {
+  const {
+    photos,
+    explicitMask,
+    channelMode = 'auto',
+    suppressCreases = true,
+    inkpadMode = false,
+    maxWorkingDim = 768,
+  } = params;
+
+  const key = makeSeriesCacheKey(
+    photos,
+    explicitMask,
+    channelMode,
+    suppressCreases,
+    inkpadMode,
+    maxWorkingDim,
+  );
+  if (cachedSeriesKey === key && cachedSeriesBundle) {
+    return cachedSeriesBundle;
+  }
+
+  const decoded = await Promise.all(
+    photos.map((p) => decodePhotoToWorkingRgba(p.originalDataUrl, maxWorkingDim)),
+  );
+
+  const frames: FusionInputFrame[] = photos.map((p, idx) => ({
+    photoId: p.id,
+    rgba: decoded[idx].rgba,
+    width: decoded[idx].width,
+    height: decoded[idx].height,
+    seriesRole: p.seriesRole,
+    seriesIndex: p.seriesIndex ?? idx,
+    angleDeltaDeg: p.angleDeltaDeg,
+    torchUsed: p.torchUsed,
+    excludedByUser: Boolean(p.excludedFromFusion),
+  }));
+
+  const fused = fuseFingerprintSeries(frames, {
+    explicitMask,
+    channelMode,
+    suppressCreases,
+    inkpadMode,
+    maxWorkingDim,
+  });
+
+  const sourceOwnerOverlayDataUrl = renderRgbaCanvasDataUrl(
+    fused.width,
+    fused.height,
+    renderSourceOwnerOverlayRgba(fused),
+  );
+  const confidenceOverlayDataUrl = renderRgbaCanvasDataUrl(
+    fused.width,
+    fused.height,
+    renderConfidenceOverlayRgba(fused.field),
+  );
+
+  const anchorPhoto = photos.find((p) => p.id === fused.anchorPhotoId) ?? photos[0];
+  const bestSinglePhoto = photos.find((p) => p.id === fused.bestSinglePhotoId) ?? anchorPhoto;
+
+  const bundle: SeriesFusionBundle = {
+    fused,
+    sourceOwnerOverlayDataUrl,
+    confidenceOverlayDataUrl,
+    bestSingleDataUrl: bestSinglePhoto?.originalDataUrl ?? '',
+    anchorDataUrl: anchorPhoto?.originalDataUrl ?? '',
+  };
+
+  cachedSeriesKey = key;
+  cachedSeriesBundle = bundle;
+  return bundle;
+}
+
+export interface ApplyConfidencePostMaskResult {
+  dataUrl: string;
+  erasedPixels: number;
+  alignmentStatus: PostMaskAlignmentStatus;
+  alignmentIou: number;
+  aspectRatioDiff: number;
+  erasedOverlayDataUrl?: string;
+}
+
+/**
+ * Hard mathematical Post-Masking for AI-generated ink prints:
+ * 1. Checks 64x64 silhouette IoU & aspect ratio between AI ink print and original fingertip.
+ *    If geometry deviates (`mismatch_warning`), returns unmodified image so the mask is never
+ *    shifted blindly onto misaligned ridges, and surfaces an explicit warning to Office review.
+ * 2. Otherwise applies strict readability masking (`AI_POST_MASK_STRICT_MIN_CONFIDENCE = 0.28`)
+ *    plus strict `#FFFFFF` glare wiping and returns an optional erased-zone overlay DataURL.
+ */
+export async function applyConfidencePostMaskToAiInk(params: {
+  aiInkDataUrl: string;
+  sourceDataUrl: string;
+  explicitMask?: Partial<FingertipMask> | null;
+  fineTune: FineTuneSettings;
+  inkpadMode?: boolean;
+  /** Optional pre-computed (e.g. multi-view fused) ridge field */
+  overrideRidgeField?: CachedRidgeField;
+  /** Optional residual unreadable blind-zone mask from multi-view fusion (1 = force #FFFFFF) */
+  overrideUnreadableMask?: Uint8Array;
+}): Promise<ApplyConfidencePostMaskResult> {
+  const {
+    aiInkDataUrl,
+    sourceDataUrl,
+    explicitMask,
+    fineTune,
+    overrideRidgeField,
+    overrideUnreadableMask,
+  } = params;
+  const inkpadMode = params.inkpadMode ?? fineTune.captureProfile === 'inkpad';
+  const baseField =
+    overrideRidgeField ??
+    (await getOrComputeRidgeField(
+      sourceDataUrl,
+      explicitMask,
+      fineTune.channelMode ?? 'auto',
+      fineTune.suppressCreases ?? true,
+      inkpadMode,
+    ));
+
+  let field = baseField;
+  if (
+    overrideUnreadableMask &&
+    overrideUnreadableMask.length === baseField.width * baseField.height
+  ) {
+    const mergedClipped = new Uint8Array(baseField.clippedMask.length);
+    for (let i = 0; i < mergedClipped.length; i++) {
+      mergedClipped[i] = baseField.clippedMask[i] === 1 || overrideUnreadableMask[i] === 1 ? 1 : 0;
+    }
+    field = { ...baseField, clippedMask: mergedClipped };
+  }
+
+  const aiImg = await loadImage(aiInkDataUrl);
+  const aiW = Math.max(1, aiImg.naturalWidth || aiImg.width);
+  const aiH = Math.max(1, aiImg.naturalHeight || aiImg.height);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = aiW;
+  canvas.height = aiH;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    return {
+      dataUrl: aiInkDataUrl,
+      erasedPixels: 0,
+      alignmentStatus: 'ok',
+      alignmentIou: 1,
+      aspectRatioDiff: 0,
+    };
+  }
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, aiW, aiH);
+  ctx.drawImage(aiImg, 0, 0, aiW, aiH);
+
+  const imgData = ctx.getImageData(0, 0, aiW, aiH);
+  const aiBounds = computeDarkInkTrimBounds(imgData.data, aiW, aiH, 236, 0);
+
+  // Compute bounding box of the fingertip ellipse inside field coordinates
+  const { width: fW, height: fH, mask } = field;
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+  let fMinX = fW;
+  let fMinY = fH;
+  let fMaxX = 0;
+  let fMaxY = 0;
+  for (let y = 0; y < fH; y++) {
+    const ny = y / fH - mask.cy;
+    for (let x = 0; x < fW; x++) {
+      const nx = x / fW - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      if (rxLoc * rxLoc + ryLoc * ryLoc <= 1.0) {
+        if (x < fMinX) fMinX = x;
+        if (x > fMaxX) fMaxX = x;
+        if (y < fMinY) fMinY = y;
+        if (y > fMaxY) fMaxY = y;
+      }
+    }
+  }
+  const fieldBounds =
+    fMaxX > fMinX + 8 && fMaxY > fMinY + 8
+      ? { x: fMinX, y: fMinY, width: fMaxX - fMinX + 1, height: fMaxY - fMinY + 1 }
+      : { x: 0, y: 0, width: fW, height: fH };
+
+  // If almost the entire fingertip is verified & zero glare, still verify silhouette geometry
+  if (field.diagnostics.clippedPercent === 0 && field.diagnostics.readablePercent >= 96) {
+    const align = evaluateSilhouetteAlignment({
+      aiRgba: imgData.data,
+      aiWidth: aiW,
+      aiHeight: aiH,
+      aiBounds,
+      field,
+      fieldBounds,
+    });
+    return {
+      dataUrl: aiInkDataUrl,
+      erasedPixels: 0,
+      alignmentStatus: align.status,
+      alignmentIou: align.iou,
+      aspectRatioDiff: align.aspectRatioDiff,
+    };
+  }
+
+  const masked = applyConfidenceMaskToAiInkRgba({
+    aiRgba: imgData.data,
+    aiWidth: aiW,
+    aiHeight: aiH,
+    field,
+    minConfidence: AI_POST_MASK_STRICT_MIN_CONFIDENCE,
+    aiBounds,
+    fieldBounds,
+    checkSilhouetteAlignment: true,
+  });
+
+  if (masked.alignmentStatus === 'mismatch_warning') {
+    return {
+      dataUrl: aiInkDataUrl,
+      erasedPixels: 0,
+      alignmentStatus: 'mismatch_warning',
+      alignmentIou: masked.alignmentIou,
+      aspectRatioDiff: masked.aspectRatioDiff,
+    };
+  }
+
+  if (masked.erasedPixels === 0 && masked.totalMaskedPixels === 0) {
+    return {
+      dataUrl: aiInkDataUrl,
+      erasedPixels: 0,
+      alignmentStatus: 'ok',
+      alignmentIou: masked.alignmentIou,
+      aspectRatioDiff: masked.aspectRatioDiff,
+    };
+  }
+
+  imgData.data.set(masked.rgba);
+  ctx.putImageData(imgData, 0, 0);
+  const erasedOverlayDataUrl =
+    masked.erasedOverlayRgba && masked.totalMaskedPixels > 0
+      ? renderRgbaCanvasDataUrl(aiW, aiH, masked.erasedOverlayRgba)
+      : undefined;
+
+  return {
+    dataUrl: canvas.toDataURL('image/jpeg', 0.96),
+    erasedPixels: masked.erasedPixels,
+    alignmentStatus: 'ok',
+    alignmentIou: masked.alignmentIou,
+    aspectRatioDiff: masked.aspectRatioDiff,
+    erasedOverlayDataUrl,
+  };
+}
+
+function renderRgbaCanvasDataUrl(
+  width: number,
+  height: number,
+  rgba: Uint8ClampedArray,
+): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+  const imgData = ctx.createImageData(width, height);
+  imgData.data.set(rgba);
+  ctx.putImageData(imgData, 0, 0);
+  return canvas.toDataURL('image/png');
 }
 
 function renderSolidCanvas(
@@ -620,6 +993,8 @@ export async function processFingerprintOutputs(params: {
   fingertipMask?: FingertipMaskRect | null;
   /** Existing AI-generated ink-pad fingerprint image to preserve across template/card renders */
   existingAiInkDataUrl?: string;
+  /** Optional pre-computed (e.g. deterministically fused multi-view) ridge field */
+  overrideRidgeField?: CachedRidgeField;
   /** @deprecated kept for backwards signature compatibility */
   isAlreadyCleanedByAi?: boolean;
 }): Promise<ProcessedOutputBundle> {
@@ -632,6 +1007,7 @@ export async function processFingerprintOutputs(params: {
     fineTune,
     fingertipMask,
     existingAiInkDataUrl,
+    overrideRidgeField,
   } = params;
 
   const needsMemorialCard =
@@ -649,7 +1025,18 @@ export async function processFingerprintOutputs(params: {
     }
   }
 
-  const field = await getOrComputeRidgeField(sourceDataUrl, fingertipMask);
+  const channelMode = fineTune.channelMode ?? 'auto';
+  const inkpadMode = fineTune.captureProfile === 'inkpad';
+  const suppressCreases = inkpadMode ? false : (fineTune.suppressCreases ?? true);
+  const field =
+    overrideRidgeField ??
+    (await getOrComputeRidgeField(
+      sourceDataUrl,
+      fingertipMask,
+      channelMode,
+      suppressCreases,
+      inkpadMode,
+    ));
   const nativeAlpha = renderAlphaFromRidgeField(field, fineTune);
   const { width, height } = field;
 
@@ -684,9 +1071,14 @@ export async function processFingerprintOutputs(params: {
   });
   const exportSvgDataUrl = svgResult.dataUrl;
 
-  // 4. 1:1 Red Overlay PNG (native analysis resolution, exact pixel coordinates for instant Deckungsprüfung)
+  // 4. 1:1 Red Overlay PNG & Authenticity Confidence Map PNG
   const redOverlayCanvas = renderSolidCanvas(width, height, nativeAlpha, [214, 32, 44], null);
   const redOverlayDataUrl = redOverlayCanvas.toDataURL('image/png');
+  const confidenceOverlayDataUrl = renderRgbaCanvasDataUrl(
+    width,
+    height,
+    renderConfidenceOverlayRgba(field),
+  );
 
   // 5. Optional Realistic Hand-Taken Ink Pad JPG (prefers AI-generated image when available)
   let exportInkJpgDataUrl: string | undefined;
@@ -750,6 +1142,8 @@ export async function processFingerprintOutputs(params: {
     exportInkJpgDataUrl,
     exportCardPngDataUrl,
     redOverlayDataUrl,
+    confidenceOverlayDataUrl,
     usedMask: field.mask,
+    diagnostics: field.diagnostics,
   };
 }

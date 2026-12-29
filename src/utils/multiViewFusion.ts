@@ -1,0 +1,1526 @@
+import type {
+  FusedSourceContribution,
+  FusionMemberStatus,
+  RidgeChannelMode,
+  SeriesRole,
+} from '../types';
+import {
+  extractPreGaborRidgeComponents,
+  finalizeRidgeFieldFromFusedNorm,
+  type CachedRidgeField,
+  type FingertipMask,
+  type PreGaborRidgeComponents,
+} from './fingerprintExtractor';
+
+/**
+ * Deterministic Multi-View Ridge-Field Fusion (AbdruckAtelier)
+ * ----------------------------------------------------------------------------
+ * Combines 2..4 multi-angle / optional 90°-LED fingerprint frames strictly in
+ * the illumination-normalized ridge field (NEVER via generative AI blending).
+ *
+ * Pure TypeScript with ZERO DOM dependencies — fully testable in Node.js and
+ * structured with an optional `FrameAligner` hook so a future OpenCV.js / ONNX
+ * keypoint aligner can drop in without altering callers or fusion math.
+ */
+
+export interface FusionInputFrame {
+  photoId: string;
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  seriesRole?: SeriesRole;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  excludedByUser?: boolean;
+}
+
+export interface FrameAlignmentTransform {
+  /** Rotation in degrees mapping anchor coords -> moving coords (positive = moving rotated CW) */
+  angleDeg: number;
+  /** Scale factor applied to moving coordinates */
+  scale: number;
+  /** Translation in anchor pixels (moving shifted by tx, ty in anchor space) */
+  tx: number;
+  ty: number;
+  /** Global masked normalized cross-correlation after polarity check */
+  ncc: number;
+  /** Fraction [0..1] of anchor fingertip mask covered by moving frame */
+  overlapRatio: number;
+  /** True when inverted oblique lighting required flipping ridge sign (-rawRidgeNorm) */
+  polarityInverted: boolean;
+}
+
+/**
+ * Optional pluggable registration backend (e.g. future OpenCV.js ORB/ECC or
+ * ONNX SuperPoint+LightGlue) that replaces only the global alignment search
+ * while keeping polarity verification, quality gating, and ridge-field fusion intact.
+ */
+export interface FrameAligner {
+  align(params: {
+    anchor: PreGaborRidgeComponents;
+    moving: PreGaborRidgeComponents;
+    movingMeta: FusionInputFrame;
+  }): FrameAlignmentTransform;
+}
+
+export interface FusionMemberReport extends FusedSourceContribution {
+  seriesRole?: SeriesRole;
+  torchUsed?: boolean;
+  angleDeltaDeg?: number;
+  estimatedRotationDeg: number;
+  estimatedScale: number;
+  estimatedTx: number;
+  estimatedTy: number;
+  overlapRatio: number;
+  singleReadablePercent: number;
+  singleClippedPercent: number;
+}
+
+export interface FusedSeriesResult {
+  width: number;
+  height: number;
+  /** Final fused CachedRidgeField (1 single Gabor pass over fused normalized ridge field) */
+  field: CachedRidgeField;
+  /** Pre-Gabor fused confidence [0..1], strictly 0 in residual blind zones */
+  preGaborConfidence: Float32Array;
+  /** 1 = glare-clipped or unreadable across ALL aligned frames */
+  residualUnreadableMask: Uint8Array;
+  /** Per-pixel winning source index in `members` (or 255 for residual unreadable / outside mask) */
+  sourceOwnerMap: Uint8Array;
+  /** Photo ID chosen as geometric anchor */
+  anchorPhotoId: string;
+  /** Best single-frame readablePercent before fusion */
+  bestSingleReadablePercent: number;
+  /** Photo ID of the single frame with the highest individual readablePercent */
+  bestSinglePhotoId: string;
+  /** CachedRidgeField of the single best frame (for Einzelbestbild vs Fusioniert switch) */
+  bestSingleField: CachedRidgeField;
+  /** Fused readablePercent from final diagnostics */
+  fusedReadablePercent: number;
+  /** Readable percent gain (fused - bestSingle) */
+  readableGainPercent: number;
+  /** Residual glare/unreadable percentage inside fingertip mask */
+  residualClippedPercent: number;
+  /** Per-frame alignment, polarity, status, and pixel contribution report */
+  members: FusionMemberReport[];
+}
+
+export interface FuseSeriesOptions {
+  explicitMask?: Partial<FingertipMask> | null;
+  channelMode?: RidgeChannelMode;
+  suppressCreases?: boolean;
+  inkpadMode?: boolean;
+  /** Maximum working edge length in pixels (default 768) */
+  maxWorkingDim?: number;
+  /** Optional custom aligner hook for future OpenCV.js / ONNX keypoint backends */
+  aligner?: FrameAligner;
+}
+
+export const ALIGNMENT_MIN_NCC = 0.22;
+export const ALIGNMENT_MIN_OVERLAP = 0.40;
+export const LOCAL_PATCH_MIN_NCC = 0.25;
+export const LOCAL_PATCH_MAX_SHIFT_PX = 6;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/**
+ * Pure bilinear RGBA resampler (DOM-free) used to normalize heterogeneous frame sizes
+ * to the common working resolution before pre-Gabor ridge extraction.
+ */
+function resizeRgbaBilinear(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Uint8ClampedArray {
+  if (srcW === dstW && srcH === dstH) {
+    return src;
+  }
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+
+  for (let y = 0; y < dstH; y++) {
+    const sy = (y + 0.5) * scaleY - 0.5;
+    const y0 = clamp(Math.floor(sy), 0, srcH - 1);
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const fy = clamp(sy - y0, 0, 1);
+    const row0 = y0 * srcW;
+    const row1 = y1 * srcW;
+
+    for (let x = 0; x < dstW; x++) {
+      const sx = (x + 0.5) * scaleX - 0.5;
+      const x0 = clamp(Math.floor(sx), 0, srcW - 1);
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const fx = clamp(sx - x0, 0, 1);
+
+      const p00 = (row0 + x0) * 4;
+      const p10 = (row0 + x1) * 4;
+      const p01 = (row1 + x0) * 4;
+      const p11 = (row1 + x1) * 4;
+
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+
+      const dst = (y * dstW + x) * 4;
+      out[dst] = Math.round(src[p00] * w00 + src[p10] * w10 + src[p01] * w01 + src[p11] * w11);
+      out[dst + 1] = Math.round(
+        src[p00 + 1] * w00 + src[p10 + 1] * w10 + src[p01 + 1] * w01 + src[p11 + 1] * w11,
+      );
+      out[dst + 2] = Math.round(
+        src[p00 + 2] * w00 + src[p10 + 2] * w10 + src[p01 + 2] * w01 + src[p11 + 2] * w11,
+      );
+      out[dst + 3] = 255;
+    }
+  }
+  return out;
+}
+
+function buildMaskAndMaskedSignal(comp: PreGaborRidgeComponents): {
+  insideMask: Uint8Array;
+  maskedSignal: Float32Array;
+  validMask: Uint8Array;
+  maskPixelCount: number;
+} {
+  const { width, height, mask, rawRidgeNorm, glareMask, creaseMask } = comp;
+  const total = width * height;
+  const insideMask = new Uint8Array(total);
+  const maskedSignal = new Float32Array(total);
+  const validMask = new Uint8Array(total);
+
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  let maskPixelCount = 0;
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height - mask.cy;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      const idx = row + x;
+      const isGlare = glareMask[idx] === 1;
+      const creaseAtten = 1 - 0.7 * clamp(creaseMask[idx], 0, 1);
+
+      if (rxLoc * rxLoc + ryLoc * ryLoc <= 1.0) {
+        insideMask[idx] = 1;
+        maskPixelCount++;
+      }
+      if (!isGlare) {
+        maskedSignal[idx] = rawRidgeNorm[idx] * creaseAtten;
+        validMask[idx] = 1;
+      }
+    }
+  }
+
+  return { insideMask, maskedSignal, validMask, maskPixelCount };
+}
+
+function sampleFloatBilinear(
+  buf: Float32Array,
+  width: number,
+  height: number,
+  x: number,
+  y: number,
+): number {
+  const x0 = Math.floor(x);
+  const y0 = Math.floor(y);
+  if (x0 < 0 || y0 < 0 || x0 >= width - 1 || y0 >= height - 1) {
+    const cx = clamp(Math.round(x), 0, width - 1);
+    const cy = clamp(Math.round(y), 0, height - 1);
+    return buf[cy * width + cx];
+  }
+  const fx = x - x0;
+  const fy = y - y0;
+  const row0 = y0 * width;
+  const row1 = row0 + width;
+  const v00 = buf[row0 + x0];
+  const v10 = buf[row0 + x0 + 1];
+  const v01 = buf[row1 + x0];
+  const v11 = buf[row1 + x0 + 1];
+  return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
+}
+
+function evaluateGlobalTransformNcc(params: {
+  anchorSig: Float32Array;
+  anchorValid: Uint8Array;
+  anchorPointsX: Float32Array;
+  anchorPointsY: Float32Array;
+  anchorPointsIdx: Int32Array;
+  movingSig: Float32Array;
+  movingValid: Uint8Array;
+  width: number;
+  height: number;
+  angleDeg: number;
+  scale: number;
+  tx: number;
+  ty: number;
+}): { signedNcc: number; overlapRatio: number; sampleCount: number } {
+  const {
+    anchorSig,
+    anchorValid,
+    anchorPointsX,
+    anchorPointsY,
+    anchorPointsIdx,
+    movingSig,
+    movingValid,
+    width,
+    height,
+    angleDeg,
+    scale,
+    tx,
+    ty,
+  } = params;
+
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const rad = (angleDeg * Math.PI) / 180;
+  const invScale = 1 / Math.max(0.5, scale);
+  const cosR = Math.cos(rad) * invScale;
+  const sinR = Math.sin(rad) * invScale;
+
+  const nPts = anchorPointsIdx.length;
+  let inBounds = 0;
+  let sumA = 0;
+  let sumB = 0;
+  let sumAA = 0;
+  let sumBB = 0;
+  let sumAB = 0;
+  let cnt = 0;
+
+  for (let i = 0; i < nPts; i++) {
+    const dx = anchorPointsX[i] - cx - tx;
+    const dy = anchorPointsY[i] - cy - ty;
+    const mx = cx + dx * cosR + dy * sinR;
+    const my = cy - dx * sinR + dy * cosR;
+
+    if (mx < 1 || my < 1 || mx >= width - 2 || my >= height - 2) continue;
+    inBounds++;
+
+    const aIdx = anchorPointsIdx[i];
+    if (anchorValid[aIdx] !== 1) continue;
+
+    const mxi = Math.round(mx);
+    const myi = Math.round(my);
+    if (movingValid[myi * width + mxi] !== 1) continue;
+
+    const a = anchorSig[aIdx];
+    const b = sampleFloatBilinear(movingSig, width, height, mx, my);
+    sumA += a;
+    sumB += b;
+    sumAA += a * a;
+    sumBB += b * b;
+    sumAB += a * b;
+    cnt++;
+  }
+
+  const overlapRatio = nPts > 0 ? inBounds / nPts : 0;
+  if (cnt < Math.max(24, nPts * 0.12)) {
+    return { signedNcc: 0, overlapRatio, sampleCount: cnt };
+  }
+
+  const meanA = sumA / cnt;
+  const meanB = sumB / cnt;
+  const varA = sumAA / cnt - meanA * meanA;
+  const varB = sumBB / cnt - meanB * meanB;
+  const denom = Math.sqrt(Math.max(1e-8, varA * varB));
+  const cov = sumAB / cnt - meanA * meanB;
+  const signedNcc = clamp(cov / denom, -1, 1);
+
+  return { signedNcc, overlapRatio, sampleCount: cnt };
+}
+
+function buildSamplePoints(
+  insideMask: Uint8Array,
+  width: number,
+  height: number,
+  stride: number,
+): { xs: Float32Array; ys: Float32Array; idxs: Int32Array } {
+  const xsList: number[] = [];
+  const ysList: number[] = [];
+  const idxList: number[] = [];
+
+  for (let y = 2; y < height - 2; y += stride) {
+    const row = y * width;
+    for (let x = 2; x < width - 2; x += stride) {
+      const idx = row + x;
+      if (insideMask[idx] === 1) {
+        xsList.push(x);
+        ysList.push(y);
+        idxList.push(idx);
+      }
+    }
+  }
+
+  return {
+    xs: Float32Array.from(xsList),
+    ys: Float32Array.from(ysList),
+    idxs: Int32Array.from(idxList),
+  };
+}
+
+function buildCandidateSeedAngles(meta: FusionInputFrame): number[] {
+  const seeds: number[] = [];
+  const pushUnique = (deg: number) => {
+    const norm = ((((deg + 180) % 360) + 360) % 360) - 180;
+    if (!seeds.some((s) => Math.abs(s - norm) < 10)) {
+      seeds.push(norm);
+    }
+  };
+
+  if (meta.seriesRole === 'torch_rot90' || meta.torchUsed) {
+    if (typeof meta.angleDeltaDeg === 'number' && Number.isFinite(meta.angleDeltaDeg)) {
+      pushUnique(meta.angleDeltaDeg);
+      pushUnique(-meta.angleDeltaDeg);
+    }
+    pushUnique(90);
+    pushUnique(-90);
+    pushUnique(180);
+    pushUnique(0);
+  } else {
+    pushUnique(0);
+  }
+
+  return seeds;
+}
+
+function evaluateOrientationFieldScore(params: {
+  anchorVx: Float32Array;
+  anchorVy: Float32Array;
+  anchorValid: Uint8Array;
+  anchorPointsX: Float32Array;
+  anchorPointsY: Float32Array;
+  anchorPointsIdx: Int32Array;
+  movingVx: Float32Array;
+  movingVy: Float32Array;
+  movingValid: Uint8Array;
+  width: number;
+  height: number;
+  angleDeg: number;
+  tx: number;
+  ty: number;
+}): { score: number; overlapRatio: number } {
+  const {
+    anchorVx,
+    anchorVy,
+    anchorValid,
+    anchorPointsX,
+    anchorPointsY,
+    anchorPointsIdx,
+    movingVx,
+    movingVy,
+    movingValid,
+    width,
+    height,
+    angleDeg,
+    tx,
+    ty,
+  } = params;
+
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const rad = (angleDeg * Math.PI) / 180;
+  const cosR = Math.cos(rad);
+  const sinR = Math.sin(rad);
+  const cos2R = Math.cos(2 * rad);
+  const sin2R = Math.sin(2 * rad);
+
+  const nPts = anchorPointsIdx.length;
+  let inBounds = 0;
+  let dotSum = 0;
+  let magSum = 0;
+  let cnt = 0;
+
+  for (let i = 0; i < nPts; i++) {
+    const dx = anchorPointsX[i] - cx - tx;
+    const dy = anchorPointsY[i] - cy - ty;
+    const mx = cx + dx * cosR + dy * sinR;
+    const my = cy - dx * sinR + dy * cosR;
+
+    if (mx < 1 || my < 1 || mx >= width - 2 || my >= height - 2) continue;
+    inBounds++;
+
+    const aIdx = anchorPointsIdx[i];
+    if (anchorValid[aIdx] !== 1) continue;
+
+    const mxi = Math.round(mx);
+    const myi = Math.round(my);
+    const mIdx = myi * width + mxi;
+    if (movingValid[mIdx] !== 1) continue;
+
+    const aVx = anchorVx[aIdx];
+    const aVy = anchorVy[aIdx];
+    const mVx = movingVx[mIdx];
+    const mVy = movingVy[mIdx];
+    const aMag = Math.hypot(aVx, aVy);
+    const mMag = Math.hypot(mVx, mVy);
+    if (aMag < 1e-4 || mMag < 1e-4) continue;
+
+    // Rotate moving orientation vector into anchor frame: θ_a = θ_m + rad -> 2θ_a = 2θ_m + 2rad
+    const rmVx = mVx * cos2R - mVy * sin2R;
+    const rmVy = mVx * sin2R + mVy * cos2R;
+    const w = Math.min(aMag, mMag);
+    dotSum += ((aVx * rmVx + aVy * rmVy) / (aMag * mMag)) * w;
+    magSum += w;
+    cnt++;
+  }
+
+  const overlapRatio = nPts > 0 ? inBounds / nPts : 0;
+  if (cnt < Math.max(20, nPts * 0.1) || magSum <= 1e-6) {
+    return { score: -1, overlapRatio };
+  }
+  return { score: dotSum / magSum, overlapRatio };
+}
+
+/**
+ * Default deterministic coarse-to-fine global ridge-field aligner.
+ * Stage 1 uses polarity-invariant, alias-free doubled-angle orientation alignment
+ * to locate the coarse basin of attraction across ±18° (and ±90°/180° for LED shots),
+ * followed by a Nyquist-safe 2px masked `rawRidgeNorm` `|NCC|` scan and fine refinement.
+ */
+function alignMovingFrameGlobal(params: {
+  anchor: PreGaborRidgeComponents;
+  anchorPrepared: ReturnType<typeof buildMaskAndMaskedSignal>;
+  moving: PreGaborRidgeComponents;
+  movingPrepared: ReturnType<typeof buildMaskAndMaskedSignal>;
+  movingMeta: FusionInputFrame;
+}): FrameAlignmentTransform {
+  const { anchor, anchorPrepared, moving, movingPrepared, movingMeta } = params;
+  const { width, height } = anchor;
+  const minDim = Math.min(width, height);
+
+  const orientStride = Math.max(3, Math.round(minDim / 34));
+  const coarseStride = Math.max(2, Math.round(minDim / 48));
+  const fineStride = Math.max(1, Math.round(minDim / 110));
+  const orientPts = buildSamplePoints(anchorPrepared.insideMask, width, height, orientStride);
+  const coarsePts = buildSamplePoints(anchorPrepared.insideMask, width, height, coarseStride);
+  const finePts = buildSamplePoints(anchorPrepared.insideMask, width, height, fineStride);
+
+  const seedAngles = buildCandidateSeedAngles(movingMeta);
+  const maxShift = Math.max(10, Math.round(minDim * 0.14));
+  const orientShiftStep = Math.max(3, Math.round(maxShift / 5));
+
+  // Stage 1a: Alias-free orientation-field coarse scan to find top (angle, tx, ty) hypotheses
+  interface CoarseHypothesis {
+    angleDeg: number;
+    tx: number;
+    ty: number;
+    score: number;
+  }
+  const hypotheses: CoarseHypothesis[] = [];
+
+  for (const seed of seedAngles) {
+    let seedBest: CoarseHypothesis | null = null;
+    const halfSweep = seedAngles.length > 1 ? 15 : 18;
+    for (let dAngle = -halfSweep; dAngle <= halfSweep; dAngle += 3) {
+      const ang = seed + dAngle;
+      for (let ty = -maxShift; ty <= maxShift; ty += orientShiftStep) {
+        for (let tx = -maxShift; tx <= maxShift; tx += orientShiftStep) {
+          const ev = evaluateOrientationFieldScore({
+            anchorVx: anchor.orientVx,
+            anchorVy: anchor.orientVy,
+            anchorValid: anchorPrepared.validMask,
+            anchorPointsX: orientPts.xs,
+            anchorPointsY: orientPts.ys,
+            anchorPointsIdx: orientPts.idxs,
+            movingVx: moving.orientVx,
+            movingVy: moving.orientVy,
+            movingValid: movingPrepared.validMask,
+            width,
+            height,
+            angleDeg: ang,
+            tx,
+            ty,
+          });
+          if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && (!seedBest || ev.score > seedBest.score)) {
+            seedBest = { angleDeg: ang, tx, ty, score: ev.score };
+          }
+        }
+      }
+    }
+    if (seedBest) {
+      hypotheses.push(seedBest);
+    }
+    // Always keep exact seed center as fallback candidate
+    hypotheses.push({ angleDeg: seed, tx: 0, ty: 0, score: 0 });
+  }
+
+  hypotheses.sort((a, b) => b.score - a.score);
+  const topHypotheses: CoarseHypothesis[] = [];
+  for (const h of hypotheses) {
+    const duplicate = topHypotheses.some(
+      (ex) =>
+        Math.abs(ex.angleDeg - h.angleDeg) < 6 &&
+        Math.hypot(ex.tx - h.tx, ex.ty - h.ty) < 4,
+    );
+    if (!duplicate) {
+      topHypotheses.push(h);
+      if (topHypotheses.length >= 4) break;
+    }
+  }
+
+  let bestAngle = topHypotheses[0]?.angleDeg ?? seedAngles[0] ?? 0;
+  let bestScale = 1.0;
+  let bestTx = topHypotheses[0]?.tx ?? 0;
+  let bestTy = topHypotheses[0]?.ty ?? 0;
+  let bestAbsNcc = -1;
+  let bestSignedNcc = 0;
+  let bestOverlap = 0;
+
+  // Stage 1b: Nyquist-safe 2px masked rawRidgeNorm |NCC| scan around each top hypothesis
+  const nyquistStep = Math.max(
+    2,
+    Math.min(3, Math.floor((anchor.singleField.ridgeWavelengthPx || 7) * 0.3)),
+  );
+  const localSpan = Math.max(6, orientShiftStep + 2);
+  for (const hyp of topHypotheses) {
+    for (let da = -6; da <= 6; da += 2) {
+      const ang = hyp.angleDeg + da;
+      for (let dy = -localSpan; dy <= localSpan; dy += nyquistStep) {
+        for (let dx = -localSpan; dx <= localSpan; dx += nyquistStep) {
+          const tx = clamp(hyp.tx + dx, -maxShift, maxShift);
+          const ty = clamp(hyp.ty + dy, -maxShift, maxShift);
+          const ev = evaluateGlobalTransformNcc({
+            anchorSig: anchorPrepared.maskedSignal,
+            anchorValid: anchorPrepared.validMask,
+            anchorPointsX: coarsePts.xs,
+            anchorPointsY: coarsePts.ys,
+            anchorPointsIdx: coarsePts.idxs,
+            movingSig: movingPrepared.maskedSignal,
+            movingValid: movingPrepared.validMask,
+            width,
+            height,
+            angleDeg: ang,
+            scale: 1.0,
+            tx,
+            ty,
+          });
+          const absNcc = Math.abs(ev.signedNcc);
+          if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && absNcc > bestAbsNcc) {
+            bestAbsNcc = absNcc;
+            bestSignedNcc = ev.signedNcc;
+            bestAngle = ang;
+            bestTx = tx;
+            bestTy = ty;
+            bestOverlap = ev.overlapRatio;
+          }
+        }
+      }
+    }
+  }
+
+  // Stage 2: Coarse scale sweep [0.92 .. 1.08] around best angle & translation
+  const scaleCandidates = [0.92, 0.96, 1.0, 1.04, 1.08];
+  for (const sc of scaleCandidates) {
+    if (Math.abs(sc - bestScale) < 1e-4) continue;
+    const ev = evaluateGlobalTransformNcc({
+      anchorSig: anchorPrepared.maskedSignal,
+      anchorValid: anchorPrepared.validMask,
+      anchorPointsX: coarsePts.xs,
+      anchorPointsY: coarsePts.ys,
+      anchorPointsIdx: coarsePts.idxs,
+      movingSig: movingPrepared.maskedSignal,
+      movingValid: movingPrepared.validMask,
+      width,
+      height,
+      angleDeg: bestAngle,
+      scale: sc,
+      tx: bestTx,
+      ty: bestTy,
+    });
+    const absNcc = Math.abs(ev.signedNcc);
+    if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && absNcc > bestAbsNcc) {
+      bestAbsNcc = absNcc;
+      bestSignedNcc = ev.signedNcc;
+      bestScale = sc;
+      bestOverlap = ev.overlapRatio;
+    }
+  }
+
+  // Stage 3: Fine coordinate refinement (±2° step 0.5°, scale ±0.03 step 0.015, tx/ty ±4px step 1px)
+  const evalFine = (ang: number, sc: number, tx: number, ty: number) =>
+    evaluateGlobalTransformNcc({
+      anchorSig: anchorPrepared.maskedSignal,
+      anchorValid: anchorPrepared.validMask,
+      anchorPointsX: finePts.xs,
+      anchorPointsY: finePts.ys,
+      anchorPointsIdx: finePts.idxs,
+      movingSig: movingPrepared.maskedSignal,
+      movingValid: movingPrepared.validMask,
+      width,
+      height,
+      angleDeg: ang,
+      scale: sc,
+      tx,
+      ty,
+    });
+
+  // Re-evaluate starting point on fine grid
+  const startFine = evalFine(bestAngle, bestScale, bestTx, bestTy);
+  bestAbsNcc = Math.abs(startFine.signedNcc);
+  bestSignedNcc = startFine.signedNcc;
+  bestOverlap = startFine.overlapRatio;
+
+  for (let round = 0; round < 2; round++) {
+    // Refine tx/ty
+    const txCenter = bestTx;
+    const tyCenter = bestTy;
+    const tSpan = round === 0 ? 4 : 2;
+    for (let dy = -tSpan; dy <= tSpan; dy++) {
+      for (let dx = -tSpan; dx <= tSpan; dx++) {
+        const ev = evalFine(bestAngle, bestScale, txCenter + dx, tyCenter + dy);
+        const absNcc = Math.abs(ev.signedNcc);
+        if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && absNcc > bestAbsNcc) {
+          bestAbsNcc = absNcc;
+          bestSignedNcc = ev.signedNcc;
+          bestTx = txCenter + dx;
+          bestTy = tyCenter + dy;
+          bestOverlap = ev.overlapRatio;
+        }
+      }
+    }
+
+    // Refine angle (±2° in 0.5° steps)
+    const angCenter = bestAngle;
+    for (let da = -2; da <= 2.001; da += 0.5) {
+      const ev = evalFine(angCenter + da, bestScale, bestTx, bestTy);
+      const absNcc = Math.abs(ev.signedNcc);
+      if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && absNcc > bestAbsNcc) {
+        bestAbsNcc = absNcc;
+        bestSignedNcc = ev.signedNcc;
+        bestAngle = angCenter + da;
+        bestOverlap = ev.overlapRatio;
+      }
+    }
+
+    // Refine scale (±0.03 in 0.015 steps)
+    const scCenter = bestScale;
+    for (let ds = -0.03; ds <= 0.031; ds += 0.015) {
+      const sc = clamp(scCenter + ds, 0.88, 1.12);
+      const ev = evalFine(bestAngle, sc, bestTx, bestTy);
+      const absNcc = Math.abs(ev.signedNcc);
+      if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && absNcc > bestAbsNcc) {
+        bestAbsNcc = absNcc;
+        bestSignedNcc = ev.signedNcc;
+        bestScale = sc;
+        bestOverlap = ev.overlapRatio;
+      }
+    }
+  }
+
+  return {
+    angleDeg: Math.round(bestAngle * 10) / 10,
+    scale: Math.round(bestScale * 1000) / 1000,
+    tx: Math.round(bestTx * 10) / 10,
+    ty: Math.round(bestTy * 10) / 10,
+    ncc: Math.abs(bestSignedNcc),
+    overlapRatio: bestOverlap,
+    polarityInverted: bestSignedNcc < -0.15,
+  };
+}
+
+interface WarpedFrameBuffers {
+  norm: Float32Array;
+  conf: Float32Array;
+  glare: Uint8Array;
+  crease: Float32Array;
+  orientVx: Float32Array;
+  orientVy: Float32Array;
+  inBounds: Uint8Array;
+}
+
+function warpMovingComponents(params: {
+  moving: PreGaborRidgeComponents;
+  width: number;
+  height: number;
+  angleDeg: number;
+  scale: number;
+  tx: number;
+  ty: number;
+  polaritySign: 1 | -1;
+  localDx?: Float32Array;
+  localDy?: Float32Array;
+}): WarpedFrameBuffers {
+  const { moving, width, height, angleDeg, scale, tx, ty, polaritySign, localDx, localDy } = params;
+  const total = width * height;
+  const norm = new Float32Array(total);
+  const conf = new Float32Array(total);
+  const glare = new Uint8Array(total);
+  const crease = new Float32Array(total);
+  const orientVx = new Float32Array(total);
+  const orientVy = new Float32Array(total);
+  const inBounds = new Uint8Array(total);
+
+  const cx = width * 0.5;
+  const cy = height * 0.5;
+  const rad = (angleDeg * Math.PI) / 180;
+  const invScale = 1 / Math.max(0.5, scale);
+  const cosR = Math.cos(rad) * invScale;
+  const sinR = Math.sin(rad) * invScale;
+
+  // Doubled-angle rotation for ridge orientation vectors: θ_anchor = θ_moving + rad
+  const cos2R = Math.cos(2 * rad);
+  const sin2R = Math.sin(2 * rad);
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      const lx = localDx ? localDx[idx] : 0;
+      const ly = localDy ? localDy[idx] : 0;
+      const dx = x - cx - tx + lx;
+      const dy = y - cy - ty + ly;
+      const mx = cx + dx * cosR + dy * sinR;
+      const my = cy - dx * sinR + dy * cosR;
+
+      if (mx < 0 || my < 0 || mx >= width - 1 || my >= height - 1) {
+        glare[idx] = 1;
+        continue;
+      }
+
+      inBounds[idx] = 1;
+      const mxi = Math.round(mx);
+      const myi = Math.round(my);
+      const nearestIdx = myi * width + mxi;
+
+      // Conservative 4-neighbor glare dilation prevents white glare edges bleeding into ridge fusion
+      const x0 = Math.floor(mx);
+      const y0 = Math.floor(my);
+      const p00 = y0 * width + x0;
+      const isGlare =
+        moving.glareMask[nearestIdx] === 1 ||
+        moving.glareMask[p00] === 1 ||
+        moving.glareMask[p00 + 1] === 1 ||
+        moving.glareMask[p00 + width] === 1 ||
+        moving.glareMask[p00 + width + 1] === 1;
+
+      if (isGlare) {
+        glare[idx] = 1;
+        continue;
+      }
+
+      norm[idx] = sampleFloatBilinear(moving.rawRidgeNorm, width, height, mx, my) * polaritySign;
+      conf[idx] = sampleFloatBilinear(moving.preGaborConf, width, height, mx, my);
+      crease[idx] = sampleFloatBilinear(moving.creaseMask, width, height, mx, my);
+
+      const mvx = sampleFloatBilinear(moving.orientVx, width, height, mx, my);
+      const mvy = sampleFloatBilinear(moving.orientVy, width, height, mx, my);
+      orientVx[idx] = mvx * cos2R - mvy * sin2R;
+      orientVy[idx] = mvx * sin2R + mvy * cos2R;
+    }
+  }
+
+  return { norm, conf, glare, crease, orientVx, orientVy, inBounds };
+}
+
+/**
+ * Evaluates signed dot product & masked NCC between anchor and globally warped moving frame
+ * over overlapping glare-free pixels inside the anchor mask.
+ */
+function measureWarpedMetrics(params: {
+  anchor: PreGaborRidgeComponents;
+  anchorInside: Uint8Array;
+  warped: WarpedFrameBuffers;
+}): { weightedDot: number; maskedNcc: number; overlapRatio: number } {
+  const { anchor, anchorInside, warped } = params;
+  const total = anchor.width * anchor.height;
+
+  let maskPx = 0;
+  let overlapPx = 0;
+  let sumW = 0;
+  let dotNum = 0;
+  let sumA = 0;
+  let sumB = 0;
+  let sumAA = 0;
+  let sumBB = 0;
+  let sumAB = 0;
+  let cnt = 0;
+
+  for (let i = 0; i < total; i++) {
+    if (anchorInside[i] !== 1) continue;
+    maskPx++;
+    if (warped.inBounds[i] === 1) overlapPx++;
+
+    if (anchor.glareMask[i] === 1 || warped.glare[i] === 1) continue;
+    const wA = 1 - 0.7 * clamp(anchor.creaseMask[i], 0, 1);
+    const wB = 1 - 0.7 * clamp(warped.crease[i], 0, 1);
+    const w = wA * wB;
+    if (w <= 0.05) continue;
+
+    const a = anchor.rawRidgeNorm[i];
+    const b = warped.norm[i];
+    sumW += w;
+    dotNum += w * a * b;
+    sumA += a;
+    sumB += b;
+    sumAA += a * a;
+    sumBB += b * b;
+    sumAB += a * b;
+    cnt++;
+  }
+
+  const overlapRatio = maskPx > 0 ? overlapPx / maskPx : 0;
+  if (cnt < 24 || sumW <= 1e-4) {
+    return { weightedDot: 0, maskedNcc: 0, overlapRatio };
+  }
+
+  const meanA = sumA / cnt;
+  const meanB = sumB / cnt;
+  const varA = sumAA / cnt - meanA * meanA;
+  const varB = sumBB / cnt - meanB * meanB;
+  const denom = Math.sqrt(Math.max(1e-8, varA * varB));
+  const maskedNcc = clamp((sumAB / cnt - meanA * meanB) / denom, -1, 1);
+  const weightedDot = dotNum / sumW;
+
+  return { weightedDot, maskedNcc, overlapRatio };
+}
+
+/**
+ * Computes a gentle 5×5 local non-rigid displacement field (max ±6px) to compensate
+ * for mild cylindrical curvature across tilted finger views. Only patches with
+ * NCC >= 0.25 and clear improvement over zero shift are accepted.
+ */
+function computeLocalPatchWarpField(params: {
+  anchor: PreGaborRidgeComponents;
+  warped: WarpedFrameBuffers;
+}): { dx: Float32Array; dy: Float32Array; anyAccepted: boolean } {
+  const { anchor, warped } = params;
+  const { width, height, mask } = anchor;
+  const gridN = 5;
+  const gridDx = new Float32Array(gridN * gridN);
+  const gridDy = new Float32Array(gridN * gridN);
+
+  const bx0 = Math.max(8, Math.floor((mask.cx - mask.rx) * width));
+  const bx1 = Math.min(width - 9, Math.ceil((mask.cx + mask.rx) * width));
+  const by0 = Math.max(8, Math.floor((mask.cy - mask.ry) * height));
+  const by1 = Math.min(height - 9, Math.ceil((mask.cy + mask.ry) * height));
+  const boxW = Math.max(20, bx1 - bx0);
+  const boxH = Math.max(20, by1 - by0);
+  const patchHalf = Math.max(10, Math.min(20, Math.round(Math.min(boxW, boxH) / 7)));
+
+  const evalPatchNcc = (cx: number, cy: number, sdx: number, sdy: number): number => {
+    let sumA = 0;
+    let sumB = 0;
+    let sumAA = 0;
+    let sumBB = 0;
+    let sumAB = 0;
+    let cnt = 0;
+    for (let py = cy - patchHalf; py <= cy + patchHalf; py += 2) {
+      const wy = py + sdy;
+      if (py < 0 || py >= height || wy < 0 || wy >= height) continue;
+      const aRow = py * width;
+      const wRow = wy * width;
+      for (let px = cx - patchHalf; px <= cx + patchHalf; px += 2) {
+        const wx = px + sdx;
+        if (px < 0 || px >= width || wx < 0 || wx >= width) continue;
+        const aIdx = aRow + px;
+        const wIdx = wRow + wx;
+        if (anchor.glareMask[aIdx] === 1 || warped.glare[wIdx] === 1) continue;
+        const a = anchor.rawRidgeNorm[aIdx];
+        const b = warped.norm[wIdx];
+        sumA += a;
+        sumB += b;
+        sumAA += a * a;
+        sumBB += b * b;
+        sumAB += a * b;
+        cnt++;
+      }
+    }
+    if (cnt < 18) return -1;
+    const meanA = sumA / cnt;
+    const meanB = sumB / cnt;
+    const varA = sumAA / cnt - meanA * meanA;
+    const varB = sumBB / cnt - meanB * meanB;
+    if (varA < 1e-4 || varB < 1e-4) return -1;
+    return clamp((sumAB / cnt - meanA * meanB) / Math.sqrt(varA * varB), -1, 1);
+  };
+
+  let anyAccepted = false;
+
+  for (let gy = 0; gy < gridN; gy++) {
+    const cy = Math.round(by0 + ((gy + 0.5) / gridN) * boxH);
+    for (let gx = 0; gx < gridN; gx++) {
+      const cx = Math.round(bx0 + ((gx + 0.5) / gridN) * boxW);
+      const baseNcc = evalPatchNcc(cx, cy, 0, 0);
+      let bestNcc = baseNcc;
+      let bestDx = 0;
+      let bestDy = 0;
+
+      // Coarse step 2 within [-6, +6]
+      for (let dy = -LOCAL_PATCH_MAX_SHIFT_PX; dy <= LOCAL_PATCH_MAX_SHIFT_PX; dy += 2) {
+        for (let dx = -LOCAL_PATCH_MAX_SHIFT_PX; dx <= LOCAL_PATCH_MAX_SHIFT_PX; dx += 2) {
+          if (dx === 0 && dy === 0) continue;
+          const ncc = evalPatchNcc(cx, cy, dx, dy);
+          if (ncc > bestNcc) {
+            bestNcc = ncc;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+
+      // Fine step 1 around best coarse shift
+      const cDx = bestDx;
+      const cDy = bestDy;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const ndx = clamp(cDx + dx, -LOCAL_PATCH_MAX_SHIFT_PX, LOCAL_PATCH_MAX_SHIFT_PX);
+          const ndy = clamp(cDy + dy, -LOCAL_PATCH_MAX_SHIFT_PX, LOCAL_PATCH_MAX_SHIFT_PX);
+          const ncc = evalPatchNcc(cx, cy, ndx, ndy);
+          if (ncc > bestNcc) {
+            bestNcc = ncc;
+            bestDx = ndx;
+            bestDy = ndy;
+          }
+        }
+      }
+
+      if (bestNcc >= LOCAL_PATCH_MIN_NCC && bestNcc > baseNcc + 0.035) {
+        gridDx[gy * gridN + gx] = bestDx;
+        gridDy[gy * gridN + gx] = bestDy;
+        anyAccepted = true;
+      }
+    }
+  }
+
+  const dxField = new Float32Array(width * height);
+  const dyField = new Float32Array(width * height);
+  if (!anyAccepted) {
+    return { dx: dxField, dy: dyField, anyAccepted: false };
+  }
+
+  // Smooth the 5×5 control grid lightly to keep displacement continuous
+  const smoothDx = new Float32Array(gridN * gridN);
+  const smoothDy = new Float32Array(gridN * gridN);
+  for (let gy = 0; gy < gridN; gy++) {
+    for (let gx = 0; gx < gridN; gx++) {
+      let sx = 0;
+      let sy = 0;
+      let wSum = 0;
+      for (let oy = -1; oy <= 1; oy++) {
+        const ny = gy + oy;
+        if (ny < 0 || ny >= gridN) continue;
+        for (let ox = -1; ox <= 1; ox++) {
+          const nx = gx + ox;
+          if (nx < 0 || nx >= gridN) continue;
+          const w = ox === 0 && oy === 0 ? 4 : 1;
+          sx += gridDx[ny * gridN + nx] * w;
+          sy += gridDy[ny * gridN + nx] * w;
+          wSum += w;
+        }
+      }
+      smoothDx[gy * gridN + gx] = clamp(sx / wSum, -LOCAL_PATCH_MAX_SHIFT_PX, LOCAL_PATCH_MAX_SHIFT_PX);
+      smoothDy[gy * gridN + gx] = clamp(sy / wSum, -LOCAL_PATCH_MAX_SHIFT_PX, LOCAL_PATCH_MAX_SHIFT_PX);
+    }
+  }
+
+  // Bilinearly interpolate across full image coordinates
+  for (let y = 0; y < height; y++) {
+    const gyf = clamp(((y - by0) / boxH) * gridN - 0.5, 0, gridN - 1);
+    const y0 = Math.floor(gyf);
+    const y1 = Math.min(gridN - 1, y0 + 1);
+    const fy = gyf - y0;
+    const row = y * width;
+
+    for (let x = 0; x < width; x++) {
+      const gxf = clamp(((x - bx0) / boxW) * gridN - 0.5, 0, gridN - 1);
+      const x0 = Math.floor(gxf);
+      const x1 = Math.min(gridN - 1, x0 + 1);
+      const fx = gxf - x0;
+
+      const i00 = y0 * gridN + x0;
+      const i10 = y0 * gridN + x1;
+      const i01 = y1 * gridN + x0;
+      const i11 = y1 * gridN + x1;
+
+      dxField[row + x] =
+        (smoothDx[i00] * (1 - fx) + smoothDx[i10] * fx) * (1 - fy) +
+        (smoothDx[i01] * (1 - fx) + smoothDx[i11] * fx) * fy;
+      dyField[row + x] =
+        (smoothDy[i00] * (1 - fx) + smoothDy[i10] * fx) * (1 - fy) +
+        (smoothDy[i01] * (1 - fx) + smoothDy[i11] * fx) * fy;
+    }
+  }
+
+  return { dx: dxField, dy: dyField, anyAccepted: true };
+}
+
+/**
+ * Deterministically fuses 1..N captured views of the same fingertip strictly in
+ * the pre-Gabor normalized ridge field and executes ONE final zero-phase Gabor pass.
+ */
+export function fuseFingerprintSeries(
+  frames: FusionInputFrame[],
+  options: FuseSeriesOptions = {},
+): FusedSeriesResult {
+  if (frames.length === 0) {
+    throw new Error('Mindestens ein Bild ist für die Fusion erforderlich.');
+  }
+
+  const maxWorkingDim = options.maxWorkingDim ?? 768;
+  const activeIndices: number[] = [];
+  for (let i = 0; i < frames.length; i++) {
+    if (!frames[i].excludedByUser) {
+      activeIndices.push(i);
+    }
+  }
+  if (activeIndices.length === 0) {
+    // Safeguard: never crash if all frames were toggled off; keep first frame active
+    activeIndices.push(0);
+  }
+
+  // Determine common working resolution from the first active frame (max edge <= maxWorkingDim)
+  const refFrame = frames[activeIndices[0]];
+  const scaleToWork = Math.min(1, maxWorkingDim / Math.max(refFrame.width, refFrame.height));
+  const workW = Math.max(64, Math.round(refFrame.width * scaleToWork));
+  const workH = Math.max(64, Math.round(refFrame.height * scaleToWork));
+  const total = workW * workH;
+
+  // Step 1 & 2: Normalize sizes & extract pre-Gabor components per active frame
+  const extractedByIndex = new Map<number, PreGaborRidgeComponents>();
+  for (const idx of activeIndices) {
+    const f = frames[idx];
+    const rgba = resizeRgbaBilinear(f.rgba, f.width, f.height, workW, workH);
+    const comp = extractPreGaborRidgeComponents({
+      rgba,
+      width: workW,
+      height: workH,
+      explicitMask: options.explicitMask,
+      channelMode: options.channelMode ?? 'auto',
+      suppressCreases: options.suppressCreases ?? true,
+      inkpadMode: options.inkpadMode ?? false,
+    });
+    extractedByIndex.set(idx, comp);
+  }
+
+  // Step 3: Select geometric anchor & identify best single frame.
+  // Never pick a 90°-rotated torch_rot90 frame as geometric anchor when upright frames exist,
+  // so the fused output stays naturally upright relative to the standard finger orientation.
+  const uprightCandidates = activeIndices.filter((idx) => frames[idx].seriesRole !== 'torch_rot90');
+  const anchorCandidates = uprightCandidates.length > 0 ? uprightCandidates : activeIndices;
+
+  let anchorIdx = anchorCandidates[0];
+  let bestAnchorScore = -Infinity;
+  let bestSingleIdx = activeIndices[0];
+  let bestSingleReadablePercent = -1;
+
+  for (const idx of activeIndices) {
+    const f = frames[idx];
+    const comp = extractedByIndex.get(idx)!;
+    const d = comp.singleField.diagnostics;
+    if (d.readablePercent > bestSingleReadablePercent) {
+      bestSingleReadablePercent = d.readablePercent;
+      bestSingleIdx = idx;
+    }
+    if (!anchorCandidates.includes(idx)) continue;
+    const anchorScore =
+      d.readablePercent -
+      0.5 * d.clippedPercent -
+      0.3 * d.creasePercent +
+      (f.seriesRole === 'base' ? 1.5 : 0);
+
+    if (anchorScore > bestAnchorScore) {
+      bestAnchorScore = anchorScore;
+      anchorIdx = idx;
+    }
+  }
+
+  const anchorComp = extractedByIndex.get(anchorIdx)!;
+  const bestSingleComp = extractedByIndex.get(bestSingleIdx)!;
+  const anchorPrepared = buildMaskAndMaskedSignal(anchorComp);
+
+  // Single-frame fast path: zero unnecessary warp, exact single-frame ridge field
+  if (activeIndices.length === 1) {
+    const singleResidual = new Uint8Array(total);
+    const sourceOwnerMap = new Uint8Array(total).fill(255);
+    for (let i = 0; i < total; i++) {
+      if (anchorPrepared.insideMask[i] !== 1) continue;
+      if (anchorComp.glareMask[i] === 1 || anchorComp.preGaborConf[i] <= 1e-4) {
+        singleResidual[i] = 1;
+        sourceOwnerMap[i] = 255;
+      } else {
+        sourceOwnerMap[i] = anchorIdx;
+      }
+    }
+
+    const members: FusionMemberReport[] = frames.map((f, idx) => {
+      const isAnchor = idx === anchorIdx;
+      const comp = extractedByIndex.get(idx);
+      return {
+        photoId: f.photoId,
+        seriesRole: f.seriesRole,
+        torchUsed: f.torchUsed,
+        angleDeltaDeg: f.angleDeltaDeg,
+        status: isAnchor ? 'anchor' : 'excluded_user',
+        alignmentNcc: isAnchor ? 1 : 0,
+        polarityInverted: false,
+        contributedAreaPercent: isAnchor ? 100 : 0,
+        estimatedRotationDeg: 0,
+        estimatedScale: 1,
+        estimatedTx: 0,
+        estimatedTy: 0,
+        overlapRatio: isAnchor ? 1 : 0,
+        singleReadablePercent: comp?.singleField.diagnostics.readablePercent ?? 0,
+        singleClippedPercent: comp?.singleField.diagnostics.clippedPercent ?? 0,
+      };
+    });
+
+    return {
+      width: workW,
+      height: workH,
+      field: anchorComp.singleField,
+      preGaborConfidence: anchorComp.preGaborConf,
+      residualUnreadableMask: singleResidual,
+      sourceOwnerMap,
+      anchorPhotoId: frames[anchorIdx].photoId,
+      bestSingleReadablePercent: anchorComp.singleField.diagnostics.readablePercent,
+      bestSinglePhotoId: frames[anchorIdx].photoId,
+      bestSingleField: anchorComp.singleField,
+      fusedReadablePercent: anchorComp.singleField.diagnostics.readablePercent,
+      readableGainPercent: 0,
+      residualClippedPercent: anchorComp.singleField.diagnostics.clippedPercent,
+      members,
+    };
+  }
+
+  // Step 4: Register each active non-anchor frame onto the anchor's masked normalized ridge field
+  interface AlignedSource {
+    frameIndex: number;
+    alignWeight: number;
+    norm: Float32Array;
+    conf: Float32Array;
+    glare: Uint8Array;
+    crease: Float32Array;
+    orientVx: Float32Array;
+    orientVy: Float32Array;
+  }
+
+  const alignedSources: AlignedSource[] = [
+    {
+      frameIndex: anchorIdx,
+      alignWeight: 1.0,
+      norm: anchorComp.rawRidgeNorm,
+      conf: anchorComp.preGaborConf,
+      glare: anchorComp.glareMask,
+      crease: anchorComp.creaseMask,
+      orientVx: anchorComp.orientVx,
+      orientVy: anchorComp.orientVy,
+    },
+  ];
+
+  const memberReports: FusionMemberReport[] = frames.map((f, idx) => {
+    const comp = extractedByIndex.get(idx);
+    return {
+      photoId: f.photoId,
+      seriesRole: f.seriesRole,
+      torchUsed: f.torchUsed,
+      angleDeltaDeg: f.angleDeltaDeg,
+      status:
+        idx === anchorIdx
+          ? 'anchor'
+          : f.excludedByUser
+            ? 'excluded_user'
+            : ('excluded_alignment' as FusionMemberStatus),
+      alignmentNcc: idx === anchorIdx ? 1 : 0,
+      polarityInverted: false,
+      contributedAreaPercent: 0,
+      estimatedRotationDeg: 0,
+      estimatedScale: 1,
+      estimatedTx: 0,
+      estimatedTy: 0,
+      overlapRatio: idx === anchorIdx ? 1 : 0,
+      singleReadablePercent: comp?.singleField.diagnostics.readablePercent ?? 0,
+      singleClippedPercent: comp?.singleField.diagnostics.clippedPercent ?? 0,
+    };
+  });
+
+  for (const idx of activeIndices) {
+    if (idx === anchorIdx) continue;
+    const movingComp = extractedByIndex.get(idx)!;
+    const movingPrepared = buildMaskAndMaskedSignal(movingComp);
+    const movingMeta = frames[idx];
+
+    const globalTransform = options.aligner
+      ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
+      : alignMovingFrameGlobal({
+          anchor: anchorComp,
+          anchorPrepared,
+          moving: movingComp,
+          movingPrepared,
+          movingMeta,
+        });
+
+    // Warp with +1 sign first to execute the hard polarity check strictly on overlapping pixels
+    const rawWarped = warpMovingComponents({
+      moving: movingComp,
+      width: workW,
+      height: workH,
+      angleDeg: globalTransform.angleDeg,
+      scale: globalTransform.scale,
+      tx: globalTransform.tx,
+      ty: globalTransform.ty,
+      polaritySign: 1,
+    });
+    const posMetrics = measureWarpedMetrics({
+      anchor: anchorComp,
+      anchorInside: anchorPrepared.insideMask,
+      warped: rawWarped,
+    });
+
+    // Hard polarity check: invert if weighted dot product < -0.15 or negative NCC clearly dominates
+    let polarityInverted = false;
+    let workingWarped = rawWarped;
+    let finalNcc = posMetrics.maskedNcc;
+    let overlapRatio = posMetrics.overlapRatio;
+
+    if (
+      posMetrics.weightedDot < -0.15 ||
+      (-posMetrics.maskedNcc > posMetrics.maskedNcc + 0.08 && posMetrics.weightedDot < -0.04)
+    ) {
+      polarityInverted = true;
+      for (let i = 0; i < total; i++) {
+        rawWarped.norm[i] = -rawWarped.norm[i];
+      }
+      finalNcc = -posMetrics.maskedNcc;
+    }
+
+    // Gentle local 5×5 patch warp if global match is promising
+    if (finalNcc >= ALIGNMENT_MIN_NCC * 0.75 && overlapRatio >= ALIGNMENT_MIN_OVERLAP) {
+      const localWarp = computeLocalPatchWarpField({
+        anchor: anchorComp,
+        warped: workingWarped,
+      });
+      if (localWarp.anyAccepted) {
+        const refinedWarped = warpMovingComponents({
+          moving: movingComp,
+          width: workW,
+          height: workH,
+          angleDeg: globalTransform.angleDeg,
+          scale: globalTransform.scale,
+          tx: globalTransform.tx,
+          ty: globalTransform.ty,
+          polaritySign: polarityInverted ? -1 : 1,
+          localDx: localWarp.dx,
+          localDy: localWarp.dy,
+        });
+        const refinedMetrics = measureWarpedMetrics({
+          anchor: anchorComp,
+          anchorInside: anchorPrepared.insideMask,
+          warped: refinedWarped,
+        });
+        if (refinedMetrics.maskedNcc >= finalNcc) {
+          workingWarped = refinedWarped;
+          finalNcc = refinedMetrics.maskedNcc;
+          overlapRatio = refinedMetrics.overlapRatio;
+        }
+      }
+    }
+
+    const report = memberReports[idx];
+    report.alignmentNcc = Math.round(finalNcc * 1000) / 1000;
+    report.polarityInverted = polarityInverted;
+    report.estimatedRotationDeg = globalTransform.angleDeg;
+    report.estimatedScale = globalTransform.scale;
+    report.estimatedTx = globalTransform.tx;
+    report.estimatedTy = globalTransform.ty;
+    report.overlapRatio = Math.round(overlapRatio * 1000) / 1000;
+
+    // Alignment Quality Gate
+    if (finalNcc < ALIGNMENT_MIN_NCC || overlapRatio < ALIGNMENT_MIN_OVERLAP) {
+      report.status = 'excluded_alignment';
+      continue;
+    }
+
+    report.status = 'aligned';
+    const alignWeight = clamp((finalNcc - 0.15) / 0.55, 0.25, 1.0);
+    alignedSources.push({
+      frameIndex: idx,
+      alignWeight,
+      norm: workingWarped.norm,
+      conf: workingWarped.conf,
+      glare: workingWarped.glare,
+      crease: workingWarped.crease,
+      orientVx: workingWarped.orientVx,
+      orientVy: workingWarped.orientVy,
+    });
+  }
+
+  // Step 5: Confidence-weighted fusion per pixel
+  const fusedNorm = new Float32Array(total);
+  const fusedConf = new Float32Array(total);
+  const fusedOrientVx = new Float32Array(total);
+  const fusedOrientVy = new Float32Array(total);
+  const fusedCreaseMask = new Float32Array(total);
+  const residualUnreadableMask = new Uint8Array(total);
+  const sourceOwnerMap = new Uint8Array(total).fill(255);
+
+  const ownedPixelCounts = new Uint32Array(frames.length);
+  let totalOwnedMaskPixels = 0;
+
+  const numSources = alignedSources.length;
+
+  for (let i = 0; i < total; i++) {
+    let sumW = 0;
+    let normAcc = 0;
+    let vxAcc = 0;
+    let vyAcc = 0;
+    let confWeightedAcc = 0;
+    let maxWeightedConf = 0;
+    let creaseAcc = 0;
+    let bestW = -1;
+    let bestFrameIdx = 255;
+
+    for (let s = 0; s < numSources; s++) {
+      const src = alignedSources[s];
+      if (src.glare[i] === 1) continue;
+      const c = src.conf[i];
+      if (c <= 1e-4) continue;
+      const creaseWeight = src.crease[i] > 0.35 ? 0.15 : 1.0;
+      const w = src.alignWeight * c * creaseWeight;
+      if (w <= 1e-5) continue;
+
+      sumW += w;
+      normAcc += w * src.norm[i];
+      vxAcc += w * src.orientVx[i];
+      vyAcc += w * src.orientVy[i];
+      confWeightedAcc += w * c;
+      creaseAcc += w * src.crease[i];
+
+      const effConf = c * src.alignWeight;
+      if (effConf > maxWeightedConf) {
+        maxWeightedConf = effConf;
+      }
+      if (w > bestW) {
+        bestW = w;
+        bestFrameIdx = src.frameIndex;
+      }
+    }
+
+    if (sumW <= 1e-4) {
+      fusedNorm[i] = 0;
+      fusedConf[i] = 0;
+      fusedOrientVx[i] = 0;
+      fusedOrientVy[i] = 0;
+      fusedCreaseMask[i] = 0;
+      residualUnreadableMask[i] = 1;
+      sourceOwnerMap[i] = 255;
+    } else {
+      fusedNorm[i] = normAcc / sumW;
+      fusedOrientVx[i] = vxAcc / sumW;
+      fusedOrientVy[i] = vyAcc / sumW;
+      const avgConf = confWeightedAcc / sumW;
+      fusedConf[i] = Math.min(1, maxWeightedConf * 0.7 + avgConf * 0.3);
+      fusedCreaseMask[i] = creaseAcc / sumW;
+      residualUnreadableMask[i] = 0;
+      sourceOwnerMap[i] = bestFrameIdx;
+
+      if (anchorPrepared.insideMask[i] === 1 && bestFrameIdx < frames.length) {
+        ownedPixelCounts[bestFrameIdx]++;
+        totalOwnedMaskPixels++;
+      }
+    }
+  }
+
+  for (let i = 0; i < frames.length; i++) {
+    memberReports[i].contributedAreaPercent =
+      totalOwnedMaskPixels > 0
+        ? Math.round((ownedPixelCounts[i] / totalOwnedMaskPixels) * 100)
+        : 0;
+  }
+
+  // Step 6: ONE single Gabor pass on the fused normalized ridge field
+  const fusedField = finalizeRidgeFieldFromFusedNorm({
+    fusedNorm,
+    fusedPreGaborConfidence: fusedConf,
+    fusedOrientVx,
+    fusedOrientVy,
+    residualUnreadableMask,
+    fusedCreaseMask,
+    width: workW,
+    height: workH,
+    mask: anchorComp.mask,
+    selectedChannel: anchorComp.selectedChannel,
+    fallbackWavelengthPx: anchorComp.ridgeWavelengthPx,
+    inkpadMode: options.inkpadMode ?? false,
+  });
+
+  const fusedReadablePercent = fusedField.diagnostics.readablePercent;
+  const readableGainPercent = fusedReadablePercent - bestSingleReadablePercent;
+
+  return {
+    width: workW,
+    height: workH,
+    field: fusedField,
+    preGaborConfidence: fusedConf,
+    residualUnreadableMask,
+    sourceOwnerMap,
+    anchorPhotoId: frames[anchorIdx].photoId,
+    bestSingleReadablePercent,
+    bestSinglePhotoId: frames[bestSingleIdx].photoId,
+    bestSingleField: bestSingleComp.singleField,
+    fusedReadablePercent,
+    readableGainPercent,
+    residualClippedPercent: fusedField.diagnostics.clippedPercent,
+    members: memberReports,
+  };
+}
+
+/**
+ * Distinct calm palette for the Office "Quellen-Karte" overlay showing which
+ * angle contributed each fingertip zone, while highlighting residual blind zones in crimson red.
+ */
+export const SOURCE_OWNER_PALETTE: ReadonlyArray<[number, number, number]> = [
+  [58, 125, 96],   // Index 0 (Basis): Atelier Sage
+  [52, 130, 198],  // Index 1 (Links): Calm Slate Blue
+  [147, 94, 186],  // Index 2 (Rechts): Muted Plum
+  [204, 146, 48],  // Index 3 (Licht 90°): Warm Ochre Gold
+  [45, 152, 160],  // Fallback 4+: Teal
+];
+
+export function renderSourceOwnerOverlayRgba(fused: FusedSeriesResult): Uint8ClampedArray {
+  const { width, height, sourceOwnerMap, residualUnreadableMask, field } = fused;
+  const { mask } = field;
+  const out = new Uint8ClampedArray(width * height * 4);
+  const rad = (mask.angleDeg * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  for (let y = 0; y < height; y++) {
+    const ny = y / height - mask.cy;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const nx = x / width - mask.cx;
+      const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
+      const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
+      if (rxLoc * rxLoc + ryLoc * ryLoc > 1.0) continue;
+
+      const idx = row + x;
+      const p = idx * 4;
+      const owner = sourceOwnerMap[idx];
+
+      if (residualUnreadableMask[idx] === 1 || owner === 255) {
+        out[p] = 220;
+        out[p + 1] = 38;
+        out[p + 2] = 38;
+        out[p + 3] = 155;
+      } else {
+        const rgb = SOURCE_OWNER_PALETTE[owner % SOURCE_OWNER_PALETTE.length];
+        out[p] = rgb[0];
+        out[p + 1] = rgb[1];
+        out[p + 2] = rgb[2];
+        out[p + 3] = 115;
+      }
+    }
+  }
+
+  return out;
+}

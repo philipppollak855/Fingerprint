@@ -89,6 +89,7 @@ export function buildInkPrintInteractionInput(
     '',
     'ROLE OF EACH INPUT IMAGE (STRICT — DO NOT VIOLATE):',
     '- Image 1 is the EXACT SVG vector line blueprint of the real person\'s fingerprint. You MUST trace and preserve EVERY ridge path, whorl/loop/arch core, ridge spacing, bifurcation, curve direction, and outer oval fingertip silhouette from Image 1 with 1:1 anatomical fidelity. Do NOT invent a new pattern and do NOT alter the fingerprint shape.',
+    '- STRICT AUTHENTICITY FOR WEAK OR FADED ZONES: Wherever Image 1 has blank white gaps, worn/faded areas, or natural crease interruptions with no black lines, keep those spots naturally light or blank (like real uneven hand-stamping pressure). NEVER invent, hallucinate, or draw synthetic fingerprint ridges into blank areas.',
     ...(hasStyleRef
       ? [
           '- Image 2 is the INK MATERIAL & STAMPING TEXTURE REFERENCE ONLY. Match the exact visual ink-pad printing texture, black ink roughness, sweat-pore micro-dots, and dry edge stippling of Image 2 — NEVER copy the fingerprint pattern, whorl, or outline from Image 2.',

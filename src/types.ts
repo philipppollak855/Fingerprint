@@ -80,6 +80,20 @@ export type ViewerMode = 'split' | 'overlay' | 'result';
 
 export type QualityRating = 'Sehr scharf' | 'Gut geeignet' | 'Prüfen empfohlen';
 
+export type RidgeChannelMode = 'auto' | 'gb' | 'green' | 'blue';
+export type AiHallucinationRisk = 'low' | 'medium' | 'high';
+export type CaptureProfile = 'skin' | 'inkpad';
+export type PostMaskAlignmentStatus = 'ok' | 'mismatch_warning';
+
+export interface AiOverrideAudit {
+  manualOverride: boolean;
+  readablePercent: number;
+  largestCorePercent: number;
+  clippedPercent: number;
+  selectedChannel: string;
+  overriddenAt: string;
+}
+
 export interface FineTuneSettings {
   /** 0 to 100, default 50 (higher = stronger/darker lines) */
   contrast: number;
@@ -87,6 +101,12 @@ export interface FineTuneSettings {
   brightness: number;
   /** 0 to 100, default 20 (soft edge vignette / feathering) */
   edgeSoftness: number;
+  /** Adaptive RGB color channel selection for difficult / reddened skin (default 'auto') */
+  channelMode?: RidgeChannelMode;
+  /** Attenuates deep aging creases before orientation & Gabor filtering (default true) */
+  suppressCreases?: boolean;
+  /** Processing profile: 'skin' (finger photo) or 'inkpad' (dark ink stamped on white paper) */
+  captureProfile?: CaptureProfile;
 }
 
 export interface FingertipMaskRect {
@@ -119,6 +139,25 @@ export interface MemorialCardText {
   cardBackground?: MemorialCardBackground;
 }
 
+import type { CaptureSeriesMeta, SeriesRole, SeriesSensorMode } from './field/types';
+export type { CaptureSeriesMeta, SeriesRole, SeriesSensorMode };
+
+export type FusionMemberStatus =
+  | 'anchor'
+  | 'aligned'
+  | 'excluded_user'
+  | 'excluded_alignment'
+  | 'excluded_glare';
+
+export interface FusedSourceContribution {
+  photoId: string;
+  seriesRole?: SeriesRole;
+  contributedAreaPercent: number;
+  alignmentNcc: number;
+  polarityInverted: boolean;
+  status: FusionMemberStatus;
+}
+
 export interface FingerprintPhoto {
   id: string;
   label: string; // e.g. "Daumen rechts", "Zeigefinger rechts"
@@ -126,10 +165,24 @@ export interface FingerprintPhoto {
   quality: QualityRating;
   originalDataUrl: string;
   selectedForProcessing: boolean;
+  /** Capture source profile: live skin photo vs. photographed ink-pad paper card */
+  captureSource?: CaptureProfile;
+  /** Flat optional hard-case series metadata (backward-compatible) */
+  captureGroupId?: string;
+  seriesRole?: SeriesRole;
+  seriesIndex?: number;
+  angleDeltaDeg?: number;
+  torchUsed?: boolean;
+  isHardCaseSeries?: boolean;
+  sensorMode?: SeriesSensorMode;
+  /** Office-local flag allowing staff to exclude/re-include individual shaky series frames */
+  excludedFromFusion?: boolean;
   /** Optional normalized fingertip ellipse detected by AI Vision or auto-segmentation */
   fingertipMask?: FingertipMaskRect;
   /** Optional calm German analysis hint from automatic extraction */
   aiQualityNote?: string;
+  /** Persistent audit marker when user manually overrides a high-risk AI warning */
+  aiOverrideAudit?: AiOverrideAudit;
   /** Base output from AI or local extraction (before fine-tune sliders) */
   processedBaseDataUrl?: string;
   processedMode?: 'ai' | 'local';
@@ -152,6 +205,14 @@ export interface FingerprintPhoto {
   exportInkJpgDataUrl?: string;
   /** AI-generated hand-stamped black ink-pad impression modeled after the reference image */
   aiInkPrintDataUrl?: string;
+  /** Result of silhouette alignment check before applying AI confidence post-masking */
+  postMaskAlignmentStatus?: PostMaskAlignmentStatus;
+  /** Silhouette IoU (0..1) between AI ink print and original fingertip mask */
+  postMaskAlignmentIou?: number;
+  /** Subtle semi-transparent overlay DataURL visualizing zones protected/erased by AI post-masking */
+  postMaskErasedOverlayDataUrl?: string;
+  /** Explicit user confirmation after inspecting a post-mask silhouette mismatch warning in Prüf-Karte */
+  postMaskAlignmentConfirmed?: boolean;
   /** Memorial card PNG data URL (if memorial-card chosen) */
   exportCardPngDataUrl?: string;
   approvedForHandover?: boolean;

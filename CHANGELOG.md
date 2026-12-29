@@ -2,6 +2,16 @@
 
 Hier finden Sie alle Neuerungen und Verbesserungen jeder Version verständlich und ohne Fachbegriffe zusammengefasst.
 
+## Version 1.2 (29.12.2026) – Senioren-Modus, Glanz-Schutz & Prüf-Karte für schwierige Haut
+
+Speziell für ältere oder stark ausgetrocknete Fingerkuppen erkennt die Kamera jetzt störende Glanzstreifen sofort, dunkelt die Belichtung gezielt ab, kombiniert mehrere Aufnahmen und schützt vor erfundenen KI-Linien.
+
+- Senioren-Modus im Außenteam: Schaltet frontales Gegenlicht ab, senkt die Belichtung sanft ab (−0,7 EV, bei Glanz automatisch weiter) und kombiniert bis zu 5 scharfe Aufnahmen gegen Bildrauschen.
+- Gezielter Glanz-Schutz ohne Fehlwarnungen: Weiße Spiegelungen auf der Fingerkuppe bremsen die Auslösung rechtzeitig aus, während warme oder gerötete Haut natürlich erhalten bleibt.
+- Farbkanal-Wahl, Faltendämpfung & Tuschpad-Profil: Wählt automatisch den klarsten Farbkanal, schwächt tiefe Altersfalten ab und bietet ein eigenes Papier/Tinte-Profil für fotografierte Stempelabdrücke.
+- 1:1 Prüf-Karte mit Kernbereich-Prüfung: Zeigt in Grün, Gelb und Rot genau, welche Linien und zusammenhängenden Kernbereiche verlässlich lesbar sind.
+- Harter KI-Echtheitsschutz: Unlesbare oder gespiegelte Stellen werden im KI-Tintenabdruck automatisch weiß freigehalten, damit keine fehlenden Linien erfunden werden – inklusive deutlicher Warnstufe und Nachweis bei manueller Freigabe.
+
 ## Version 1.1 (28.12.2026) – KI-Tintenabdruck auf Erinnerungskarte & automatischer Kamera-Zoom
 
 Der KI-Tintenabdruck wird ab sofort automatisch gespeichert, direkt auf der reinweißen Erinnerungskarte übernommen und nicht mehr versehentlich neu erstellt. Zusätzlich stellt sich der Kamera-Zoom beim Abnehmen automatisch auf die Fingerkuppe ein.
