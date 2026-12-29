@@ -79,11 +79,16 @@ import {
   type SeriesWorkflowState,
 } from '../../field/seriesWorkflow';
 import {
+  buildFallbackEllipseContour,
+  evaluateRelativeViewChange,
   evaluateSeriesFrameMatch,
   extractSeriesReferenceGeometry,
   resolveSeriesGuidanceLine,
   SERIES_REJECT_FEEDBACK,
+  SERIES_SCALE_MAX,
+  SERIES_SCALE_MIN,
   verifySeriesShotCompatibility,
+  type RelativeViewChangeResult,
   type SeriesFrameMatchResult,
   type SeriesReferenceGeometry,
 } from '../../field/seriesMatchGuard';
@@ -268,7 +273,10 @@ export function CameraAssistantView({
   );
   const [gapClosedToast, setGapClosedToast] = useState(false);
   const [baseSeriesGeo, setBaseSeriesGeo] = useState<SeriesReferenceGeometry | null>(null);
+  const [liveSeriesGeo, setLiveSeriesGeo] = useState<SeriesReferenceGeometry | null>(null);
   const [liveSeriesMatch, setLiveSeriesMatch] = useState<SeriesFrameMatchResult | null>(null);
+  const [liveViewChange, setLiveViewChange] = useState<RelativeViewChangeResult | null>(null);
+  const [smoothedScaleRatio, setSmoothedScaleRatio] = useState<number>(1);
 
   const seriesActiveForSensor = isSeriesActivePhase(seriesState.phase);
   const orientation = useRelativeOrientation(seriesActiveForSensor);
@@ -278,6 +286,8 @@ export function CameraAssistantView({
   const glareGridRef = useRef<InitialGlareGrid | null>(null);
   const latestCoverageRef = useRef<LiveCoverageGain | null>(null);
   const baseSeriesGeoRef = useRef<SeriesReferenceGeometry | null>(null);
+  const smoothedScaleRef = useRef<number>(1);
+  const liveViewChangeRef = useRef<RelativeViewChangeResult | null>(null);
   const baseEvalSnapRef = useRef<{
     rgba: Uint8ClampedArray;
     width: number;
@@ -782,8 +792,9 @@ export function CameraAssistantView({
           return;
         }
 
-        // Instant Post-Shutter Compatibility Check (< 150 ms) for series steps 2–4:
-        // Reject frames whose distance, centering, orientation, or ridge correlation diverge from Shot 1.
+        // Non-destructive Post-Shutter Sanity Check for series steps 2–4:
+        // Manual shutter is ALWAYS accepted; auto-shots are only rejected when truly unsharp or empty.
+        let nonBlockingCompatWarning: string | null = null;
         if (
           inSeriesStep &&
           baseEvalSnapRef.current &&
@@ -802,15 +813,17 @@ export function CameraAssistantView({
             candidateHeight: evalH,
             baseGeometry: baseSeriesGeoRef.current,
             role: activeRoleForCompat,
-            sharpnessOk: evalMetrics ? evalMetrics.sharpnessOk && evalMetrics.opticalFocusOk : true,
+            sharpnessOk: evalMetrics ? evalMetrics.sharpnessOk : preview.qualityLevel !== 'poor',
+            opticalFocusOk: evalMetrics ? evalMetrics.opticalFocusOk : true,
+            manualTrigger,
             baseMedianLagPx: baseEvalSnapRef.current.medianLagPx,
             candidateMedianLagPx: evalMetrics?.medianLag ?? 0,
           });
 
-          if (!compat.compatible) {
+          if (!compat.compatible && !manualTrigger) {
             setFreezeStatus('refocusing');
             setFreezeMessage(compat.feedbackText || SERIES_REJECT_FEEDBACK);
-            await new Promise((r) => setTimeout(r, 1950));
+            await new Promise((r) => setTimeout(r, 1400));
             prevLumaRef.current = null;
             greenSinceRef.current = null;
             lastGreenAtRef.current = null;
@@ -824,6 +837,7 @@ export function CameraAssistantView({
             setCapturing(false);
             return;
           }
+          nonBlockingCompatWarning = compat.warningHint;
         }
 
         const capturedShot: RawCapturedShot = {
@@ -842,7 +856,13 @@ export function CameraAssistantView({
 
         // Sharp & accepted! Subtle haptic feedback + crisp confirmation
         setFreezeStatus('accepted');
-        setFreezeMessage(inSeriesStep ? 'Winkel gespeichert' : decision.feedbackText);
+        setFreezeMessage(
+          inSeriesStep
+            ? nonBlockingCompatWarning
+              ? `Winkel gespeichert · ${nonBlockingCompatWarning}`
+              : 'Winkel gespeichert'
+            : decision.feedbackText,
+        );
         setFlashActive(true);
 
         if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -960,7 +980,31 @@ export function CameraAssistantView({
             height: evalH,
             medianLagPx: evalMetrics?.medianLag ?? 0,
           };
+        } else {
+          const fallbackGeo: SeriesReferenceGeometry = {
+            fingerWidthNorm: 0.56,
+            medianLagPx: 0,
+            centerX: 0.5,
+            centerY: 0.52,
+            axisAngleDeg: 0,
+            directedAxisDeg: 0,
+            directedAxisConfident: false,
+            leftRightLumaBias: 0,
+            glareCenterX: null,
+            contourPoints: buildFallbackEllipseContour(),
+            usedFallbackContour: true,
+            areaFraction: 0.4,
+            meanTextureEnergy: 5,
+            valid: false,
+          };
+          baseSeriesGeoRef.current = fallbackGeo;
+          setBaseSeriesGeo(fallbackGeo);
         }
+        smoothedScaleRef.current = 1;
+        setSmoothedScaleRatio(1);
+        setLiveSeriesGeo(null);
+        setLiveViewChange(null);
+        liveViewChangeRef.current = null;
         orientationRef.current.calibrateBaseline();
         dispatchSeries({ type: 'FREEZE_BASE_SHOT', shot: capturedShot });
 
@@ -1849,29 +1893,50 @@ export function CameraAssistantView({
           if (inActiveSeries) {
             const role = getActiveSeriesRole(activePhase) ?? 'tilt_left';
             const mode = seriesStateRef.current.sensorMode;
-            const angleEval =
-              mode === 'gyro'
-                ? evaluateTargetAngle(orientationRef.current.getRelativeAngles(), role)
-                : null;
-            const angleInTarget = mode === 'gyro' ? Boolean(angleEval?.inTarget) : true;
+            const relAngles = orientationRef.current.getRelativeAngles();
 
-            // Live geometric match against Shot 1's fingertip reference contour
+            // Live fingertip geometry + realistic parallax match against Shot 1
+            const liveGeo = extractSeriesReferenceGeometry(
+              imgData.data,
+              analysisCanvas.width,
+              analysisCanvas.height,
+              result.medianLag,
+            );
+            setLiveSeriesGeo(liveGeo);
+
             let matchResult: SeriesFrameMatchResult | null = null;
-            if (baseSeriesGeoRef.current?.valid) {
-              const liveGeo = extractSeriesReferenceGeometry(
-                imgData.data,
-                analysisCanvas.width,
-                analysisCanvas.height,
-                result.medianLag,
-              );
+            if (baseSeriesGeoRef.current) {
               matchResult = evaluateSeriesFrameMatch(baseSeriesGeoRef.current, liveGeo, role);
               setLiveSeriesMatch(matchResult);
+              // EMA-smooth scaleRatio for calm, jitter-free live distance meter
+              const nextScale = smoothedScaleRef.current * 0.75 + matchResult.scaleRatio * 0.25;
+              smoothedScaleRef.current = nextScale;
+              setSmoothedScaleRatio(nextScale);
             } else {
               setLiveSeriesMatch(null);
             }
 
+            // Combined relative view-change detection (Camera tilt/turn OR Finger tilt/turn!)
+            const covNow = latestCoverageRef.current;
+            const glareClearedRatio =
+              covNow && covNow.initialGlareCells > 0
+                ? covNow.newlyClosedCells.length / covNow.initialGlareCells
+                : 0;
+            const viewChange = evaluateRelativeViewChange({
+              role,
+              ref: baseSeriesGeoRef.current,
+              live: liveGeo,
+              gyroRollDeltaDeg: relAngles.rollDeltaDeg,
+              gyroYawDeltaDeg: relAngles.yawDeltaDeg,
+              gyroAvailable: mode === 'gyro',
+              glareClearedRatio,
+            });
+            liveViewChangeRef.current = viewChange;
+            setLiveViewChange(viewChange);
+
             const elapsedSinceStepStartMs = now - seriesStepEnteredAtRef.current;
             const seriesMatchOk = matchResult ? matchResult.matchOk : true;
+            const angleInTarget = viewChange.viewChangeOk;
 
             seriesGateSatisfied = canSeriesAutoTrigger({
               sharpnessOk: result.sharpnessOk,
@@ -1907,12 +1972,16 @@ export function CameraAssistantView({
               opticalFocusOk: result.opticalFocusOk,
               matchResult,
               angleInTarget,
+              coRotatedWarning: viewChange.coRotatedWarning,
               steadyOk: result.steadyOk,
               autoTriggerEnabled: autoTriggerRef.current,
-              manualVisualMode: mode !== 'gyro',
+              manualVisualMode: mode !== 'gyro' && !viewChange.fingerTiltedOk,
             });
           } else {
+            setLiveSeriesGeo(null);
             setLiveSeriesMatch(null);
+            setLiveViewChange(null);
+            liveViewChangeRef.current = null;
           }
 
           setRingState(effectiveRingState);
@@ -1921,12 +1990,11 @@ export function CameraAssistantView({
           let nextHoldProgress = 0;
           let captureTriggered = false;
 
-          // Auto-trigger runs in normal mode AND in gyro-guided series steps (strictly gated by all 5 checks + match + 900ms cooldown)
+          // Auto-trigger runs in normal mode AND in guided series steps (camera OR finger view change!)
           const allowAutoTriggerHere =
             autoTriggerRef.current &&
             !isModalPaused &&
-            (!inActiveSeries ||
-              (seriesStateRef.current.sensorMode === 'gyro' && seriesGateSatisfied));
+            (!inActiveSeries || seriesGateSatisfied);
 
           if (allowAutoTriggerHere) {
             const hold = updateHoldTimer({
@@ -2165,16 +2233,53 @@ export function CameraAssistantView({
   );
   const progressOffset = ovalPerimeter * (1 - holdProgress);
 
-  const dashedContourSvgPoints =
-    inActiveSeriesStep && baseSeriesGeo?.valid && baseSeriesGeo.contourPoints.length >= 12
+  // Guaranteed high-contrast target contour inside the exact visible oval coordinate system
+  const activeContourPoints = inActiveSeriesStep
+    ? baseSeriesGeo?.contourPoints && baseSeriesGeo.contourPoints.length >= 8
       ? baseSeriesGeo.contourPoints
-          .map((pt) => {
-            const x = ovalCx - ovalRx + pt.x * ovalRx * 2;
-            const y = ovalCy - ovalRy + pt.y * ovalRy * 2;
-            return `${x.toFixed(1)},${y.toFixed(1)}`;
-          })
-          .join(' ')
-      : null;
+      : buildFallbackEllipseContour()
+    : null;
+
+  const dashedContourSvgPoints = activeContourPoints
+    ? activeContourPoints
+        .map((pt) => {
+          const x = ovalCx - ovalRx + pt.x * ovalRx * 2;
+          const y = ovalCy - ovalRy + pt.y * ovalRy * 2;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        })
+        .join(' ')
+    : null;
+
+  // Target center crosshair & live finger center dot mapped into exact oval coordinates
+  const targetCenterNormX =
+    baseSeriesGeo && baseSeriesGeo.valid && !baseSeriesGeo.usedFallbackContour
+      ? baseSeriesGeo.centerX
+      : 0.5;
+  const targetCenterNormY =
+    baseSeriesGeo && baseSeriesGeo.valid && !baseSeriesGeo.usedFallbackContour
+      ? baseSeriesGeo.centerY
+      : 0.52;
+  const targetCenterX = ovalCx - ovalRx + targetCenterNormX * ovalRx * 2;
+  const targetCenterY = ovalCy - ovalRy + targetCenterNormY * ovalRy * 2;
+  const liveCenterX =
+    liveSeriesGeo?.valid
+      ? ovalCx - ovalRx + liveSeriesGeo.centerX * ovalRx * 2
+      : ovalCx;
+  const liveCenterY =
+    liveSeriesGeo?.valid
+      ? ovalCy - ovalRy + liveSeriesGeo.centerY * ovalRy * 2
+      : ovalCy;
+  const seriesGeometryOk = liveSeriesMatch ? liveSeriesMatch.matchOk : true;
+  const liveCenterOk = (liveSeriesMatch?.centerDelta ?? 0) <= 0.22;
+  const distanceInOkZone =
+    smoothedScaleRatio >= SERIES_SCALE_MIN && smoothedScaleRatio <= SERIES_SCALE_MAX;
+  // Map scaleRatio [0.50 .. 1.60] -> [0% .. 100%] on the calm distance balance scale
+  const distanceMarkerPct = Math.max(
+    4,
+    Math.min(96, ((smoothedScaleRatio - 0.5) / (1.6 - 0.5)) * 100),
+  );
+  const distanceOkLeftPct = ((SERIES_SCALE_MIN - 0.5) / (1.6 - 0.5)) * 100;
+  const distanceOkWidthPct = ((SERIES_SCALE_MAX - SERIES_SCALE_MIN) / (1.6 - 0.5)) * 100;
 
   const displayedGuidanceText =
     freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText;
@@ -2227,7 +2332,7 @@ export function CameraAssistantView({
         />
       )}
 
-      {/* CENTER ZONE: Darkened surround + calm colored oval + crisp 1.5px dashed reference contour + subtle tilt arc */}
+      {/* CENTER ZONE: Darkened surround + calm colored oval + high-contrast target outline + crosshair + combined view-change arc */}
       <div className="pointer-events-none absolute inset-0 z-[12]">
         <svg
           width={viewport.w}
@@ -2254,24 +2359,101 @@ export function CameraAssistantView({
             mask="url(#finger-oval-cutout)"
           />
 
-          {/* Crisp 1.5px dashed SVG reference contour outline during guided series (replaces blurry ghost photo) */}
+          {/* High-contrast double-stroke target outline + position crosshair during guided series (steps 2–4) */}
           {dashedContourSvgPoints && !frozenFrameDataUrl && (
             <g
               clipPath="url(#finger-oval-inner-clip)"
               data-testid="camera-series-contour-guide"
-              transform={
-                activeSeriesRole === 'torch_rot90'
-                  ? `rotate(90 ${ovalCx} ${ovalCy})`
-                  : undefined
-              }
             >
-              <polygon
-                points={dashedContourSvgPoints}
-                fill="none"
-                stroke={liveSeriesMatch?.matchOk ? '#4ADE80' : 'rgba(255, 255, 255, 0.85)'}
-                strokeWidth="1.5"
-                strokeDasharray="6 5"
-                strokeLinejoin="round"
+              <g
+                transform={
+                  activeSeriesRole === 'torch_rot90'
+                    ? `rotate(90 ${ovalCx} ${ovalCy})`
+                    : undefined
+                }
+              >
+                {/* Dark backing shadow stroke for guaranteed visibility on bright skin & dark gloves */}
+                <polygon
+                  points={dashedContourSvgPoints}
+                  fill="none"
+                  stroke="rgba(0, 0, 0, 0.65)"
+                  strokeWidth="5"
+                  strokeDasharray="8 6"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+                {/* Crisp high-contrast primary dashed contour (green when scale+position OK, amber when adjusting) */}
+                <polygon
+                  points={dashedContourSvgPoints}
+                  fill="none"
+                  stroke={seriesGeometryOk ? '#22C55E' : '#F59E0B'}
+                  strokeWidth="2.6"
+                  strokeDasharray="8 6"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                />
+                {/* Calm target center ring (r = 10 px) */}
+                <g data-testid="camera-series-target-crosshair">
+                  <circle
+                    cx={targetCenterX}
+                    cy={targetCenterY}
+                    r="10"
+                    fill="none"
+                    stroke="rgba(0, 0, 0, 0.65)"
+                    strokeWidth="3.5"
+                  />
+                  <circle
+                    cx={targetCenterX}
+                    cy={targetCenterY}
+                    r="10"
+                    fill="none"
+                    stroke={liveCenterOk ? '#22C55E' : '#F59E0B'}
+                    strokeWidth="1.8"
+                  />
+                  <line
+                    x1={targetCenterX - 14}
+                    y1={targetCenterY}
+                    x2={targetCenterX - 6}
+                    y2={targetCenterY}
+                    stroke="rgba(255, 255, 255, 0.85)"
+                    strokeWidth="1.4"
+                  />
+                  <line
+                    x1={targetCenterX + 6}
+                    y1={targetCenterY}
+                    x2={targetCenterX + 14}
+                    y2={targetCenterY}
+                    stroke="rgba(255, 255, 255, 0.85)"
+                    strokeWidth="1.4"
+                  />
+                  <line
+                    x1={targetCenterX}
+                    y1={targetCenterY - 14}
+                    x2={targetCenterX}
+                    y2={targetCenterY - 6}
+                    stroke="rgba(255, 255, 255, 0.85)"
+                    strokeWidth="1.4"
+                  />
+                  <line
+                    x1={targetCenterX}
+                    y1={targetCenterY + 6}
+                    x2={targetCenterX}
+                    y2={targetCenterY + 14}
+                    stroke="rgba(255, 255, 255, 0.85)"
+                    strokeWidth="1.4"
+                  />
+                </g>
+              </g>
+
+              {/* Live fingertip center dot (r = 5 px, green inside target ring, amber outside) */}
+              <circle
+                data-testid="camera-series-live-dot"
+                cx={liveCenterX}
+                cy={liveCenterY}
+                r="5"
+                fill={liveCenterOk ? '#22C55E' : '#F59E0B'}
+                stroke="#FFFFFF"
+                strokeWidth="1.6"
               />
             </g>
           )}
@@ -2289,7 +2471,7 @@ export function CameraAssistantView({
             style={{ transition: 'stroke 120ms ease' }}
           />
 
-          {/* Subtle in-frame tilt / turn arc directly hugging the fingertip oval during active series */}
+          {/* Combined Camera-OR-Finger progress arc hugging the fingertip oval during active series */}
           {inActiveSeriesStep && activeSeriesRole && (() => {
             const arcRx = ovalRx + 16;
             const arcRy = ovalRy + 16;
@@ -2310,12 +2492,22 @@ export function CameraAssistantView({
             const p1 = pt(trackEnd);
             const t0 = pt(targetStart);
             const t1 = pt(targetEnd);
-            const bubbleOffset = currentAngleEval?.bubbleOffset ?? 0;
             const midAngle = (trackStart + trackEnd) / 2;
             const halfSpan = (trackEnd - trackStart) * 0.44;
-            const dotAngle = midAngle + Math.max(-1, Math.min(1, bubbleOffset)) * halfSpan;
-            const dotPt = pt(dotAngle);
-            const inTarget = Boolean(currentAngleEval?.inTarget);
+            const combinedProgress =
+              liveViewChange?.viewChangeProgress ?? currentAngleEval?.progress ?? 0;
+            const inTarget = Boolean(
+              liveViewChange ? liveViewChange.viewChangeOk : currentAngleEval?.inTarget,
+            );
+            // Dot moves from trackStart toward center target as EITHER phone OR finger tilts/rotates
+            const dotAngle = inTarget
+              ? midAngle
+              : trackStart + combinedProgress * (midAngle - trackStart);
+            const clampedDotAngle = Math.max(
+              trackStart,
+              Math.min(trackEnd, Number.isFinite(dotAngle) ? dotAngle : midAngle - halfSpan),
+            );
+            const dotPt = pt(clampedDotAngle);
 
             return (
               <g data-testid="camera-oval-gyro-arc">
@@ -2340,16 +2532,14 @@ export function CameraAssistantView({
                   strokeWidth={inTarget ? '8' : '6'}
                   strokeLinecap="round"
                 />
-                {seriesState.sensorMode === 'gyro' && currentAngleEval && (
-                  <circle
-                    cx={dotPt.x}
-                    cy={dotPt.y}
-                    r={inTarget ? 9 : 7.5}
-                    fill={inTarget ? '#22C55E' : '#F59E0B'}
-                    stroke="#FFFFFF"
-                    strokeWidth="2"
-                  />
-                )}
+                <circle
+                  cx={dotPt.x}
+                  cy={dotPt.y}
+                  r={inTarget ? 9 : 7.5}
+                  fill={inTarget ? '#22C55E' : '#F59E0B'}
+                  stroke="#FFFFFF"
+                  strokeWidth="2"
+                />
               </g>
             );
           })()}
@@ -2357,8 +2547,7 @@ export function CameraAssistantView({
           {/* Smooth circular auto-capture progress ring when stable green */}
           {ringState === 'green' &&
             autoTriggerEnabled &&
-            holdProgress > 0 &&
-            (!inActiveSeriesStep || seriesState.sensorMode === 'gyro') && (
+            holdProgress > 0 && (
               <ellipse
                 cx={ovalCx}
                 cy={ovalCy}
@@ -2374,15 +2563,49 @@ export function CameraAssistantView({
             )}
         </svg>
 
-        {/* SINGLE calm instruction text line directly below the oval */}
+        {/* Below-oval calm feedback: compact live distance balance scale (steps 2–4 only) + SINGLE guidance line */}
         <div
           style={{
             left: `${ovalCx}px`,
-            top: `${Math.min(viewport.h - 178, ovalCy + ovalRy + 16)}px`,
+            top: `${Math.min(viewport.h - 208, ovalCy + ovalRy + 14)}px`,
             transform: 'translateX(-50%)',
           }}
           className="pointer-events-none absolute z-[25] flex w-[calc(100%-2rem)] max-w-sm flex-col items-center gap-1.5"
         >
+          {inActiveSeriesStep && freezeStatus === 'live' && (
+            <div
+              data-testid="camera-distance-meter"
+              className="w-60 rounded-full border border-white/15 bg-black/72 px-3 py-1.5 shadow-md backdrop-blur-md"
+            >
+              <div className="mb-1 flex items-center justify-between text-[10px] font-semibold tracking-tight">
+                <span className={smoothedScaleRatio < SERIES_SCALE_MIN ? 'text-[#FBBF24]' : 'text-white/60'}>
+                  Näher
+                </span>
+                <span className={distanceInOkZone ? 'text-[#4ADE80]' : 'text-white/75'}>
+                  Abstand OK
+                </span>
+                <span className={smoothedScaleRatio > SERIES_SCALE_MAX ? 'text-[#FBBF24]' : 'text-white/60'}>
+                  Weiter weg
+                </span>
+              </div>
+              <div className="relative h-2 w-full overflow-hidden rounded-full bg-white/15">
+                <div
+                  className="absolute top-0 bottom-0 rounded-full bg-[#22C55E]/45"
+                  style={{
+                    left: `${distanceOkLeftPct.toFixed(1)}%`,
+                    width: `${distanceOkWidthPct.toFixed(1)}%`,
+                  }}
+                />
+                <div
+                  className={`absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white shadow transition-all duration-100 ${
+                    distanceInOkZone ? 'bg-[#22C55E]' : 'bg-[#F59E0B]'
+                  }`}
+                  style={{ left: `${distanceMarkerPct.toFixed(1)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           <div
             role="status"
             aria-live="polite"
@@ -2391,20 +2614,32 @@ export function CameraAssistantView({
           >
             <span className="leading-snug">{displayedGuidanceText}</span>
             {inActiveSeriesStep &&
-              seriesState.sensorMode === 'gyro' &&
-              currentAngleEval &&
-              freezeStatus === 'live' && (
-                <span
-                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
-                    currentAngleEval.inTarget
-                      ? 'bg-[#22C55E] text-[#052E16]'
-                      : 'bg-white/15 text-[#FDE68A]'
-                  }`}
-                >
-                  {currentAngleEval.dominantDeltaDeg > 0 ? '+' : ''}
-                  {Math.round(currentAngleEval.dominantDeltaDeg)}°
-                </span>
-              )}
+              freezeStatus === 'live' &&
+              (() => {
+                const isOk = Boolean(
+                  liveViewChange ? liveViewChange.viewChangeOk : currentAngleEval?.inTarget,
+                );
+                const badgeText =
+                  activeSeriesRole === 'torch_rot90' &&
+                  liveViewChange?.visualRotDeltaDeg !== null &&
+                  liveViewChange?.visualRotDeltaDeg !== undefined
+                    ? `${Math.round(liveViewChange.visualRotDeltaDeg)}°`
+                    : liveViewChange?.fingerTiltedOk && !liveViewChange.cameraTiltedOk
+                      ? 'OK'
+                      : seriesState.sensorMode === 'gyro' && currentAngleEval
+                        ? `${currentAngleEval.dominantDeltaDeg > 0 ? '+' : ''}${Math.round(currentAngleEval.dominantDeltaDeg)}°`
+                        : null;
+                if (!badgeText) return null;
+                return (
+                  <span
+                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-bold tabular-nums ${
+                      isOk ? 'bg-[#22C55E] text-[#052E16]' : 'bg-white/15 text-[#FDE68A]'
+                    }`}
+                  >
+                    {badgeText}
+                  </span>
+                );
+              })()}
           </div>
           {inActiveSeriesStep && gapClosedToast && (
             <span className="rounded-full bg-[#22C55E]/90 px-2.5 py-0.5 text-[10px] font-bold text-[#052E16]">

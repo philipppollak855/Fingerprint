@@ -1,12 +1,16 @@
 import type { SeriesRole } from './types';
 
 /**
- * Pure, DOM-free Live Series Match Guard & Instant Post-Shutter Compatibility Check
- * ---------------------------------------------------------------------------------
- * Ensures every angle captured in a guided multi-angle hard-case series (AbdruckMobil)
- * matches Shot 1's fingertip scale, position, and orientation tightly enough to fuse
- * reliably in the office — replacing any murky photo ghost overlay with a crisp dashed
- * contour outline and blocking incompatible frames before they enter the series.
+ * Pure, DOM-free Live Series Match Guard, Relative View-Change Detector & Post-Shutter Sanity Check
+ * -------------------------------------------------------------------------------------------------
+ * 1. Extracts fingertip geometry, directed base->apex axis, illumination profile (L/R bias & glare
+ *    centroid), and a guaranteed >= 24-point normalized target contour (with clean elliptical fallback).
+ * 2. Evaluates realistic freehand parallax bounds (scale 0.72..1.38, center <= 0.22, axis <= 25°/28°)
+ *    with specific single-cause German hints and zero false-negative blocking.
+ * 3. Detects relative view changes caused by EITHER tilting/rotating the phone OR tilting/rotating
+ *    the finger, while protecting against duplicate shots and co-rotated 90° phone+finger moves.
+ * 4. Keeps post-shutter compatibility strictly non-destructive: manual shutter is ALWAYS accepted,
+ *    and auto-shots are only rejected when genuinely unsharp or empty (no 128x160 Nyquist-broken NCC).
  */
 
 export interface SeriesContourPoint {
@@ -25,12 +29,24 @@ export interface SeriesReferenceGeometry {
   centerX: number;
   /** Normalized fingertip pad centroid Y [0..1] */
   centerY: number;
-  /** Principal longitudinal finger axis in degrees (-90..90; 0 = upright vertical) */
+  /** Undirected longitudinal finger axis in degrees (-90..90; 0 = upright vertical) */
   axisAngleDeg: number;
-  /** 28–36 ordered perimeter points in normalized [0..1] coordinates for crisp dashed SVG overlay */
+  /** Directed vector angle from finger base to fingertip apex in [-180..+180] (0° = apex straight up) */
+  directedAxisDeg: number;
+  /** True when base-vs-apex polarity was determined unambiguously */
+  directedAxisConfident: boolean;
+  /** Mean luma right half minus left half relative to finger axis (inside eroded fingertip pad) */
+  leftRightLumaBias: number;
+  /** Normalized horizontal glare centroid [-0.5..+0.5] across fingertip width, or null if no glare */
+  glareCenterX: number | null;
+  /** 28–36 ordered perimeter points in normalized [0..1] coordinates (never empty — elliptical fallback guaranteed) */
   contourPoints: SeriesContourPoint[];
+  /** True when contourPoints came from the fallback fingertip ellipse */
+  usedFallbackContour: boolean;
   /** Fraction of frame area occupied by the detected fingertip pad */
   areaFraction: number;
+  /** Mean high-frequency texture energy inside frame (used to detect completely empty frames) */
+  meanTextureEnergy: number;
   /** True when a valid, well-bounded fingertip silhouette was extracted */
   valid: boolean;
 }
@@ -50,33 +66,59 @@ export interface SeriesFrameMatchResult {
   hint: string | null;
 }
 
+export interface RelativeViewChangeParams {
+  role: SeriesRole;
+  ref: SeriesReferenceGeometry | null;
+  live: SeriesReferenceGeometry | null;
+  gyroRollDeltaDeg: number;
+  gyroYawDeltaDeg: number;
+  gyroAvailable: boolean;
+  /** Fraction [0..1] of Shot 1's initial glare cells that are currently glare-free */
+  glareClearedRatio: number;
+}
+
+export interface RelativeViewChangeResult {
+  viewChangeOk: boolean;
+  /** Combined normalized progress [0..1] = max(gyroProgress, fingerShiftProgress) */
+  viewChangeProgress: number;
+  cameraTiltedOk: boolean;
+  fingerTiltedOk: boolean;
+  /** Visual finger rotation delta in degrees relative to Shot 1 (when measurable) */
+  visualRotDeltaDeg: number | null;
+  /** True in torch_rot90 if phone rotated ~90° but finger in image co-rotated (< 35° delta) */
+  coRotatedWarning: boolean;
+  hint: string | null;
+}
+
 export interface SeriesShotCompatibilityResult {
   compatible: boolean;
-  quickNcc: number;
-  overlapRatio: number;
   scaleRatio: number;
   centerDelta: number;
   axisDeltaDeg: number;
-  reason:
-    | 'ok'
-    | 'not_sharp'
-    | 'geometry_mismatch'
-    | 'low_overlap'
-    | 'low_correlation';
+  reason: 'ok' | 'not_sharp' | 'empty_frame';
   feedbackText: string | null;
+  /** Optional non-blocking hint (e.g. when manual shutter was tapped with large scale shift) */
+  warningHint: string | null;
 }
 
 export const SERIES_REJECT_FEEDBACK =
-  'Abstand oder Lage wichen zu stark ab – bitte diesen Winkel kurz wiederholen.';
+  'Aufnahme war unscharf oder leer – bitte Finger kurz ruhig im Oval halten.';
 
-export const SERIES_SCALE_MIN = 0.85;
-export const SERIES_SCALE_MAX = 1.18;
-export const SERIES_CENTER_DELTA_MAX = 0.12;
-export const SERIES_AXIS_DELTA_TILT_MAX_DEG = 15;
-export const SERIES_AXIS_DELTA_ROT90_MAX_DEG = 18;
+export const SERIES_SCALE_MIN = 0.72;
+export const SERIES_SCALE_MAX = 1.38;
+export const SERIES_CENTER_DELTA_MAX = 0.22;
+export const SERIES_AXIS_DELTA_TILT_MAX_DEG = 25;
+export const SERIES_AXIS_DELTA_ROT90_MAX_DEG = 28;
 
-export const POST_SHUTTER_MIN_OVERLAP = 0.45;
-export const POST_SHUTTER_MIN_NCC = 0.2;
+export const TILT_GYRO_MIN_ABS_DEG = 8;
+export const TILT_GYRO_MAX_ABS_DEG = 24;
+export const FINGER_TILT_MIN_GLARE_CLEARED = 0.25;
+export const FINGER_TILT_MIN_LUMA_BIAS_DELTA = 6.5;
+export const FINGER_TILT_MIN_GLARE_SHIFT_X = 0.08;
+
+export const ROT90_MIN_ABS_DEG = 65;
+export const ROT90_MAX_ABS_DEG = 115;
+export const ROT90_COROTATION_MAX_DEG = 35;
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -87,9 +129,54 @@ function clamp(v: number, lo: number, hi: number): number {
  * Result is always in [0..90].
  */
 export function angularAxisDiffDeg(aDeg: number, bDeg: number): number {
-  let d = ((aDeg - bDeg) % 180 + 180) % 180;
+  let d = (((aDeg - bDeg) % 180) + 180) % 180;
   if (d > 90) d = 180 - d;
   return Math.abs(d);
+}
+
+/**
+ * Shortest signed angular difference between two directed angles in [-180..+180].
+ */
+export function shortestDirectedAngleDiffDeg(aDeg: number, bDeg: number): number {
+  if (!Number.isFinite(aDeg) || !Number.isFinite(bDeg)) return 0;
+  let d = ((aDeg - bDeg + 540) % 360) - 180;
+  if (d === -180) d = 180;
+  return Math.round(d * 10) / 10;
+}
+
+/**
+ * Generates a guaranteed clean, smooth fingertip ellipse contour in normalized [0..1] coords
+ * so the target outline in the viewfinder is NEVER missing or invisible.
+ */
+export function buildFallbackEllipseContour(
+  cx = 0.5,
+  cy = 0.52,
+  rx = 0.28,
+  ry = 0.36,
+  angleDeg = 0,
+  numPoints = 32,
+): SeriesContourPoint[] {
+  const safeCx = clamp(Number.isFinite(cx) ? cx : 0.5, 0.22, 0.78);
+  const safeCy = clamp(Number.isFinite(cy) ? cy : 0.52, 0.24, 0.78);
+  const safeRx = clamp(Number.isFinite(rx) ? rx : 0.28, 0.16, 0.42);
+  const safeRy = clamp(Number.isFinite(ry) ? ry : 0.36, 0.22, 0.44);
+  const rad = ((Number.isFinite(angleDeg) ? angleDeg : 0) * Math.PI) / 180;
+  const cosA = Math.cos(rad);
+  const sinA = Math.sin(rad);
+
+  const pts: SeriesContourPoint[] = [];
+  for (let i = 0; i < numPoints; i++) {
+    const theta = (i / numPoints) * Math.PI * 2;
+    const lx = Math.cos(theta) * safeRx;
+    const ly = Math.sin(theta) * safeRy;
+    const nx = clamp(safeCx + lx * cosA - ly * sinA, 0.04, 0.96);
+    const ny = clamp(safeCy + lx * sinA + ly * cosA, 0.04, 0.96);
+    pts.push({
+      x: Math.round(nx * 1000) / 1000,
+      y: Math.round(ny * 1000) / 1000,
+    });
+  }
+  return pts;
 }
 
 interface WorkingFrame {
@@ -147,22 +234,51 @@ function medianOf(values: number[]): number {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
-/**
- * Extracts a fast, background-agnostic binary silhouette mask for the fingertip pad
- * using border RGB contrast + local ridge/gradient texture energy + central component BFS.
- */
-function segmentFingertipPadMask(wf: WorkingFrame): {
+function erodeBinaryMask(src: Uint8Array, w: number, h: number, radius: number): Uint8Array {
+  const out = new Uint8Array(w * h);
+  for (let y = radius; y < h - radius; y++) {
+    const row = y * w;
+    for (let x = radius; x < w - radius; x++) {
+      if (src[row + x] !== 1) continue;
+      let ok = true;
+      for (let dy = -radius; dy <= radius && ok; dy++) {
+        const sRow = (y + dy) * w;
+        for (let dx = -radius; dx <= radius; dx++) {
+          if (src[sRow + x + dx] !== 1) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (ok) out[row + x] = 1;
+    }
+  }
+  return out;
+}
+
+interface SegmentedPad {
   mask: Uint8Array;
   area: number;
   cx: number;
   cy: number;
   axisAngleDeg: number;
+  directedAxisDeg: number;
+  directedAxisConfident: boolean;
   widthPx: number;
-} {
+  leftRightLumaBias: number;
+  glareCenterX: number | null;
+  meanTextureEnergy: number;
+}
+
+/**
+ * Extracts a fast, background-agnostic binary silhouette mask for the fingertip pad
+ * plus directed base->apex axis and eroded interior illumination profile (L/R bias & glare centroid).
+ */
+function segmentFingertipPadMask(wf: WorkingFrame): SegmentedPad {
   const { width, height, r, g, b, gray } = wf;
   const total = width * height;
 
-  // 1. Sample 3 border swatches (top, left, right margins) to characterize background
+  // 1. Sample border swatches (top, left, right margins) to characterize background
   const marginX = Math.max(3, Math.round(width * 0.08));
   const marginY = Math.max(3, Math.round(height * 0.08));
   const bgR: number[] = [];
@@ -183,17 +299,16 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
   const medG = medianOf(bgG);
   const medB = medianOf(bgB);
 
-  // Measure background color spread to calibrate adaptive threshold
   const bgDists: number[] = [];
   for (let i = 0; i < bgR.length; i++) {
-    bgDists.push(
-      Math.hypot(bgR[i] - medR, bgG[i] - medG, bgB[i] - medB),
-    );
+    bgDists.push(Math.hypot(bgR[i] - medR, bgG[i] - medG, bgB[i] - medB));
   }
   const bgSpread = Math.max(10, medianOf(bgDists) * 1.9);
 
   // 2. Compute local high-frequency texture (ridge/gradient energy)
   const tex = new Float32Array(total);
+  let texSumAll = 0;
+  let texCountAll = 0;
   for (let y = 1; y < height - 1; y++) {
     const row = y * width;
     for (let x = 1; x < width - 1; x++) {
@@ -203,11 +318,14 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
       const lap = Math.abs(
         4 * gray[idx] - gray[idx - 1] - gray[idx + 1] - gray[idx - width] - gray[idx + width],
       );
-      tex[idx] = Math.hypot(gx, gy) * 0.5 + lap * 0.35;
+      const tVal = Math.hypot(gx, gy) * 0.5 + lap * 0.35;
+      tex[idx] = tVal;
+      texSumAll += tVal;
+      texCountAll++;
     }
   }
+  const meanTextureEnergy = texCountAll > 0 ? texSumAll / texCountAll : 0;
 
-  // Smooth texture over 5x5 neighborhood
   const smoothTex = new Float32Array(total);
   for (let y = 2; y < height - 2; y++) {
     const row = y * width;
@@ -223,7 +341,6 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
     }
   }
 
-  // Background median texture
   const bgTexSamples: number[] = [];
   for (let y = 2; y < height - 2; y++) {
     for (let x = 2; x < width - 2; x++) {
@@ -249,11 +366,11 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
       const colorScore = clamp((cDist - bgSpread * 0.65) / Math.max(18, bgSpread * 1.4), 0, 1);
       const texScore = clamp((smoothTex[idx] - bgTexBase * 1.15) / 14, 0, 1);
 
-      // Gentle center bias prevents corner artifacts while still allowing shifted fingers to be measured!
       const radial = nx * nx + ny * ny;
       const centerBias = radial < 1.8 ? 1.0 : Math.max(0.25, 1.0 - (radial - 1.8) * 0.45);
 
-      const combined = (colorScore * 0.68 + texScore * 0.44 + colorScore * texScore * 0.25) * centerBias;
+      const combined =
+        (colorScore * 0.68 + texScore * 0.44 + colorScore * texScore * 0.25) * centerBias;
       scores[idx] = combined;
       if (combined > maxScore) maxScore = combined;
     }
@@ -264,7 +381,7 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
     if (scores[i] >= thresh) fg[i] = 1;
   }
 
-  // 4. Keep largest connected component near the central 70% region
+  // 4. Keep largest connected component near the central region
   const visited = new Uint8Array(total);
   const queue = new Int32Array(total);
   let bestPixels: number[] = [];
@@ -283,24 +400,24 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
     while (head < tail) {
       const curr = queue[head++];
       comp.push(curr);
-      const cx = curr % width;
-      const cy = Math.floor(curr / width);
-      sumX += cx;
-      sumY += cy;
+      const px = curr % width;
+      const py = Math.floor(curr / width);
+      sumX += px;
+      sumY += py;
 
-      if (cx > 0 && fg[curr - 1] === 1 && visited[curr - 1] === 0) {
+      if (px > 0 && fg[curr - 1] === 1 && visited[curr - 1] === 0) {
         visited[curr - 1] = 1;
         queue[tail++] = curr - 1;
       }
-      if (cx + 1 < width && fg[curr + 1] === 1 && visited[curr + 1] === 0) {
+      if (px + 1 < width && fg[curr + 1] === 1 && visited[curr + 1] === 0) {
         visited[curr + 1] = 1;
         queue[tail++] = curr + 1;
       }
-      if (cy > 0 && fg[curr - width] === 1 && visited[curr - width] === 0) {
+      if (py > 0 && fg[curr - width] === 1 && visited[curr - width] === 0) {
         visited[curr - width] = 1;
         queue[tail++] = curr - width;
       }
-      if (cy + 1 < height && fg[curr + width] === 1 && visited[curr + width] === 0) {
+      if (py + 1 < height && fg[curr + width] === 1 && visited[curr + width] === 0) {
         visited[curr + width] = 1;
         queue[tail++] = curr + width;
       }
@@ -319,13 +436,28 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
 
   const mask = new Uint8Array(total);
   if (bestPixels.length === 0) {
+    // Still compute fallback illumination bias in the central oval so finger tilt can be sensed
+    const { leftRightLumaBias, glareCenterX } = computeInteriorIlluminationProfile(
+      wf,
+      null,
+      width * 0.5,
+      height * 0.5,
+      0,
+      -1,
+      width * 0.52,
+    );
     return {
       mask,
       area: 0,
       cx: width * 0.5,
       cy: height * 0.5,
       axisAngleDeg: 0,
+      directedAxisDeg: 0,
+      directedAxisConfident: false,
       widthPx: 0,
+      leftRightLumaBias,
+      glareCenterX,
+      meanTextureEnergy,
     };
   }
 
@@ -333,7 +465,7 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
     mask[bestPixels[i]] = 1;
   }
 
-  // 5. Compute raw moments for principal longitudinal axis
+  // 5. Compute moments for principal longitudinal axis
   let sumX = 0;
   let sumY = 0;
   for (let i = 0; i < bestPixels.length; i++) {
@@ -356,41 +488,104 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
     mxy += dx * dy;
   }
 
-  // Principal axis angle in image coords (rad from +X)
   const majorRad = 0.5 * Math.atan2(2 * mxy, mxx - myy);
-  // Ensure longitudinal vector points roughly "upward" (negative Y) if near vertical,
-  // or consistent direction for horizontal fingers
   let ux = Math.cos(majorRad);
   let uy = Math.sin(majorRad);
   if (uy > 0.25 || (Math.abs(uy) <= 0.25 && ux < 0)) {
     ux = -ux;
     uy = -uy;
   }
-  // Perpendicular vector (across finger width)
-  const vx = -uy;
-  const vy = ux;
+  let vx = -uy;
+  let vy = ux;
 
-  // Project pixels onto longitudinal (along) and transverse (across) axes
-  let minAlong = Infinity;
-  let maxAlong = -Infinity;
-  const alongArr = new Float32Array(bestPixels.length);
+  // Determine directed base->apex orientation by comparing the two longitudinal ends:
+  // the finger base touches the image border more and/or is wider than the rounded apex.
+  const projArr = new Float32Array(bestPixels.length);
   const acrossArr = new Float32Array(bestPixels.length);
-
+  let minProj = Infinity;
+  let maxProj = -Infinity;
   for (let i = 0; i < bestPixels.length; i++) {
     const idx = bestPixels[i];
     const dx = (idx % width) - rawCx;
     const dy = Math.floor(idx / width) - rawCy;
-    // Distance from apex along the finger (increasing downward away from apex)
+    const pVal = dx * ux + dy * uy;
+    const aVal = dx * vx + dy * vy;
+    projArr[i] = pVal;
+    acrossArr[i] = aVal;
+    if (pVal < minProj) minProj = pVal;
+    if (pVal > maxProj) maxProj = pVal;
+  }
+  const spanProj = Math.max(1, maxProj - minProj);
+
+  let posBorderHits = 0;
+  let negBorderHits = 0;
+  const posEndAcross: number[] = [];
+  const negEndAcross: number[] = [];
+
+  for (let i = 0; i < bestPixels.length; i++) {
+    const idx = bestPixels[i];
+    const px = idx % width;
+    const py = Math.floor(idx / width);
+    const rel = (projArr[i] - minProj) / spanProj; // 0 = neg end, 1 = pos end
+    const nearBorder = px <= 2 || px >= width - 3 || py <= 2 || py >= height - 3;
+    if (rel >= 0.82) {
+      posEndAcross.push(acrossArr[i]);
+      if (nearBorder) posBorderHits++;
+    } else if (rel <= 0.18) {
+      negEndAcross.push(acrossArr[i]);
+      if (nearBorder) negBorderHits++;
+    }
+  }
+
+  const measureSpan = (vals: number[]): number => {
+    if (vals.length < 4) return 0;
+    vals.sort((a, b) => a - b);
+    const p10 = vals[Math.floor(vals.length * 0.1)];
+    const p90 = vals[Math.floor(vals.length * 0.9)];
+    return Math.max(0, p90 - p10);
+  };
+  const posWidth = measureSpan(posEndAcross);
+  const negWidth = measureSpan(negEndAcross);
+
+  let directedAxisConfident = false;
+  // Positive end (ux, uy) is the apex if it has fewer border touches or is narrower than neg end
+  if (Math.abs(negBorderHits - posBorderHits) >= 3) {
+    directedAxisConfident = true;
+    if (posBorderHits > negBorderHits) {
+      ux = -ux;
+      uy = -uy;
+      vx = -uy;
+      vy = ux;
+    }
+  } else if (posWidth > 1 && negWidth > 1) {
+    const ratio = posWidth / negWidth;
+    if (ratio <= 0.88) {
+      directedAxisConfident = true;
+    } else if (ratio >= 1.14) {
+      directedAxisConfident = true;
+      ux = -ux;
+      uy = -uy;
+      vx = -uy;
+      vy = ux;
+    }
+  }
+
+  // Recompute along (distance downward from apex) & across with finalized directed (ux, uy)
+  let minAlong = Infinity;
+  let maxAlong = -Infinity;
+  const alongArr = new Float32Array(bestPixels.length);
+  for (let i = 0; i < bestPixels.length; i++) {
+    const idx = bestPixels[i];
+    const dx = (idx % width) - rawCx;
+    const dy = Math.floor(idx / width) - rawCy;
     const along = -(dx * ux + dy * uy);
-    const across = dx * vx + dy * vy;
     alongArr[i] = along;
-    acrossArr[i] = across;
+    acrossArr[i] = dx * vx + dy * vy;
     if (along < minAlong) minAlong = along;
     if (along > maxAlong) maxAlong = along;
   }
 
   const spanAlong = Math.max(1, maxAlong - minAlong);
-  // Estimate upper-pad width W in the slice [15%..55%] from the apex
   const upperAcross: number[] = [];
   for (let i = 0; i < bestPixels.length; i++) {
     const rel = (alongArr[i] - minAlong) / spanAlong;
@@ -433,11 +628,22 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
   const cx = padCount > 0 ? padSumX / padCount : rawCx;
   const cy = padCount > 0 ? padSumY / padCount : rawCy;
 
-  // Convert axis angle so 0° = upright vertical (pointing straight up: ux=0, uy=-1)
-  // Positive degrees = tilted clockwise (top leans right), range [-90..90]
-  let axisAngleDeg = (Math.atan2(ux, -uy) * 180) / Math.PI;
+  // Directed axis angle: 0° = apex straight up (ux=0, uy=-1), +90° = apex right, -90° = apex left, ±180° = down
+  const directedAxisDeg = (Math.atan2(ux, -uy) * 180) / Math.PI;
+  let axisAngleDeg = directedAxisDeg;
   if (axisAngleDeg > 90) axisAngleDeg -= 180;
   if (axisAngleDeg < -90) axisAngleDeg += 180;
+
+  // Compact illumination profile inside inward-eroded fingertip pad
+  const { leftRightLumaBias, glareCenterX } = computeInteriorIlluminationProfile(
+    wf,
+    mask,
+    cx,
+    cy,
+    ux,
+    uy,
+    widthPx,
+  );
 
   return {
     mask,
@@ -445,8 +651,85 @@ function segmentFingertipPadMask(wf: WorkingFrame): {
     cx,
     cy,
     axisAngleDeg,
+    directedAxisDeg,
+    directedAxisConfident,
     widthPx,
+    leftRightLumaBias,
+    glareCenterX,
+    meanTextureEnergy,
   };
+}
+
+function computeInteriorIlluminationProfile(
+  wf: WorkingFrame,
+  mask: Uint8Array | null,
+  cx: number,
+  cy: number,
+  ux: number,
+  uy: number,
+  widthPx: number,
+): { leftRightLumaBias: number; glareCenterX: number | null } {
+  const { width, height, r, g, b, gray } = wf;
+  const vx = -uy;
+  const vy = ux;
+  const safeW = Math.max(8, widthPx);
+
+  let interior: Uint8Array | null = null;
+  if (mask) {
+    const eroded3 = erodeBinaryMask(mask, width, height, 3);
+    let count3 = 0;
+    for (let i = 0; i < eroded3.length; i++) if (eroded3[i] === 1) count3++;
+    interior = count3 >= 24 ? eroded3 : erodeBinaryMask(mask, width, height, 1);
+  }
+
+  let leftSum = 0;
+  let leftCount = 0;
+  let rightSum = 0;
+  let rightCount = 0;
+  let glareSumX = 0;
+  let glareCount = 0;
+
+  for (let y = 2; y < height - 2; y++) {
+    const row = y * width;
+    for (let x = 2; x < width - 2; x++) {
+      const idx = row + x;
+      if (interior) {
+        if (interior[idx] !== 1) continue;
+      } else {
+        const nx = (x - width * 0.5) / (width * 0.32);
+        const ny = (y - height * 0.5) / (height * 0.36);
+        if (nx * nx + ny * ny > 1) continue;
+      }
+
+      const dx = x - cx;
+      const dy = y - cy;
+      const across = dx * vx + dy * vy;
+      const luma = gray[idx];
+      if (across >= 0) {
+        rightSum += luma;
+        rightCount++;
+      } else {
+        leftSum += luma;
+        leftCount++;
+      }
+
+      if (luma >= 236 || (r[idx] >= 244 && g[idx] >= 240 && b[idx] >= 238)) {
+        glareSumX += clamp(across / safeW, -0.5, 0.5);
+        glareCount++;
+      }
+    }
+  }
+
+  const leftMean = leftCount > 0 ? leftSum / leftCount : 0;
+  const rightMean = rightCount > 0 ? rightSum / rightCount : 0;
+  const leftRightLumaBias =
+    leftCount >= 6 && rightCount >= 6
+      ? Math.round((rightMean - leftMean) * 10) / 10
+      : 0;
+  const glareCenterX =
+    glareCount >= 6 ? Math.round((glareSumX / glareCount) * 1000) / 1000 : null;
+
+  return { leftRightLumaBias, glareCenterX };
 }
 
 /**
@@ -480,7 +763,6 @@ function traceNormalizedContour(
     radii[i] = lastInside;
   }
 
-  // Fill any rare zero-radius rays via neighbor average
   for (let i = 0; i < numPoints; i++) {
     if (radii[i] <= 0.5) {
       const prev = radii[(i - 1 + numPoints) % numPoints];
@@ -489,7 +771,6 @@ function traceNormalizedContour(
     }
   }
 
-  // Light 3-tap circular smoothing for a clean, calm dashed contour line
   const points: SeriesContourPoint[] = [];
   for (let i = 0; i < numPoints; i++) {
     const prev = radii[(i - 1 + numPoints) % numPoints];
@@ -497,8 +778,8 @@ function traceNormalizedContour(
     const next = radii[(i + 1) % numPoints];
     const smoothR = prev * 0.25 + curr * 0.5 + next * 0.25;
     const theta = (i / numPoints) * Math.PI * 2;
-    const nx = clamp((cx + Math.cos(theta) * smoothR) / width, 0.01, 0.99);
-    const ny = clamp((cy + Math.sin(theta) * smoothR) / height, 0.01, 0.99);
+    const nx = clamp((cx + Math.cos(theta) * smoothR) / width, 0.02, 0.98);
+    const ny = clamp((cy + Math.sin(theta) * smoothR) / height, 0.02, 0.98);
     points.push({
       x: Math.round(nx * 1000) / 1000,
       y: Math.round(ny * 1000) / 1000,
@@ -508,8 +789,8 @@ function traceNormalizedContour(
 }
 
 /**
- * Extracts normalized reference geometry & 32-point perimeter contour from an RGBA frame.
- * Runs fast (< 8 ms on mobile) on downsampled 96x120 coordinates.
+ * Extracts normalized reference geometry, directed base->apex axis, illumination profile,
+ * and a guaranteed 32-point perimeter contour (with elliptical fallback) from an RGBA frame.
  */
 export function extractSeriesReferenceGeometry(
   rgba: Uint8ClampedArray,
@@ -519,13 +800,19 @@ export function extractSeriesReferenceGeometry(
 ): SeriesReferenceGeometry {
   if (!rgba || rgba.length < width * height * 4 || width < 16 || height < 16) {
     return {
-      fingerWidthNorm: 0,
+      fingerWidthNorm: 0.56,
       medianLagPx: 0,
       centerX: 0.5,
-      centerY: 0.5,
+      centerY: 0.52,
       axisAngleDeg: 0,
-      contourPoints: [],
+      directedAxisDeg: 0,
+      directedAxisConfident: false,
+      leftRightLumaBias: 0,
+      glareCenterX: null,
+      contourPoints: buildFallbackEllipseContour(),
+      usedFallbackContour: true,
       areaFraction: 0,
+      meanTextureEnergy: 0,
       valid: false,
     };
   }
@@ -537,38 +824,85 @@ export function extractSeriesReferenceGeometry(
   const fingerWidthNorm = seg.widthPx / Math.max(1, wf.width);
   const centerX = seg.cx / Math.max(1, wf.width);
   const centerY = seg.cy / Math.max(1, wf.height);
-  const valid =
-    areaFraction >= 0.045 &&
-    areaFraction <= 0.82 &&
-    fingerWidthNorm >= 0.14 &&
-    fingerWidthNorm <= 0.94;
 
-  const contourPoints = valid
+  const valid =
+    areaFraction >= 0.04 &&
+    areaFraction <= 0.92 &&
+    fingerWidthNorm >= 0.14 &&
+    fingerWidthNorm <= 0.96;
+
+  let contourPoints = valid
     ? traceNormalizedContour(seg.mask, wf.width, wf.height, seg.cx, seg.cy, 32)
     : [];
+  let usedFallbackContour = false;
+
+  let finalCenterX = valid ? centerX : 0.5;
+  let finalCenterY = valid ? centerY : 0.52;
+
+  // Verify contour bounding span is reasonable; otherwise synthesize clean fallback fingertip ellipse
+  if (contourPoints.length >= 8) {
+    let minX = 1;
+    let maxX = 0;
+    let minY = 1;
+    let maxY = 0;
+    for (const pt of contourPoints) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    if (spanX < 0.16 || spanY < 0.18 || (spanX > 0.92 && spanY > 0.92)) {
+      finalCenterX = valid ? clamp(centerX, 0.28, 0.72) : 0.5;
+      finalCenterY = valid ? clamp(centerY, 0.28, 0.72) : 0.52;
+      contourPoints = buildFallbackEllipseContour(
+        finalCenterX,
+        finalCenterY,
+        valid ? clamp(fingerWidthNorm * 0.5, 0.2, 0.36) : 0.28,
+        valid ? clamp(fingerWidthNorm * 0.64, 0.26, 0.42) : 0.36,
+        valid ? seg.axisAngleDeg : 0,
+      );
+      usedFallbackContour = true;
+    }
+  } else {
+    finalCenterX = 0.5;
+    finalCenterY = 0.52;
+    contourPoints = buildFallbackEllipseContour(0.5, 0.52, 0.28, 0.36, 0);
+    usedFallbackContour = true;
+  }
 
   return {
     fingerWidthNorm: Math.round(fingerWidthNorm * 1000) / 1000,
-    medianLagPx: Number.isFinite(medianLagPx) && medianLagPx > 0 ? Math.round(medianLagPx * 10) / 10 : 0,
-    centerX: Math.round(centerX * 1000) / 1000,
-    centerY: Math.round(centerY * 1000) / 1000,
+    medianLagPx:
+      Number.isFinite(medianLagPx) && medianLagPx > 0 ? Math.round(medianLagPx * 10) / 10 : 0,
+    centerX: Math.round(finalCenterX * 1000) / 1000,
+    centerY: Math.round(finalCenterY * 1000) / 1000,
     axisAngleDeg: Math.round(seg.axisAngleDeg * 10) / 10,
+    directedAxisDeg: Math.round(seg.directedAxisDeg * 10) / 10,
+    directedAxisConfident: seg.directedAxisConfident,
+    leftRightLumaBias: seg.leftRightLumaBias,
+    glareCenterX: seg.glareCenterX,
     contourPoints,
+    usedFallbackContour,
     areaFraction: Math.round(areaFraction * 1000) / 1000,
+    meanTextureEnergy: Math.round(seg.meanTextureEnergy * 100) / 100,
     valid,
   };
 }
 
 /**
  * Evaluates live geometric compatibility of the current preview frame against Shot 1's
- * reference geometry for a given series role.
+ * reference geometry using realistic freehand parallax tolerances (0.72..1.38 scale,
+ * <= 0.22 center delta, <= 25° tilt / 28° rot90 axis delta).
+ * Never false-negative blocks when a live frame's silhouette is briefly uncertain.
  */
 export function evaluateSeriesFrameMatch(
   ref: SeriesReferenceGeometry,
   live: SeriesReferenceGeometry,
   role: SeriesRole,
 ): SeriesFrameMatchResult {
-  if (!ref.valid) {
+  if (!ref.valid || !live.valid) {
     return {
       matchOk: true,
       scaleRatio: 1,
@@ -579,21 +913,11 @@ export function evaluateSeriesFrameMatch(
     };
   }
 
-  if (!live.valid) {
-    return {
-      matchOk: false,
-      scaleRatio: 0,
-      centerDelta: 1,
-      axisDeltaDeg: 90,
-      blocker: 'off_center_for_series',
-      hint: 'Kuppe in die Kontur legen',
-    };
-  }
-
   const widthRatio = live.fingerWidthNorm / Math.max(0.05, ref.fingerWidthNorm);
   const hasLagPair = ref.medianLagPx >= 3.0 && live.medianLagPx >= 3.0;
   const lagRatio = hasLagPair ? live.medianLagPx / ref.medianLagPx : widthRatio;
-  const scaleRatio = Math.round((hasLagPair ? widthRatio * 0.7 + lagRatio * 0.3 : widthRatio) * 1000) / 1000;
+  const scaleRatio =
+    Math.round((hasLagPair ? widthRatio * 0.7 + lagRatio * 0.3 : widthRatio) * 1000) / 1000;
 
   const centerDelta =
     Math.round(Math.hypot(live.centerX - ref.centerX, live.centerY - ref.centerY) * 1000) / 1000;
@@ -610,7 +934,7 @@ export function evaluateSeriesFrameMatch(
       centerDelta,
       axisDeltaDeg,
       blocker: 'too_close_for_series',
-      hint: 'Etwas weiter weg halten',
+      hint: 'Etwas weiter weg (Finger ist größer als in Bild 1)',
     };
   }
 
@@ -621,7 +945,7 @@ export function evaluateSeriesFrameMatch(
       centerDelta,
       axisDeltaDeg,
       blocker: 'too_far_for_series',
-      hint: 'Etwas näher an die Kuppe',
+      hint: 'Etwas näher ran (Finger ist kleiner als in Bild 1)',
     };
   }
 
@@ -632,7 +956,7 @@ export function evaluateSeriesFrameMatch(
       centerDelta,
       axisDeltaDeg,
       blocker: 'off_center_for_series',
-      hint: 'Kuppe in die Kontur legen',
+      hint: 'Finger wieder in den Ziel-Umriss schieben',
     };
   }
 
@@ -643,7 +967,10 @@ export function evaluateSeriesFrameMatch(
       centerDelta,
       axisDeltaDeg,
       blocker: 'rotated_for_series',
-      hint: role === 'torch_rot90' ? 'Handy quer (90°) drehen' : 'Finger gerade halten',
+      hint:
+        role === 'torch_rot90'
+          ? 'Handy oder Finger ca. 90° in den Umriss drehen'
+          : 'Finger wieder so ausrichten wie im Umriss',
     };
   }
 
@@ -657,6 +984,181 @@ export function evaluateSeriesFrameMatch(
   };
 }
 
+/**
+ * Combined relative view-change detector for hard-case series (Camera OR Finger movement):
+ * - tilt_left / tilt_right: succeeds when EITHER phone roll hits ±8°..±24° OR the finger's
+ *   lighting/glare profile shifts meaningfully relative to Shot 1 (glareCleared >= 25%,
+ *   |ΔL/R luma bias| >= 6.5, or |ΔglareCenterX| >= 0.08). Guards against identical duplicates.
+ * - torch_rot90: primary measurement is relative visual finger rotation in the image (65°..115°),
+ *   so either turning the phone OR turning the finger works — while catching phone+finger co-rotation!
+ */
+export function evaluateRelativeViewChange(
+  params: RelativeViewChangeParams,
+): RelativeViewChangeResult {
+  const { role, ref, live, gyroRollDeltaDeg, gyroYawDeltaDeg, gyroAvailable, glareClearedRatio } =
+    params;
+
+  if (role === 'base') {
+    return {
+      viewChangeOk: true,
+      viewChangeProgress: 1,
+      cameraTiltedOk: true,
+      fingerTiltedOk: true,
+      visualRotDeltaDeg: 0,
+      coRotatedWarning: false,
+      hint: null,
+    };
+  }
+
+  if (role === 'tilt_left' || role === 'tilt_right') {
+    const isLeft = role === 'tilt_left';
+    const signedRoll = isLeft ? -gyroRollDeltaDeg : gyroRollDeltaDeg; // positive in desired direction
+    const cameraTiltedOk =
+      gyroAvailable &&
+      signedRoll >= TILT_GYRO_MIN_ABS_DEG &&
+      signedRoll <= TILT_GYRO_MAX_ABS_DEG;
+
+    let gyroProgress = 0;
+    if (gyroAvailable) {
+      if (cameraTiltedOk) {
+        gyroProgress = 1;
+      } else if (signedRoll > 0 && signedRoll < TILT_GYRO_MIN_ABS_DEG) {
+        gyroProgress = clamp(signedRoll / TILT_GYRO_MIN_ABS_DEG, 0, 0.95);
+      } else if (signedRoll > TILT_GYRO_MAX_ABS_DEG) {
+        gyroProgress = clamp(1 - (signedRoll - TILT_GYRO_MAX_ABS_DEG) / 20, 0.2, 0.9);
+      }
+    }
+
+    const safeGlareCleared = clamp(
+      Number.isFinite(glareClearedRatio) ? glareClearedRatio : 0,
+      0,
+      1,
+    );
+    const lumaBiasDelta =
+      ref && live ? Math.abs(live.leftRightLumaBias - ref.leftRightLumaBias) : 0;
+    const glareShiftX =
+      ref &&
+      live &&
+      ref.glareCenterX !== null &&
+      live.glareCenterX !== null
+        ? Math.abs(live.glareCenterX - ref.glareCenterX)
+        : 0;
+
+    const fingerTiltedOk =
+      safeGlareCleared >= FINGER_TILT_MIN_GLARE_CLEARED ||
+      lumaBiasDelta >= FINGER_TILT_MIN_LUMA_BIAS_DELTA ||
+      glareShiftX >= FINGER_TILT_MIN_GLARE_SHIFT_X;
+
+    const fingerShiftProgress = clamp(
+      Math.max(
+        safeGlareCleared / FINGER_TILT_MIN_GLARE_CLEARED,
+        lumaBiasDelta / FINGER_TILT_MIN_LUMA_BIAS_DELTA,
+        glareShiftX / FINGER_TILT_MIN_GLARE_SHIFT_X,
+      ),
+      0,
+      1,
+    );
+
+    const viewChangeOk = cameraTiltedOk || fingerTiltedOk;
+    const viewChangeProgress = viewChangeOk
+      ? 1
+      : Math.round(Math.max(gyroProgress, fingerShiftProgress) * 1000) / 1000;
+
+    return {
+      viewChangeOk,
+      viewChangeProgress,
+      cameraTiltedOk,
+      fingerTiltedOk,
+      visualRotDeltaDeg: null,
+      coRotatedWarning: false,
+      hint: viewChangeOk
+        ? null
+        : isLeft
+          ? 'Handy oder Finger leicht nach links kippen'
+          : 'Handy oder Finger leicht nach rechts kippen',
+    };
+  }
+
+  // role === 'torch_rot90': relative visual finger rotation in the image is primary
+  const absYaw = Math.abs(gyroYawDeltaDeg);
+  const gyroRotOk =
+    gyroAvailable && absYaw >= ROT90_MIN_ABS_DEG && absYaw <= ROT90_MAX_ABS_DEG;
+  const gyroProgress = gyroAvailable
+    ? gyroRotOk
+      ? 1
+      : clamp(
+          absYaw <= ROT90_MIN_ABS_DEG
+            ? absYaw / ROT90_MIN_ABS_DEG
+            : (180 - absYaw) / (180 - ROT90_MAX_ABS_DEG),
+          0,
+          0.95,
+        )
+    : 0;
+
+  let visualRotDeltaDeg: number | null = null;
+  let visualRotOk = false;
+  let visualProgress = 0;
+
+  if (ref?.valid && live?.valid) {
+    if (ref.directedAxisConfident && live.directedAxisConfident) {
+      const signed = shortestDirectedAngleDiffDeg(live.directedAxisDeg, ref.directedAxisDeg);
+      const absVis = Math.abs(signed);
+      visualRotDeltaDeg = Math.round(absVis * 10) / 10;
+      visualRotOk = absVis >= ROT90_MIN_ABS_DEG && absVis <= ROT90_MAX_ABS_DEG;
+      visualProgress = visualRotOk
+        ? 1
+        : clamp(
+            absVis <= ROT90_MIN_ABS_DEG
+              ? absVis / ROT90_MIN_ABS_DEG
+              : (180 - absVis) / (180 - ROT90_MAX_ABS_DEG),
+            0,
+            0.95,
+          );
+    } else {
+      const undirected = angularAxisDiffDeg(live.axisAngleDeg, ref.axisAngleDeg);
+      visualRotDeltaDeg = Math.round(undirected * 10) / 10;
+      visualRotOk = undirected >= ROT90_MIN_ABS_DEG;
+      visualProgress = visualRotOk ? 1 : clamp(undirected / ROT90_MIN_ABS_DEG, 0, 0.95);
+    }
+  }
+
+  // Co-rotation guard: phone rotated ~90° according to gyro, but finger in image stayed unchanged (< 35°)
+  if (gyroRotOk && visualRotDeltaDeg !== null && visualRotDeltaDeg < ROT90_COROTATION_MAX_DEG) {
+    return {
+      viewChangeOk: false,
+      viewChangeProgress: Math.round(Math.min(0.4, visualRotDeltaDeg / ROT90_MIN_ABS_DEG) * 1000) / 1000,
+      cameraTiltedOk: false,
+      fingerTiltedOk: false,
+      visualRotDeltaDeg,
+      coRotatedWarning: true,
+      hint: 'Handy gegen den Finger um 90° drehen',
+    };
+  }
+
+  // Visual finger rotation governs whenever measurable; gyro acts as fallback only if visual axis unavailable
+  if (visualRotDeltaDeg !== null) {
+    return {
+      viewChangeOk: visualRotOk,
+      viewChangeProgress: Math.round(visualProgress * 1000) / 1000,
+      cameraTiltedOk: gyroRotOk,
+      fingerTiltedOk: visualRotOk,
+      visualRotDeltaDeg,
+      coRotatedWarning: false,
+      hint: visualRotOk ? null : 'Handy oder Finger ca. 90° in den Umriss drehen',
+    };
+  }
+
+  return {
+    viewChangeOk: gyroRotOk,
+    viewChangeProgress: Math.round(gyroProgress * 1000) / 1000,
+    cameraTiltedOk: gyroRotOk,
+    fingerTiltedOk: false,
+    visualRotDeltaDeg: null,
+    coRotatedWarning: false,
+    hint: gyroRotOk ? null : 'Handy oder Finger ca. 90° in den Umriss drehen',
+  };
+}
+
 export interface SeriesGuidanceParams {
   isSeriesStep: boolean;
   role: SeriesRole | null;
@@ -667,6 +1169,7 @@ export interface SeriesGuidanceParams {
   opticalFocusOk: boolean;
   matchResult: SeriesFrameMatchResult | null;
   angleInTarget: boolean;
+  coRotatedWarning?: boolean;
   steadyOk: boolean;
   autoTriggerEnabled: boolean;
   manualVisualMode?: boolean;
@@ -674,7 +1177,7 @@ export interface SeriesGuidanceParams {
 
 /**
  * Resolves the SINGLE calm German instruction line shown directly under the camera oval,
- * strictly following the 7-level priority order so the user never has to decipher multiple badges.
+ * strictly following the 7-level priority order with specific single-cause guidance.
  */
 export function resolveSeriesGuidanceLine(params: SeriesGuidanceParams): string {
   // 1. Light / Glare blocker
@@ -693,33 +1196,41 @@ export function resolveSeriesGuidanceLine(params: SeriesGuidanceParams): string 
   // 3. Distance / Scale match (active series)
   if (params.isSeriesStep && params.matchResult) {
     if (params.matchResult.blocker === 'too_close_for_series') {
-      return 'Etwas weiter weg halten';
+      return params.matchResult.hint || 'Etwas weiter weg (Finger ist größer als in Bild 1)';
     }
     if (params.matchResult.blocker === 'too_far_for_series') {
-      return 'Etwas näher an die Kuppe';
+      return params.matchResult.hint || 'Etwas näher ran (Finger ist kleiner als in Bild 1)';
     }
 
     // 4. Position / Rotation match (active series)
     if (params.matchResult.blocker === 'off_center_for_series') {
-      return 'Kuppe in die Kontur legen';
+      return params.matchResult.hint || 'Finger wieder in den Ziel-Umriss schieben';
     }
     if (params.matchResult.blocker === 'rotated_for_series') {
-      return params.role === 'torch_rot90'
-        ? 'Handy quer (90°) drehen'
-        : 'Finger gerade halten';
+      if (params.role === 'torch_rot90' && params.coRotatedWarning) {
+        return 'Handy gegen den Finger um 90° drehen';
+      }
+      return (
+        params.matchResult.hint ||
+        (params.role === 'torch_rot90'
+          ? 'Handy oder Finger ca. 90° in den Umriss drehen'
+          : 'Finger wieder so ausrichten wie im Umriss')
+      );
     }
   }
 
-  // 5. Tilt / Turn angle
+  // 5. Tilt / Turn angle (Camera OR Finger)
   if (params.isSeriesStep && !params.angleInTarget) {
     if (params.role === 'tilt_left') {
-      return 'Handy leicht nach links kippen';
+      return 'Handy oder Finger leicht nach links kippen';
     }
     if (params.role === 'tilt_right') {
-      return 'Handy leicht nach rechts kippen';
+      return 'Handy oder Finger leicht nach rechts kippen';
     }
     if (params.role === 'torch_rot90') {
-      return 'Handy um 90° drehen';
+      return params.coRotatedWarning
+        ? 'Handy gegen den Finger um 90° drehen'
+        : 'Handy oder Finger ca. 90° in den Umriss drehen';
     }
   }
 
@@ -735,120 +1246,6 @@ export function resolveSeriesGuidanceLine(params: SeriesGuidanceParams): string 
   return 'Perfekt – wird aufgenommen…';
 }
 
-/**
- * Computes a fast zero-mean high-pass ridge signal (gray - 5x5 local mean) so lighting angle
- * shifts between series shots do not distort NCC correlation.
- */
-function buildFastHighPass(gray: Float32Array, width: number, height: number): Float32Array {
-  const total = width * height;
-  const out = new Float32Array(total);
-  const rad = 2;
-  for (let y = rad; y < height - rad; y++) {
-    const row = y * width;
-    for (let x = rad; x < width - rad; x++) {
-      let sum = 0;
-      for (let dy = -rad; dy <= rad; dy++) {
-        const sRow = (y + dy) * width;
-        for (let dx = -rad; dx <= rad; dx++) {
-          sum += gray[sRow + x + dx];
-        }
-      }
-      out[row + x] = gray[row + x] - sum / 25;
-    }
-  }
-  return out;
-}
-
-function evaluateQuickNccAtTransform(params: {
-  baseHp: Float32Array;
-  baseMask: Uint8Array;
-  candHp: Float32Array;
-  candMask: Uint8Array;
-  w: number;
-  h: number;
-  baseCx: number;
-  baseCy: number;
-  candCx: number;
-  candCy: number;
-  angleDeg: number;
-  invScale: number;
-  shiftX: number;
-  shiftY: number;
-}): { ncc: number; overlapRatio: number } {
-  const {
-    baseHp,
-    baseMask,
-    candHp,
-    candMask,
-    w,
-    h,
-    baseCx,
-    baseCy,
-    candCx,
-    candCy,
-    angleDeg,
-    invScale,
-    shiftX,
-    shiftY,
-  } = params;
-
-  const rad = (angleDeg * Math.PI) / 180;
-  const cosA = Math.cos(rad) * invScale;
-  const sinA = Math.sin(rad) * invScale;
-
-  let baseCount = 0;
-  let overlapCount = 0;
-  let sumA = 0;
-  let sumB = 0;
-  let sumAA = 0;
-  let sumBB = 0;
-  let sumAB = 0;
-
-  // Stride 2 for blazing speed (< 1 ms per candidate transform)
-  for (let y = 2; y < h - 2; y += 2) {
-    const row = y * w;
-    const dy = y - baseCy;
-    for (let x = 2; x < w - 2; x += 2) {
-      const idx = row + x;
-      if (baseMask[idx] !== 1) continue;
-      baseCount++;
-
-      const dx = x - baseCx;
-      const sx = candCx + dx * cosA - dy * sinA + shiftX;
-      const sy = candCy + dx * sinA + dy * cosA + shiftY;
-      const ix = Math.round(sx);
-      const iy = Math.round(sy);
-      if (ix < 2 || ix >= w - 2 || iy < 2 || iy >= h - 2) continue;
-
-      const cIdx = iy * w + ix;
-      if (candMask[cIdx] !== 1) continue;
-
-      overlapCount++;
-      const a = baseHp[idx];
-      const b = candHp[cIdx];
-      sumA += a;
-      sumB += b;
-      sumAA += a * a;
-      sumBB += b * b;
-      sumAB += a * b;
-    }
-  }
-
-  const overlapRatio = baseCount > 0 ? overlapCount / baseCount : 0;
-  if (overlapCount < 18) {
-    return { ncc: 0, overlapRatio };
-  }
-
-  const meanA = sumA / overlapCount;
-  const meanB = sumB / overlapCount;
-  const varA = Math.max(0, sumAA - overlapCount * meanA * meanA);
-  const varB = Math.max(0, sumBB - overlapCount * meanB * meanB);
-  const denom = Math.sqrt(varA * varB);
-  const ncc = denom > 1e-4 ? (sumAB - overlapCount * meanA * meanB) / denom : 0;
-
-  return { ncc, overlapRatio };
-}
-
 export interface VerifySeriesShotParams {
   baseRgba: Uint8ClampedArray;
   baseWidth: number;
@@ -860,15 +1257,17 @@ export interface VerifySeriesShotParams {
   candidateGeometry?: SeriesReferenceGeometry;
   role: SeriesRole;
   sharpnessOk: boolean;
+  opticalFocusOk?: boolean;
+  manualTrigger?: boolean;
   baseMedianLagPx?: number;
   candidateMedianLagPx?: number;
 }
 
 /**
- * Instant Post-Shutter Compatibility Check (< 150 ms on mobile, typically 10–25 ms).
- * Runs right after capturing a series step shot (2/3/4) before accepting it into the series.
- * Rejects unsharp, mis-scaled, heavily shifted, or non-correlating frames immediately so
- * they never silently degrade office fusion.
+ * Non-destructive Post-Shutter Sanity Check for guided series steps (2–4).
+ * - NEVER runs Nyquist-broken 128x160 high-pass ridge NCC!
+ * - Manual shutter (`manualTrigger: true`) is ALWAYS accepted (optional non-blocking warningHint only).
+ * - Auto-triggered shots are rejected ONLY when genuinely unusable: completely unsharp or empty frame.
  */
 export function verifySeriesShotCompatibility(
   params: VerifySeriesShotParams,
@@ -882,22 +1281,11 @@ export function verifySeriesShotCompatibility(
     candidateHeight,
     role,
     sharpnessOk,
+    opticalFocusOk,
+    manualTrigger = false,
     baseMedianLagPx = 0,
     candidateMedianLagPx = 0,
   } = params;
-
-  if (!sharpnessOk) {
-    return {
-      compatible: false,
-      quickNcc: 0,
-      overlapRatio: 0,
-      scaleRatio: 1,
-      centerDelta: 0,
-      axisDeltaDeg: 0,
-      reason: 'not_sharp',
-      feedbackText: SERIES_REJECT_FEEDBACK,
-    };
-  }
 
   const baseGeo =
     params.baseGeometry ??
@@ -912,166 +1300,57 @@ export function verifySeriesShotCompatibility(
     );
 
   const match = evaluateSeriesFrameMatch(baseGeo, candGeo, role);
+  const warningHint = !match.matchOk ? match.hint : null;
 
-  // Hard geometry safety bounds (slightly wider than live auto-trigger gate to avoid false rejects on manual shutter)
-  const postMaxAxis = role === 'torch_rot90' ? 24 : 20;
-  const geometryWithinBounds =
-    baseGeo.valid &&
-    candGeo.valid &&
-    match.scaleRatio >= 0.78 &&
-    match.scaleRatio <= 1.28 &&
-    match.centerDelta <= 0.18 &&
-    match.axisDeltaDeg <= postMaxAxis;
-
-  if (!geometryWithinBounds) {
+  // Manual shutter ALWAYS takes priority — never trap the field worker in a rejection loop!
+  if (manualTrigger) {
     return {
-      compatible: false,
-      quickNcc: 0,
-      overlapRatio: 0,
+      compatible: true,
       scaleRatio: match.scaleRatio,
       centerDelta: match.centerDelta,
       axisDeltaDeg: match.axisDeltaDeg,
-      reason: 'geometry_mismatch',
-      feedbackText: SERIES_REJECT_FEEDBACK,
+      reason: 'ok',
+      feedbackText: null,
+      warningHint,
     };
   }
 
-  // Downsample both to compact 128×160 working grid for fast pre-aligned NCC check
-  const baseWf = downsampleRgbaToWorking(baseRgba, baseWidth, baseHeight, 128, 160);
-  const candWf = downsampleRgbaToWorking(
-    candidateRgba,
-    candidateWidth,
-    candidateHeight,
-    baseWf.width,
-    baseWf.height,
-  );
-  const baseSeg = segmentFingertipPadMask(baseWf);
-  const candSeg = segmentFingertipPadMask(candWf);
-
-  const baseHp = buildFastHighPass(baseWf.gray, baseWf.width, baseWf.height);
-  const candHp = buildFastHighPass(candWf.gray, candWf.width, candWf.height);
-
-  // Erode both silhouette masks inward by 4 px on the 128x160 working grid so the high-contrast
-  // outer skin-to-background boundary (inside the 5x5 high-pass window) can NEVER cause a false
-  // positive NCC correlation between two different fingers of the same oval shape!
-  const erodeMask = (src: Uint8Array, w: number, h: number, radius: number): Uint8Array => {
-    const out = new Uint8Array(w * h);
-    for (let y = radius; y < h - radius; y++) {
-      const row = y * w;
-      for (let x = radius; x < w - radius; x++) {
-        if (src[row + x] !== 1) continue;
-        let allInside = true;
-        for (let dy = -radius; dy <= radius && allInside; dy++) {
-          const sRow = (y + dy) * w;
-          for (let dx = -radius; dx <= radius; dx++) {
-            if (src[sRow + x + dx] !== 1) {
-              allInside = false;
-              break;
-            }
-          }
-        }
-        if (allInside) out[row + x] = 1;
-      }
-    }
-    return out;
-  };
-  const baseInteriorMask = erodeMask(baseSeg.mask, baseWf.width, baseWf.height, 4);
-  const candInteriorMask = erodeMask(candSeg.mask, candWf.width, candWf.height, 4);
-
-  // Geometric pre-alignment seed: maps base pixel -> candidate pixel
-  // Moving pixel has axisAngleDeg; rotating by (candAxis - baseAxis) maps base vector into cand frame
-  const seedScale = clamp(
-    candSeg.widthPx / Math.max(1, baseSeg.widthPx),
-    0.72,
-    1.38,
-  );
-  const seedAngles: number[] =
-    role === 'torch_rot90'
-      ? [candSeg.axisAngleDeg - baseSeg.axisAngleDeg, 90, -90]
-      : [candSeg.axisAngleDeg - baseSeg.axisAngleDeg, 0];
-
-  let bestScore = -Infinity;
-  let bestNcc = 0;
-  let bestOverlap = 0;
-
-  const angleOffsets = [-6, -3, 0, 3, 6];
-  const scaleFactors = [0.95, 1.0, 1.05];
-  const shifts = [-4, 0, 4];
-
-  for (const baseSeedAngle of seedAngles) {
-    for (const dAng of angleOffsets) {
-      const ang = baseSeedAngle + dAng;
-      for (const sf of scaleFactors) {
-        const invScale = seedScale * sf;
-        for (const sy of shifts) {
-          for (const sx of shifts) {
-            const res = evaluateQuickNccAtTransform({
-              baseHp,
-              baseMask: baseInteriorMask,
-              candHp,
-              candMask: candInteriorMask,
-              w: baseWf.width,
-              h: baseWf.height,
-              baseCx: baseSeg.cx,
-              baseCy: baseSeg.cy,
-              candCx: candSeg.cx,
-              candCy: candSeg.cy,
-              angleDeg: ang,
-              invScale,
-              shiftX: sx,
-              shiftY: sy,
-            });
-            // Ambient steps prefer positive ridge correlation; torch_rot90 allows lighting polarity inversion
-            const effectiveNcc = role === 'torch_rot90' ? Math.abs(res.ncc) : res.ncc;
-            const score = effectiveNcc * Math.min(1, res.overlapRatio / 0.55);
-            if (score > bestScore) {
-              bestScore = score;
-              bestNcc = effectiveNcc;
-              bestOverlap = res.overlapRatio;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const roundedNcc = Math.round(bestNcc * 1000) / 1000;
-  const roundedOverlap = Math.round(bestOverlap * 1000) / 1000;
-
-  if (bestOverlap < POST_SHUTTER_MIN_OVERLAP) {
+  // Reject auto-triggered shots ONLY if genuinely completely unsharp
+  const completelyUnsharp =
+    opticalFocusOk !== undefined ? !sharpnessOk && !opticalFocusOk : !sharpnessOk;
+  if (completelyUnsharp) {
     return {
       compatible: false,
-      quickNcc: roundedNcc,
-      overlapRatio: roundedOverlap,
       scaleRatio: match.scaleRatio,
       centerDelta: match.centerDelta,
       axisDeltaDeg: match.axisDeltaDeg,
-      reason: 'low_overlap',
-      feedbackText: SERIES_REJECT_FEEDBACK,
+      reason: 'not_sharp',
+      feedbackText: 'Aufnahme war unscharf – bitte kurz ruhig halten.',
+      warningHint: null,
     };
   }
 
-  if (bestNcc < POST_SHUTTER_MIN_NCC) {
+  // Reject auto-triggered shots ONLY if completely empty (no finger area AND flat/blank texture)
+  const isEmptyFrame = candGeo.areaFraction < 0.02 && candGeo.meanTextureEnergy < 1.2;
+  if (isEmptyFrame) {
     return {
       compatible: false,
-      quickNcc: roundedNcc,
-      overlapRatio: roundedOverlap,
       scaleRatio: match.scaleRatio,
       centerDelta: match.centerDelta,
       axisDeltaDeg: match.axisDeltaDeg,
-      reason: 'low_correlation',
-      feedbackText: SERIES_REJECT_FEEDBACK,
+      reason: 'empty_frame',
+      feedbackText: 'Kein Finger im Oval erkannt – bitte Kuppe mittig halten.',
+      warningHint: null,
     };
   }
 
   return {
     compatible: true,
-    quickNcc: roundedNcc,
-    overlapRatio: roundedOverlap,
     scaleRatio: match.scaleRatio,
     centerDelta: match.centerDelta,
     axisDeltaDeg: match.axisDeltaDeg,
     reason: 'ok',
     feedbackText: null,
+    warningHint,
   };
 }
