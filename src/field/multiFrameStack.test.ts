@@ -5,6 +5,7 @@ import {
   computeNextAdaptiveEv,
   isExposureCompensationCompatible,
   isSpecularGlarePixel,
+  pickSharpestSingleFrame,
   stackAlignedFrames,
 } from './multiFrameStack';
 
@@ -265,7 +266,11 @@ test('stackAlignedFrames aligns handheld tremor shifts, cuts sensor noise >2.5x,
     ),
   );
 
-  const stacked = stackAlignedFrames(frames, w, h, { maxShiftPx: 8 });
+  const stacked = stackAlignedFrames(frames, w, h, {
+    maxShiftPx: 8,
+    maxResidualMad: 18,
+    minSharpnessRetention: 0.7,
+  });
   assert.equal(stacked.usedFrames, 6);
   assert.equal(stacked.rejectedFrames, 0);
   assert.ok(
@@ -333,6 +338,8 @@ test('stackAlignedFrames avoids blurry frame as reference and rejects shaken out
 
   const res = stackAlignedFrames([blurryFrame, sharp1, sharp2, sharp3, outlier], w, h, {
     maxShiftPx: 6,
+    maxResidualMad: 6,
+    minSharpnessRetention: 0.8,
   });
 
   // Reference must be one of the sharp frames (1, 2, or 3), NOT the blurry frame 0!
@@ -346,4 +353,62 @@ test('stackAlignedFrames avoids blurry frame as reference and rejects shaken out
     `Expected at least 1 shaken outlier frame rejected, got ${res.rejectedFrames} (SADs: ${res.residualSads.join(', ')})`,
   );
   assert.ok(res.usedFrames >= 3 && res.usedFrames <= 4);
+});
+
+test('stackAlignedFrames rejects 8px and 29px shifted frames under default strict gates and returns pixel-identical reference with zero border seams', () => {
+  const w = 180;
+  const h = 220;
+  // Build a crisp finger-like frame with sharp 5.6px ridges + distinct finger contour edge
+  const buildFingerFrame = (dx: number, dy: number, brightnessDelta = 0): Uint8ClampedArray => {
+    const buf = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const p = (y * w + x) * 4;
+        const fx = x - dx;
+        const fy = y - dy;
+        const nx = (fx - w * 0.5) / (w * 0.34);
+        const ny = (fy - h * 0.55) / (h * 0.42);
+        const inside = nx * nx + ny * ny <= 1.0;
+        if (!inside) {
+          buf[p] = 18;
+          buf[p + 1] = 18;
+          buf[p + 2] = 20;
+          buf[p + 3] = 255;
+        } else {
+          const dist = Math.hypot(fx - w * 0.5, fy - h * 0.55);
+          const ridge = Math.sin((dist * 2 * Math.PI) / 5.6) * 14;
+          buf[p] = Math.max(0, Math.min(255, Math.round(188 + brightnessDelta + ridge * 0.6)));
+          buf[p + 1] = Math.max(0, Math.min(255, Math.round(150 + brightnessDelta + ridge)));
+          buf[p + 2] = Math.max(0, Math.min(255, Math.round(132 + brightnessDelta + ridge)));
+          buf[p + 3] = 255;
+        }
+      }
+    }
+    return buf;
+  };
+
+  const ref = buildFingerFrame(0, 0, 0);
+  const shifted8 = buildFingerFrame(8, -8, 12); // reproduces the exact y=height-8 / x=8 seam risk
+  const shifted29 = buildFingerFrame(29, 4, -10); // reproduces the ~29px ghost contour shift
+
+  const res = stackAlignedFrames([ref, shifted8, shifted29], w, h);
+
+  assert.equal(
+    res.usedFrames,
+    1,
+    `Expected strictly 1 frame used when secondary frames shifted 8px/29px, got ${res.usedFrames}`,
+  );
+  assert.equal(res.rejectedFrames, 2);
+  const chosenRef = [ref, shifted8, shifted29][res.referenceIndex];
+  assert.deepEqual(
+    res.rgba,
+    chosenRef,
+    'Output must be pixel-identical to the unmodified reference frame with zero ghosting or 8px border seams',
+  );
+
+  // Verify pickSharpestSingleFrame selects the sharp frame unmodified without blending
+  const blurry = makeRidgeFrame(w, h, 0, 0, 5, 1, undefined, 1.0, 0.5);
+  const picked = pickSharpestSingleFrame([blurry, ref], w, h);
+  assert.equal(picked.referenceIndex, 1);
+  assert.deepEqual(picked.rgba, ref);
 });

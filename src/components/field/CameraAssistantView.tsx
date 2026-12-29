@@ -61,7 +61,7 @@ import {
 import {
   computeExposureCompensationTarget,
   computeNextAdaptiveEv,
-  stackAlignedFrames,
+  pickSharpestSingleFrame,
 } from '../../field/multiFrameStack';
 import {
   evaluatePostFreezeHardCase,
@@ -132,6 +132,88 @@ const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with 
 const AE_SETTLING_COOLDOWN_MS = 1600; // Wait >=1.5s after any EV change for Android AE loop to settle
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
+const PREFERRED_TORCH_STORAGE_KEY = 'abdruckmobil_torch_pref_v1';
+
+function loadPreferredTorchState(): boolean {
+  try {
+    return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(PREFERRED_TORCH_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function savePreferredTorchState(enabled: boolean): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(PREFERRED_TORCH_STORAGE_KEY, enabled ? '1' : '0');
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+async function captureHighResStillViaImageCapture(
+  track: MediaStreamTrack | undefined,
+  digitalZoom: number,
+  timeoutMs = 950,
+): Promise<{ canvas: HTMLCanvasElement; width: number; height: number } | null> {
+  if (!track || track.readyState !== 'live') return null;
+  const ImageCaptureCtor = (
+    window as unknown as {
+      ImageCapture?: new (t: MediaStreamTrack) => { takePhoto?: () => Promise<Blob> };
+    }
+  ).ImageCapture;
+  if (typeof ImageCaptureCtor !== 'function') return null;
+
+  try {
+    const ic = new ImageCaptureCtor(track);
+    if (typeof ic.takePhoto !== 'function') return null;
+    const blob = await Promise.race<Blob | null>([
+      ic.takePhoto(),
+      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), timeoutMs)),
+    ]);
+    if (!blob || blob.size < 2048) return null;
+
+    let bmp: ImageBitmap | null = null;
+    try {
+      if (typeof createImageBitmap === 'function') {
+        bmp = await createImageBitmap(blob);
+      }
+    } catch {
+      bmp = null;
+    }
+
+    if (bmp) {
+      try {
+        const vw = bmp.width;
+        const vh = bmp.height;
+        if (vw < 320 || vh < 320) return null;
+        const z = Math.max(1, digitalZoom);
+        const cropW = Math.round(vw / z);
+        const cropH = Math.round(vh / z);
+        const sx = Math.round((vw - cropW) / 2);
+        const sy = Math.round((vh - cropH) / 2);
+        // Cap extreme 12MP+ stills gently at 2400px longest edge to keep local/sync memory fast while preserving full ridge detail
+        const maxEdge = 2400;
+        const scale = Math.min(1, maxEdge / Math.max(cropW, cropH));
+        const outW = Math.max(320, Math.round(cropW * scale));
+        const outH = Math.max(320, Math.round(cropH * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return null;
+        ctx.drawImage(bmp, sx, sy, cropW, cropH, 0, 0, outW, outH);
+        return { canvas, width: outW, height: outH };
+      } finally {
+        bmp.close();
+      }
+    }
+  } catch {
+    // Graceful fallback to full-resolution video frame
+  }
+  return null;
+}
 
 export function CameraAssistantView({
   personDisplayName,
@@ -152,7 +234,8 @@ export function CameraAssistantView({
   const hardwareZoomActiveRef = useRef(false);
 
   const [cameraMode, setCameraMode] = useState<'initializing' | 'live' | 'simulated'>('initializing');
-  const [torchOn, setTorchOn] = useState(false);
+  const [torchOn, setTorchOn] = useState<boolean>(() => loadPreferredTorchState());
+  const userManualTorchRef = useRef<boolean>(loadPreferredTorchState());
   const [torchSupported, setTorchSupported] = useState(false);
   const [seniorMode, setSeniorMode] = useState<boolean>(seniorSkinMode);
   const [evSupported, setEvSupported] = useState(false);
@@ -180,6 +263,8 @@ export function CameraAssistantView({
   const [sharpnessOk, setSharpnessOk] = useState(false);
   const [lightOk, setLightOk] = useState(false);
   const [steadyOk, setSteadyOk] = useState(false);
+  const steadyOkRef = useRef(false);
+  steadyOkRef.current = steadyOk;
   const [glareDetected, setGlareDetected] = useState(false);
   const [holdProgress, setHoldProgress] = useState(0); // 0..1
   const [flashActive, setFlashActive] = useState(false);
@@ -231,20 +316,30 @@ export function CameraAssistantView({
     }
   }, [seriesActiveForSensor, orientation.sensorMode, dispatchSeries]);
 
-  // Keep physical torch strictly bound to series phase when series is active:
-  // OFF in steps 1-3 and confirm modal, ON once in series_torch_rot90.
+  // Keep physical torch aligned with series phase while respecting manual user light choice:
+  // Always enable on series_torch_rot90; NEVER switch off between shots if the user explicitly enabled Licht.
   useEffect(() => {
     if (seriesState.phase === 'series_torch_rot90') {
       setTorchOn(true);
     } else if (
-      seriesState.phase === 'series_offer' ||
-      seriesState.phase === 'series_tilt_left' ||
-      seriesState.phase === 'series_tilt_right' ||
-      seriesState.phase === 'series_torch_confirm'
+      !userManualTorchRef.current &&
+      (seriesState.phase === 'series_offer' ||
+        seriesState.phase === 'series_tilt_left' ||
+        seriesState.phase === 'series_tilt_right' ||
+        seriesState.phase === 'series_torch_confirm')
     ) {
       setTorchOn(false);
     }
   }, [seriesState.phase]);
+
+  const handleToggleTorch = useCallback(() => {
+    setTorchOn((prev) => {
+      const next = !prev;
+      userManualTorchRef.current = next;
+      savePreferredTorchState(next);
+      return next;
+    });
+  }, []);
 
   // Always switch off torch if the page is hidden / backgrounded
   useEffect(() => {
@@ -331,7 +426,8 @@ export function CameraAssistantView({
       if (seriesEmittedRef.current) return;
       if (finalState.shots.length === 0) return;
       seriesEmittedRef.current = true;
-      setTorchOn(false);
+      // Restore user's persistent torch preference (turn off auto-LED after series_torch_rot90 unless user kept Licht on)
+      setTorchOn(userManualTorchRef.current);
 
       if (finalState.previousAutoZoomEnabled !== null) {
         autoZoomEnabledRef.current = finalState.previousAutoZoomEnabled;
@@ -374,8 +470,8 @@ export function CameraAssistantView({
     const next = !seniorModeRef.current;
     seniorModeRef.current = next;
     setSeniorMode(next);
-    if (next) {
-      // Turn off frontal LED flash in Senior mode to prevent specular glare on smooth dry skin
+    if (next && !userManualTorchRef.current) {
+      // Keep frontal LED flash off in Senior mode unless the user explicitly enabled Licht
       setTorchOn(false);
     }
     userEvOffsetRef.current = null;
@@ -478,46 +574,51 @@ export function CameraAssistantView({
           const cropH = Math.round(vh / digitalZoom);
           const sx = Math.round((vw - cropW) / 2);
           const sy = Math.round((vh - cropH) / 2);
+          const activeTrack = streamRef.current?.getVideoTracks()?.[0];
 
-          if (seniorModeRef.current) {
-            // Multi-frame burst stacking (5 rapid frames aligned & glare-masked) to cut sensor noise
-            setFreezeMessage('Mehrfach-Aufnahme (Rauschfilter)…');
-            const stackMaxEdge = 960;
-            const stackScale = Math.min(1, stackMaxEdge / Math.max(cropW, cropH));
-            const sw = Math.max(120, Math.round(cropW * stackScale));
-            const sh = Math.max(120, Math.round(cropH * stackScale));
-            const burstCanvas = document.createElement('canvas');
-            burstCanvas.width = sw;
-            burstCanvas.height = sh;
-            const bctx = burstCanvas.getContext('2d', { willReadFrequently: true })!;
-            const burstFrames: Uint8ClampedArray[] = [];
-            const BURST_COUNT = 5;
-            for (let i = 0; i < BURST_COUNT; i++) {
-              bctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, sw, sh);
-              burstFrames.push(new Uint8ClampedArray(bctx.getImageData(0, 0, sw, sh).data));
-              if (i < BURST_COUNT - 1) {
-                await new Promise((r) => setTimeout(r, 45));
-              }
-            }
-            const stacked = stackAlignedFrames(burstFrames, sw, sh, { maxShiftPx: 8 });
-            const stackedImg = bctx.createImageData(sw, sh);
-            stackedImg.data.set(stacked.rgba);
-            bctx.putImageData(stackedImg, 0, 0);
-            snapshotCanvas = burstCanvas;
-            originalDataUrl = burstCanvas.toDataURL('image/jpeg', 0.95);
-            width = sw;
-            height = sh;
-            stackedFramesCount = stacked.usedFrames;
+          // 1. Prefer genuine high-resolution single still via ImageCapture.takePhoto() (no burst ghosting, no 960px downscale)
+          const highResStill = await captureHighResStillViaImageCapture(activeTrack, digitalZoom);
+          if (highResStill) {
+            snapshotCanvas = highResStill.canvas;
+            originalDataUrl = highResStill.canvas.toDataURL('image/jpeg', 0.95);
+            width = highResStill.width;
+            height = highResStill.height;
+            stackedFramesCount = 1;
           } else {
+            // 2. Crisp full-stream-resolution single frame (in steady non-series Senior mode, pick the sharpest of 2 rapid frames without blending)
+            const curPhase = seriesStateRef.current.phase;
+            const inGuidedTiltOrRot =
+              curPhase === 'series_tilt_left' ||
+              curPhase === 'series_tilt_right' ||
+              curPhase === 'series_torch_rot90';
+
             const fullCanvas = document.createElement('canvas');
             fullCanvas.width = cropW;
             fullCanvas.height = cropH;
-            const fctx = fullCanvas.getContext('2d')!;
-            fctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+            const fctx = fullCanvas.getContext('2d', { willReadFrequently: true })!;
+
+            if (seniorModeRef.current && !inGuidedTiltOrRot && steadyOkRef.current) {
+              const candidates: Uint8ClampedArray[] = [];
+              for (let i = 0; i < 2; i++) {
+                fctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+                candidates.push(new Uint8ClampedArray(fctx.getImageData(0, 0, cropW, cropH).data));
+                if (i === 0) {
+                  await new Promise((r) => setTimeout(r, 28));
+                }
+              }
+              const sharpest = pickSharpestSingleFrame(candidates, cropW, cropH);
+              const outImg = fctx.createImageData(cropW, cropH);
+              outImg.data.set(sharpest.rgba);
+              fctx.putImageData(outImg, 0, 0);
+            } else {
+              fctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+            }
+
             snapshotCanvas = fullCanvas;
-            originalDataUrl = fullCanvas.toDataURL('image/jpeg', 0.94);
+            originalDataUrl = fullCanvas.toDataURL('image/jpeg', 0.95);
             width = cropW;
             height = cropH;
+            stackedFramesCount = 1;
           }
         } else if (simCamRef.current) {
           const snap = simCamRef.current.captureFullResolution(
@@ -528,9 +629,7 @@ export function CameraAssistantView({
           originalDataUrl = snap.dataUrl;
           width = snap.width;
           height = snap.height;
-          if (seniorModeRef.current) {
-            stackedFramesCount = 5;
-          }
+          stackedFramesCount = 1;
         }
 
         if (!originalDataUrl) {
@@ -1859,7 +1958,9 @@ export function CameraAssistantView({
     });
     autoZoomEnabledRef.current = false;
     setAutoZoomEnabled(false);
-    setTorchOn(false);
+    if (!userManualTorchRef.current) {
+      setTorchOn(false);
+    }
   };
 
   const handleDeclineSeriesOffer = () => {
@@ -2088,6 +2189,92 @@ export function CameraAssistantView({
             strokeOpacity="0.95"
             style={{ transition: 'stroke 100ms ease' }}
           />
+          {/* In-frame Gyroscope Visual Arc directly hugging the fingertip oval cutout */}
+          {inActiveSeriesStep && activeSeriesRole && (() => {
+            const arcRx = ovalRx + 18;
+            const arcRy = ovalRy + 18;
+            const isLeft = activeSeriesRole === 'tilt_left';
+            const isRight = activeSeriesRole === 'tilt_right';
+            const isRot = activeSeriesRole === 'torch_rot90';
+            // Elliptical arc helper (angle 0° = right, 90° = bottom, 180° = left, -90° = top)
+            const pt = (deg: number) => {
+              const rad = (deg * Math.PI) / 180;
+              return {
+                x: ovalCx + Math.cos(rad) * arcRx,
+                y: ovalCy + Math.sin(rad) * arcRy,
+              };
+            };
+            const trackStart = isLeft ? 142 : isRight ? -38 : -115;
+            const trackEnd = isLeft ? 218 : isRight ? 38 : -10;
+            const targetStart = isLeft ? 168 : isRight ? -12 : -72;
+            const targetEnd = isLeft ? 192 : isRight ? 12 : -48;
+            const p0 = pt(trackStart);
+            const p1 = pt(trackEnd);
+            const t0 = pt(targetStart);
+            const t1 = pt(targetEnd);
+            const bubbleOffset = currentAngleEval?.bubbleOffset ?? 0;
+            const midAngle = (trackStart + trackEnd) / 2;
+            const halfSpan = (trackEnd - trackStart) * 0.44;
+            const dotAngle = midAngle + Math.max(-1, Math.min(1, bubbleOffset)) * halfSpan;
+            const dotPt = pt(dotAngle);
+            const inTarget = Boolean(currentAngleEval?.inTarget);
+
+            return (
+              <g data-testid="camera-oval-gyro-arc">
+                {/* Soft dark backing rail for instant legibility over any room lighting */}
+                <path
+                  d={`M ${p0.x} ${p0.y} A ${arcRx} ${arcRy} 0 0 1 ${p1.x} ${p1.y}`}
+                  fill="none"
+                  stroke="rgba(0, 0, 0, 0.55)"
+                  strokeWidth="12"
+                  strokeLinecap="round"
+                />
+                {/* Outer guide track */}
+                <path
+                  d={`M ${p0.x} ${p0.y} A ${arcRx} ${arcRy} 0 0 1 ${p1.x} ${p1.y}`}
+                  fill="none"
+                  stroke="rgba(255, 255, 255, 0.28)"
+                  strokeWidth="6"
+                  strokeLinecap="round"
+                />
+                {/* Highlighted green target corridor */}
+                <path
+                  d={`M ${t0.x} ${t0.y} A ${arcRx} ${arcRy} 0 0 1 ${t1.x} ${t1.y}`}
+                  fill="none"
+                  stroke={inTarget ? '#22C55E' : '#4ADE80'}
+                  strokeWidth={inTarget ? '9' : '7'}
+                  strokeLinecap="round"
+                />
+                {/* Live gyroscope indicator dot riding directly on the oval rim */}
+                {seriesState.sensorMode === 'gyro' && currentAngleEval && (
+                  <g>
+                    <circle
+                      cx={dotPt.x}
+                      cy={dotPt.y}
+                      r={inTarget ? 10 : 8.5}
+                      fill={inTarget ? '#22C55E' : '#F59E0B'}
+                      stroke="#FFFFFF"
+                      strokeWidth="2.5"
+                    />
+                  </g>
+                )}
+                {/* Prominent directional arrowhead along the cutout edge when still outside target */}
+                {!inTarget && (
+                  <text
+                    x={isLeft ? ovalCx - ovalRx - 34 : isRight ? ovalCx + ovalRx + 34 : ovalCx}
+                    y={isRot ? ovalCy - ovalRy - 32 : ovalCy + 7}
+                    textAnchor="middle"
+                    fill="#FBBF24"
+                    fontSize={isRot ? '22' : '26'}
+                    fontWeight="800"
+                  >
+                    {isLeft ? '◀' : isRight ? '▶' : '↻'}
+                  </text>
+                )}
+              </g>
+            );
+          })()}
+
           {/* Smooth circular auto-capture progress ring when stable green */}
           {ringState === 'green' &&
             autoTriggerEnabled &&
@@ -2107,6 +2294,72 @@ export function CameraAssistantView({
               />
             )}
         </svg>
+
+        {/* Direct-vision Gyroscope HUD anchored directly below the fingertip oval cutout */}
+        {inActiveSeriesStep && activeSeriesRole && (
+          <div
+            data-testid="camera-series-angle-guide"
+            style={{
+              left: `${ovalCx}px`,
+              top: `${Math.min(viewport.h - 205, ovalCy + ovalRy + 14)}px`,
+              transform: 'translateX(-50%)',
+            }}
+            className="pointer-events-none absolute z-[25] flex flex-col items-center gap-1"
+          >
+            <div
+              className={`inline-flex items-center gap-2 rounded-2xl border px-3.5 py-1.5 text-xs font-bold shadow-lg backdrop-blur-md transition-colors ${
+                currentAngleEval?.inTarget
+                  ? 'border-[#4ADE80] bg-[#14532D]/95 text-[#ECFDF5]'
+                  : 'border-[#FBBF24]/75 bg-[#1B1710]/92 text-white'
+              }`}
+            >
+              <span className="text-sm leading-none" aria-hidden="true">
+                {currentAngleEval?.inTarget
+                  ? '✓'
+                  : activeSeriesRole === 'tilt_left'
+                    ? '◀'
+                    : activeSeriesRole === 'tilt_right'
+                      ? '▶'
+                      : '↻'}
+              </span>
+              <span className="whitespace-nowrap">
+                {seriesState.sensorMode === 'gyro' && currentAngleEval
+                  ? currentAngleEval.inTarget
+                    ? 'Winkel passt – kurz ruhig halten'
+                    : activeSeriesRole === 'tilt_left'
+                      ? 'Leicht nach links kippen'
+                      : activeSeriesRole === 'tilt_right'
+                        ? 'Leicht nach rechts kippen'
+                        : 'Handy 90° quer drehen'
+                  : activeSeriesRole === 'tilt_left'
+                    ? 'Links kippen (~12°) & tippen'
+                    : activeSeriesRole === 'tilt_right'
+                      ? 'Rechts kippen (~12°) & tippen'
+                      : '90° quer drehen & tippen'}
+              </span>
+              {seriesState.sensorMode === 'gyro' && currentAngleEval && (
+                <span
+                  className={`rounded-lg px-1.5 py-0.5 text-[11px] font-extrabold tabular-nums ${
+                    currentAngleEval.inTarget
+                      ? 'bg-[#22C55E] text-[#052E16]'
+                      : 'bg-white/15 text-[#FDE68A]'
+                  }`}
+                >
+                  {currentAngleEval.dominantDeltaDeg > 0 ? '+' : ''}
+                  {Math.round(currentAngleEval.dominantDeltaDeg)}°
+                </span>
+              )}
+            </div>
+            {seriesState.sensorMode !== 'gyro' && (
+              <span
+                data-testid="camera-manual-visual-note"
+                className="rounded-full bg-black/70 px-2.5 py-0.5 text-[10px] font-medium text-white/85 backdrop-blur-sm"
+              >
+                Ohne Winkelsensor · nach Pfeil ausrichten
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* White shutter flash */}
@@ -2175,62 +2428,26 @@ export function CameraAssistantView({
           </div>
         )}
 
-        <div
-          role="status"
-          aria-live="polite"
-          data-testid="camera-guidance"
-          className={`rounded-full border px-3 py-1 text-center text-xs font-semibold shadow-sm backdrop-blur-md transition-colors ${
-            freezeStatus === 'verifying'
-              ? 'border-white/50 bg-[#1F2421]/92 text-white'
-              : freezeStatus === 'accepted'
-                ? 'border-[#4ADE80]/70 bg-[#155E34]/95 text-white'
-                : freezeStatus === 'refocusing'
-                  ? 'border-[#FBBF24]/70 bg-[#784A0A]/95 text-white'
-                  : guidanceBgClass
-          }`}
-        >
-          {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
-        </div>
-
-        {/* Spirit-level tilt / 90° indicator during active guided series */}
-        {inActiveSeriesStep && (
+        {(!inActiveSeriesStep || freezeStatus !== 'live') && (
           <div
-            data-testid="camera-series-angle-guide"
-            className="flex w-full max-w-xs flex-col items-center gap-1 rounded-2xl border border-white/15 bg-black/60 px-3 py-1.5 backdrop-blur-md"
+            role="status"
+            aria-live="polite"
+            data-testid="camera-guidance"
+            className={`rounded-full border px-3 py-1 text-center text-xs font-semibold shadow-sm backdrop-blur-md transition-colors ${
+              freezeStatus === 'verifying'
+                ? 'border-white/50 bg-[#1F2421]/92 text-white'
+                : freezeStatus === 'accepted'
+                  ? 'border-[#4ADE80]/70 bg-[#155E34]/95 text-white'
+                  : freezeStatus === 'refocusing'
+                    ? 'border-[#FBBF24]/70 bg-[#784A0A]/95 text-white'
+                    : guidanceBgClass
+            }`}
           >
-            {seriesState.sensorMode === 'gyro' && currentAngleEval ? (
-              <>
-                <div className="relative h-2.5 w-full rounded-full bg-white/15">
-                  <div className="absolute top-0 bottom-0 left-[40%] right-[40%] rounded-full bg-[#22C55E]/45" />
-                  <div
-                    className={`absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white shadow transition-all duration-75 ${
-                      currentAngleEval.inTarget ? 'bg-[#22C55E]' : 'bg-[#F59E0B]'
-                    }`}
-                    style={{
-                      left: `${Math.max(8, Math.min(92, 50 + currentAngleEval.bubbleOffset * 42))}%`,
-                    }}
-                  />
-                </div>
-                <div className="flex w-full items-center justify-between text-[10px] text-white/80 tabular-nums">
-                  <span>
-                    {activeSeriesRole === 'torch_rot90' ? 'Drehung (90°)' : 'Neigung (~12°)'}
-                  </span>
-                  <span className="font-semibold text-white">
-                    {currentAngleEval.dominantDeltaDeg > 0 ? '+' : ''}
-                    {Math.round(currentAngleEval.dominantDeltaDeg)}°
-                  </span>
-                </div>
-              </>
-            ) : (
-              <p
-                data-testid="camera-manual-visual-note"
-                className="text-center text-[11px] leading-snug text-white/90"
-              >
-                Winkelsensor nicht verfügbar – bitte einfach nach Anzeige kippen und tippen.
-              </p>
-            )}
+            {freezeStatus !== 'live' && freezeMessage ? freezeMessage : guidanceText}
           </div>
         )}
+
+        {/* Gyroscope angle HUD is now anchored directly at the fingertip oval cutout for direct line-of-sight guidance */}
 
         {/* Ultra-compact single-row icon bar for Lens, 3-Level Stillness, Senior, Serie & Autofocus */}
         <div
@@ -2560,11 +2777,11 @@ export function CameraAssistantView({
             <span className="whitespace-nowrap">Linien</span>
           </button>
 
-          {/* 2. Licht / Torch toggle */}
+          {/* 2. Licht / Torch toggle (persists across shots in session until user switches off) */}
           <button
             type="button"
             aria-pressed={torchOn}
-            onClick={() => setTorchOn((v) => !v)}
+            onClick={handleToggleTorch}
             className={`flex min-h-[56px] flex-col items-center justify-center gap-1 rounded-2xl px-1 text-[11px] font-medium transition-colors ${
               torchOn
                 ? 'bg-[#B08D57] text-white'

@@ -1065,6 +1065,16 @@ service cloud.firestore {
               'label',
               'quality',
               'updatedAt'
+            ]) ||
+            // Action 3: Office-side grouping of standalone angle captures into a fused series
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'captureGroupId',
+              'seriesRole',
+              'seriesIndex',
+              'isHardCaseSeries',
+              'label',
+              'selectedForProcessing',
+              'updatedAt'
             ])
           );
 

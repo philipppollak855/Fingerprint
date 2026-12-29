@@ -785,6 +785,61 @@ export function DesktopOfficeApp({
     });
   }
 
+  function handleMergeSelectedIntoSeries(photoIds: string[]) {
+    if (!selectedCase || photoIds.length < 2 || photoIds.length > 4) return;
+    const idSet = new Set(photoIds);
+    const orderedMembers = selectedCase.photos.filter((p) => idSet.has(p.id));
+    if (orderedMembers.length < 2) return;
+
+    const groupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const roleOrder: Array<'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90'> = [
+      'base',
+      'tilt_left',
+      'tilt_right',
+      'torch_rot90',
+    ];
+    const unifiedLabel = orderedMembers[0].label || 'Fingerabdruck';
+    const memberIndexById = new Map<string, number>();
+    orderedMembers.forEach((m, idx) => {
+      memberIndexById.set(m.id, idx);
+      locallyEditedPhotoIdsRef.current.add(m.id);
+    });
+
+    setPreferredPhotoId(orderedMembers[0].id);
+    updateSelectedCase((c) => ({
+      ...c,
+      status: c.status === 'neu' ? 'in_bearbeitung' : c.status,
+      photos: c.photos.map((p) => {
+        const idx = memberIndexById.get(p.id);
+        if (idx === undefined) return p;
+        const baseUpdated: FingerprintPhoto = {
+          ...p,
+          label: unifiedLabel,
+          captureGroupId: groupId,
+          seriesRole: roleOrder[idx] ?? 'tilt_right',
+          seriesIndex: idx,
+          isHardCaseSeries: true,
+          selectedForProcessing: true,
+        };
+        // Clear any stale individual single-frame outputs so StepProcess computes ONE clean fused result on lead
+        return {
+          ...baseUpdated,
+          finalPreviewDataUrl: undefined,
+          exportJpgDataUrl: undefined,
+          exportTransparentPngDataUrl: undefined,
+          exportSvgDataUrl: undefined,
+          exportInkJpgDataUrl: undefined,
+          exportCardPngDataUrl: undefined,
+          approvedForHandover: false,
+        };
+      }),
+    }));
+    setIncomingBanner(
+      `${orderedMembers.length} Winkel wurden zu 1 Serie (${unifiedLabel}) zusammengefasst und werden nun gemeinsam fusioniert.`,
+    );
+    navigateStep(2);
+  }
+
   function handleUpdatePhoto(
     photoId: string,
     updater: (photo: FingerprintPhoto) => FingerprintPhoto,
@@ -1415,6 +1470,7 @@ export function DesktopOfficeApp({
               onTogglePhotoSelection={handleTogglePhotoSelection}
               onAddPhotos={handleAddPhotos}
               onRemovePhoto={handleRemovePhoto}
+              onMergeSelectedIntoSeries={handleMergeSelectedIntoSeries}
               onProceedToProcess={() => {
                 if (selectedCase.status === 'neu') {
                   updateSelectedCase((c) => ({ ...c, status: 'in_bearbeitung' }));

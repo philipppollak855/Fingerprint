@@ -13,6 +13,7 @@ interface StepSelectProps {
   onTogglePhotoSelection: (photoId: string) => void;
   onAddPhotos: (newPhotos: FingerprintPhoto[]) => void;
   onRemovePhoto: (photoId: string) => void;
+  onMergeSelectedIntoSeries?: (photoIds: string[]) => void;
   onProceedToProcess: () => void;
 }
 
@@ -38,6 +39,7 @@ export function StepSelect({
   onTogglePhotoSelection,
   onAddPhotos,
   onRemovePhoto,
+  onMergeSelectedIntoSeries,
   onProceedToProcess,
 }: StepSelectProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -50,11 +52,30 @@ export function StepSelect({
     () => groupOfficePhotosBySeries(caseItem.photos),
     [caseItem.photos],
   );
-  const selectedUnitCount = groupedEntries.filter((entry) =>
-    entry.kind === 'series'
-      ? entry.items.some((p) => p.selectedForProcessing)
-      : entry.item.selectedForProcessing,
-  ).length;
+  const selectedEntries = useMemo(
+    () =>
+      groupedEntries.filter((entry) =>
+        entry.kind === 'series'
+          ? entry.items.some((p) => p.selectedForProcessing)
+          : entry.item.selectedForProcessing,
+      ),
+    [groupedEntries],
+  );
+  const selectedUnitCount = selectedEntries.length;
+
+  // Allow retrospective merging into 1 fused series whenever 2..4 distinct photos/units are selected
+  const mergeCandidatePhotoIds = useMemo(() => {
+    if (selectedEntries.length < 2) return [];
+    const ids: string[] = [];
+    for (const entry of selectedEntries) {
+      if (entry.kind === 'series') {
+        for (const m of entry.items) ids.push(m.id);
+      } else {
+        ids.push(entry.item.id);
+      }
+    }
+    return ids.length >= 2 && ids.length <= 4 ? ids : [];
+  }, [selectedEntries]);
 
   async function handleFiles(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
@@ -404,30 +425,46 @@ export function StepSelect({
         </div>
       )}
 
-      {/* Single prominent primary action footer */}
-      <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#E5E0D5] bg-white px-6 py-4 sm:flex-row sm:items-center">
+      {/* Primary action footer with optional retrospective multi-angle merge */}
+      <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#E5E0D5] bg-white px-6 py-4 lg:flex-row lg:items-center">
         <div>
           <p className="text-sm font-medium text-[#23221F] tabular-nums">
             {selectedUnitCount === 0
               ? 'Bitte wählen Sie mindestens eine Aufnahme aus.'
               : selectedUnitCount === 1
                 ? '1 Abdruck für die Aufbereitung ausgewählt'
-                : `${selectedUnitCount} Abdrücke für die Aufbereitung ausgewählt`}
+                : `${selectedUnitCount} Aufnahmen für die Aufbereitung ausgewählt`}
           </p>
           <p className="text-xs text-[#78746B]">
-            Im nächsten Schritt stellen Sie den Abdruck per Klick frei und prüfen die Echtheit.
+            {mergeCandidatePhotoIds.length >= 2
+              ? 'Stammen diese Winkel vom selben Finger? Rechnen Sie sie direkt zu 1 gemeinsamen Abdruck zusammen.'
+              : 'Im nächsten Schritt stellen Sie den Abdruck per Klick frei und prüfen die Echtheit.'}
           </p>
         </div>
 
-        <button
-          type="button"
-          disabled={selectedUnitCount === 0}
-          onClick={onProceedToProcess}
-          className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-[#4A6B5D] px-6 py-3 text-[15px] font-medium text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D] whitespace-nowrap"
-        >
-          <span>Weiter zur Aufbereitung</span>
-          <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
-        </button>
+        <div className="flex w-full flex-col gap-2.5 sm:w-auto sm:flex-row sm:items-center">
+          {onMergeSelectedIntoSeries && mergeCandidatePhotoIds.length >= 2 && (
+            <button
+              type="button"
+              data-testid="merge-selected-series-btn"
+              onClick={() => onMergeSelectedIntoSeries(mergeCandidatePhotoIds)}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#4A6B5D] bg-[#EDF3F0] px-4 py-3 text-sm font-semibold text-[#1F3F32] transition-colors hover:bg-[#DFEBE4] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D] whitespace-nowrap"
+            >
+              <Layers className="h-4 w-4 shrink-0 text-[#2E5947]" aria-hidden="true" />
+              <span>Ausgewählte Winkel zu 1 Abdruck zusammenrechnen</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={selectedUnitCount === 0}
+            onClick={onProceedToProcess}
+            className="inline-flex items-center justify-center gap-2.5 rounded-xl bg-[#4A6B5D] px-6 py-3 text-[15px] font-medium text-white shadow-xs transition-all hover:bg-[#3B574B] disabled:cursor-not-allowed disabled:bg-[#C6C2B8] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4A6B5D] whitespace-nowrap"
+          >
+            <span>Weiter zur Aufbereitung</span>
+            <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </section>
   );

@@ -672,7 +672,30 @@ export async function upsertPhotoToCloud(
       handleFirestoreError(error, OperationType.CREATE, photoPath);
     }
   } else {
+    const existingData = snap.data() as Record<string, unknown> | undefined;
+    const seriesFields = sanitizeSeriesCloudFields(photo);
+    const seriesChanged =
+      typeof seriesFields.captureGroupId === 'string' &&
+      (existingData?.captureGroupId !== seriesFields.captureGroupId ||
+        existingData?.seriesRole !== seriesFields.seriesRole ||
+        existingData?.seriesIndex !== seriesFields.seriesIndex);
     try {
+      if (seriesChanged) {
+        const groupingUpdate: Record<string, unknown> = {
+          captureGroupId: seriesFields.captureGroupId,
+          label: clampStr(photo.label || 'Fingerabdruck', 80),
+          selectedForProcessing: Boolean(photo.selectedForProcessing),
+          updatedAt: serverTimestamp(),
+        };
+        if (seriesFields.seriesRole) groupingUpdate.seriesRole = seriesFields.seriesRole;
+        if (typeof seriesFields.seriesIndex === 'number') {
+          groupingUpdate.seriesIndex = seriesFields.seriesIndex;
+        }
+        if (typeof seriesFields.isHardCaseSeries === 'boolean') {
+          groupingUpdate.isHardCaseSeries = seriesFields.isHardCaseSeries;
+        }
+        await updateDoc(photoRef, groupingUpdate);
+      }
       await updateDoc(photoRef, optionalUpdate);
       if (uploadedInkSource) {
         syncedAiInkByPhotoKey.set(inkCacheKey, uploadedInkSource);

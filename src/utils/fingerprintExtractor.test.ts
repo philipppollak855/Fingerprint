@@ -889,5 +889,97 @@ test('Paket 2 (c): tightly spaced fine ridges in the fingertip center are NOT fl
   );
 });
 
+test('Finger outer contour masking: bright skin on black background with ridge-free rim produces 0 black contour lines', () => {
+  const width = 280;
+  const height = 360;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const cx = width * 0.5;
+  const cy = height * 0.56;
+  const rx = width * 0.32; // ~180px wide finger
+  const ry = height * 0.42;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 4;
+      const nx = (x - cx) / rx;
+      const ny = (y - cy) / ry;
+      const r2 = nx * nx + ny * ny;
+      if (r2 > 1.0) {
+        // Dark black background outside finger
+        rgba[p] = 12;
+        rgba[p + 1] = 12;
+        rgba[p + 2] = 14;
+        rgba[p + 3] = 255;
+      } else {
+        // Authentic ridges ONLY in inner 62% core; outer 38% rim is smooth ridge-free skin
+        let ridge = 0;
+        if (r2 < 0.38) {
+          const dist = Math.hypot((x - cx) * 1.05, (y - cy) * 0.92);
+          const fade = Math.max(0, Math.min(1, (0.38 - r2) / 0.12));
+          ridge = Math.sin((dist * 2 * Math.PI) / 6.0) * 16 * fade;
+        }
+        rgba[p] = Math.max(0, Math.min(255, Math.round(192 + ridge * 0.6)));
+        rgba[p + 1] = Math.max(0, Math.min(255, Math.round(150 + ridge)));
+        rgba[p + 2] = Math.max(0, Math.min(255, Math.round(130 + ridge)));
+        rgba[p + 3] = 255;
+      }
+    }
+  }
+
+  const field = computeForensicRidgeField({
+    rgba,
+    width,
+    height,
+    explicitMask: { cx: 0.5, cy: 0.56, rx: 0.38, ry: 0.45, angleDeg: 0 },
+    suppressCreases: true,
+  });
+
+  const extracted = extractForensicRidges({
+    rgba,
+    width,
+    height,
+    fineTune: { ...DEFAULT_FINE_TUNE, contrast: 10, brightness: 0, edgeSoftness: 30 },
+    explicitMask: { cx: 0.5, cy: 0.56, rx: 0.38, ry: 0.45, angleDeg: 0 },
+  });
+
+  // Check entire finger<->background boundary band (0.78 <= r2 <= 1.25): MUST have 0 black contour pixels!
+  let boundaryDarkPixels = 0;
+  let boundaryNonZeroConf = 0;
+  let interiorDarkPixels = 0;
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const nx = (x - cx) / rx;
+      const ny = (y - cy) / ry;
+      const r2 = nx * nx + ny * ny;
+      const idx = y * width + x;
+      const a = extracted.alpha[idx];
+
+      if (r2 >= 0.78 && r2 <= 1.25) {
+        if (a > 12) boundaryDarkPixels++;
+        if (r2 >= 0.96 && field.confidence[idx] > 0) boundaryNonZeroConf++;
+      } else if (r2 < 0.25) {
+        if (a > 120) interiorDarkPixels++;
+      }
+    }
+  }
+
+  assert.equal(
+    boundaryDarkPixels,
+    0,
+    `Expected 0 black contour outline pixels along bright-skin/black-background finger edge, got ${boundaryDarkPixels}`,
+  );
+  assert.equal(
+    boundaryNonZeroConf,
+    0,
+    `Expected confidence === 0 along outer skin silhouette rim, got ${boundaryNonZeroConf} non-zero pixels`,
+  );
+  assert.ok(
+    interiorDarkPixels > 400,
+    `Expected genuine interior papillary ridges to remain intact (>400 ink pixels), got ${interiorDarkPixels}`,
+  );
+});
+
+
 
 

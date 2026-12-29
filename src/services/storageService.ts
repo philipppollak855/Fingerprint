@@ -13,6 +13,11 @@ import {
   sanitizePathSegment,
 } from '../utils/caseLogic';
 import { getPhotoSelectedTemplates } from '../utils/templateSelection';
+import {
+  getSeriesMembersForPhoto,
+  getSeriesRoleLabel,
+  groupOfficePhotosBySeries,
+} from '../utils/seriesGrouping';
 import { buildUserScopedStorageKey } from '../utils/teamLogic';
 import { buildAuthHeaders } from './authTokenStore';
 
@@ -224,6 +229,7 @@ export interface GeneratedExportFile {
   id: string;
   photoId: string;
   photoLabel: string;
+  captureGroupId?: string;
   templateId?: StyleTemplateId;
   templateTitle?: string;
   filename: string;
@@ -253,20 +259,75 @@ export function collectCaseExportFiles(
   );
   const activePhotos = targetPhotos.length > 0 ? targetPhotos : caseItem.photos.slice(0, 1);
 
-  activePhotos.forEach((photo, index) => {
-    const fingerSeg = sanitizePathSegment(photo.label || `Abdruck_${index + 1}`);
+  // Deduplicate active photos by captureGroupId so a multi-angle hard-case series ALWAYS exports
+  // strictly ONE fused result in 02_Fertig (never _Klassisch_2.jpg / _Klassisch_3.jpg),
+  // while archiving all angle originals cleanly as _Original_Winkel1.jpg, _Winkel2.jpg, ...
+  const activeGroupedEntries = groupOfficePhotosBySeries(activePhotos);
+  const emittedOriginalIds = new Set<string>();
+  const emittedGroupIds = new Set<string>();
+
+  const hasProcessedOutput = (p: FingerprintPhoto): boolean =>
+    Boolean(
+      p.exportJpgDataUrl ||
+        p.finalPreviewDataUrl ||
+        p.exportTransparentPngDataUrl ||
+        p.exportSvgDataUrl ||
+        p.aiInkPrintDataUrl ||
+        p.exportInkJpgDataUrl ||
+        p.exportCardPngDataUrl,
+    );
+
+  activeGroupedEntries.forEach((entry, index) => {
+    const firstPhoto = entry.kind === 'series' ? entry.items[0] : entry.item;
+    const seriesMembers = getSeriesMembersForPhoto(caseItem.photos, firstPhoto);
+    const isSeries = seriesMembers.length >= 2 && Boolean(firstPhoto.captureGroupId);
+    const groupId = isSeries ? firstPhoto.captureGroupId : undefined;
+
+    if (groupId) {
+      if (emittedGroupIds.has(groupId)) return;
+      emittedGroupIds.add(groupId);
+    }
+
+    // Pick the single representative photo that carries the fused processed outputs (preferring lead)
+    const photo = isSeries
+      ? (seriesMembers.find((m) => hasProcessedOutput(m)) ?? seriesMembers[0])
+      : firstPhoto;
+
+    const unitLabel = photo.label || firstPhoto.label || `Abdruck_${index + 1}`;
+    const fingerSeg = sanitizePathSegment(unitLabel);
     const chosenTemplates = getPhotoSelectedTemplates(photo);
     const hasExplicitMulti =
       Array.isArray(photo.selectedTemplates) && photo.selectedTemplates.length > 0;
 
-    originalFiles.push({
-      id: `${photo.id}::original`,
-      photoId: photo.id,
-      photoLabel: photo.label,
-      filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Original.jpg`, usedOriginalNames),
-      dataUrl: photo.originalDataUrl,
-      description: `Originalaufnahme (${photo.label})`,
-    });
+    if (isSeries) {
+      seriesMembers.forEach((member, memberIdx) => {
+        if (emittedOriginalIds.has(member.id)) return;
+        emittedOriginalIds.add(member.id);
+        const roleLabel = getSeriesRoleLabel(member.seriesRole);
+        originalFiles.push({
+          id: `${member.id}::original`,
+          photoId: member.id,
+          photoLabel: unitLabel,
+          captureGroupId: groupId,
+          filename: ensureUniqueFilename(
+            `${safeBase}_${fingerSeg}_Original_Winkel${memberIdx + 1}.jpg`,
+            usedOriginalNames,
+          ),
+          dataUrl: member.originalDataUrl,
+          description: `Originalaufnahme Winkel ${memberIdx + 1} (${roleLabel} – ${unitLabel})`,
+        });
+      });
+    } else if (!emittedOriginalIds.has(photo.id)) {
+      emittedOriginalIds.add(photo.id);
+      originalFiles.push({
+        id: `${photo.id}::original`,
+        photoId: photo.id,
+        photoLabel: unitLabel,
+        filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Original.jpg`, usedOriginalNames),
+        dataUrl: photo.originalDataUrl,
+        description: `Originalaufnahme (${unitLabel})`,
+      });
+    }
 
     const includeClassic =
       !hasExplicitMulti || chosenTemplates.includes('classic-white');
@@ -279,12 +340,15 @@ export function collectCaseExportFiles(
       allFinished.push({
         id: `${photo.id}::classic-white`,
         photoId: photo.id,
-        photoLabel: photo.label,
+        photoLabel: unitLabel,
+        captureGroupId: groupId,
         templateId: 'classic-white',
         templateTitle: 'Klassisch Reinweiß',
         filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Klassisch.jpg`, usedFinishedNames),
         dataUrl: photo.exportJpgDataUrl,
-        description: `Klassisch Reinweiß – Bilddatei (${photo.label})`,
+        description: isSeries
+          ? `Klassisch Reinweiß – Fusion aus ${seriesMembers.length} Winkeln (${unitLabel})`
+          : `Klassisch Reinweiß – Bilddatei (${unitLabel})`,
       });
     }
 
@@ -292,7 +356,8 @@ export function collectCaseExportFiles(
       allFinished.push({
         id: `${photo.id}::engraving-transparent`,
         photoId: photo.id,
-        photoLabel: photo.label,
+        photoLabel: unitLabel,
+        captureGroupId: groupId,
         templateId: 'engraving-transparent',
         templateTitle: 'Gravur & Schmuck (Transparent)',
         filename: ensureUniqueFilename(
@@ -300,7 +365,7 @@ export function collectCaseExportFiles(
           usedFinishedNames,
         ),
         dataUrl: photo.exportTransparentPngDataUrl,
-        description: `Hochauflösend freigestellt ohne Hintergrund (PNG) – ${photo.label}`,
+        description: `Hochauflösend freigestellt ohne Hintergrund (PNG) – ${unitLabel}`,
       });
     }
 
@@ -308,7 +373,8 @@ export function collectCaseExportFiles(
       allFinished.push({
         id: `${photo.id}::vector-svg`,
         photoId: photo.id,
-        photoLabel: photo.label,
+        photoLabel: unitLabel,
+        captureGroupId: groupId,
         templateId: 'engraving-transparent',
         templateTitle: 'Vektor-Grafik (SVG)',
         filename: ensureUniqueFilename(
@@ -316,7 +382,7 @@ export function collectCaseExportFiles(
           usedFinishedNames,
         ),
         dataUrl: photo.exportSvgDataUrl,
-        description: `Verlustfreie Vektor-Datei (SVG) für Lasergravur, Goldschmied & Großdruck – ${photo.label}`,
+        description: `Verlustfreie Vektor-Datei (SVG) für Lasergravur, Goldschmied & Großdruck – ${unitLabel}`,
       });
     }
 
@@ -325,7 +391,8 @@ export function collectCaseExportFiles(
       allFinished.push({
         id: `${photo.id}::ink-handprint`,
         photoId: photo.id,
-        photoLabel: photo.label,
+        photoLabel: unitLabel,
+        captureGroupId: groupId,
         templateId: 'ink-handprint',
         templateTitle: 'Tintenabdruck (Handabnahme)',
         filename: ensureUniqueFilename(
@@ -333,7 +400,7 @@ export function collectCaseExportFiles(
           usedFinishedNames,
         ),
         dataUrl: inkExportDataUrl,
-        description: `Realistischer Tintenabdruck auf neutralem Grund (${photo.label})`,
+        description: `Realistischer Tintenabdruck auf neutralem Grund (${unitLabel})`,
       });
     }
 
@@ -341,7 +408,8 @@ export function collectCaseExportFiles(
       allFinished.push({
         id: `${photo.id}::memorial-card`,
         photoId: photo.id,
-        photoLabel: photo.label,
+        photoLabel: unitLabel,
+        captureGroupId: groupId,
         templateId: 'memorial-card',
         templateTitle: 'Edle Erinnerungskarte',
         filename: ensureUniqueFilename(
@@ -349,19 +417,21 @@ export function collectCaseExportFiles(
           usedFinishedNames,
         ),
         dataUrl: photo.exportCardPngDataUrl,
-        description: `Edle Erinnerungskarte druckfertig (${photo.label})`,
+        description: `Edle Erinnerungskarte druckfertig (${unitLabel})`,
       });
     }
   });
 
   // Include all other unedited originals in 01_Original for complete archival safety
   caseItem.photos.forEach((photo, index) => {
-    if (!activePhotos.some((p) => p.id === photo.id)) {
+    if (!emittedOriginalIds.has(photo.id)) {
+      emittedOriginalIds.add(photo.id);
       const fingerSeg = sanitizePathSegment(photo.label || `Abdruck_${index + 1}`);
       originalFiles.push({
         id: `${photo.id}::original`,
         photoId: photo.id,
         photoLabel: photo.label,
+        captureGroupId: photo.captureGroupId,
         filename: ensureUniqueFilename(`${safeBase}_${fingerSeg}_Original.jpg`, usedOriginalNames),
         dataUrl: photo.originalDataUrl,
         description: `Weitere Originalaufnahme (${photo.label})`,
@@ -389,9 +459,18 @@ export function selectExportFilesForHandover(
   const { finishedFiles, originalFiles } = collectCaseExportFiles(caseItem, selectedFileIds);
   if (!includeOriginals) return finishedFiles;
   const activePhotoIds = new Set(finishedFiles.map((f) => f.photoId));
+  const activeGroupIds = new Set(
+    finishedFiles
+      .map((f) => f.captureGroupId)
+      .filter((gid): gid is string => Boolean(gid)),
+  );
   const matchingOriginals =
     activePhotoIds.size > 0
-      ? originalFiles.filter((orig) => activePhotoIds.has(orig.photoId))
+      ? originalFiles.filter(
+          (orig) =>
+            activePhotoIds.has(orig.photoId) ||
+            Boolean(orig.captureGroupId && activeGroupIds.has(orig.captureGroupId)),
+        )
       : originalFiles;
   return [...finishedFiles, ...matchingOriginals];
 }

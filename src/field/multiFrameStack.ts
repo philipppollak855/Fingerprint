@@ -186,10 +186,14 @@ export interface MultiFrameStackResult {
 }
 
 export interface MultiFrameStackOptions {
-  /** Maximum hand-tremor translation search radius in pixels (default 10) */
+  /** Maximum allowed pixel shift before a frame is strictly rejected (default 3 px) */
   maxShiftPx?: number;
+  /** Strict absolute per-pixel MAD ceiling on 0..255 Green inside finger ROI (default 4.0) */
+  maxResidualMad?: number;
   /** Specular highlight threshold (default 248; checked via channel-aware white/Green saturation) */
   highlightThreshold?: number;
+  /** Reject stacked output and fall back to unmodified reference if sharpness drops below this ratio (default 0.96) */
+  minSharpnessRetention?: number;
 }
 
 /**
@@ -238,6 +242,74 @@ function scoreReferenceFrame(
   const clipRatio = clipped / total;
   // Strong sharpness preference while heavily penalizing large specular washouts
   return normalizedGrad * Math.max(0.08, 1 - clipRatio * 2.4);
+}
+
+/**
+ * Measures papillary ridge-scale sharpness (~5-7px period) using 2x2-averaged patches
+ * so genuine ISO pixel noise reduction during stacking is not mistaken for ridge blur,
+ * while misaligned ridge phase-cancellation immediately drops the score.
+ */
+function scoreRidgeScaleSharpness(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  threshold = 248,
+): number {
+  const x0 = Math.max(3, Math.floor(width * 0.25));
+  const x1 = Math.min(width - 4, Math.ceil(width * 0.75));
+  const y0 = Math.max(3, Math.floor(height * 0.25));
+  const y1 = Math.min(height - 4, Math.ceil(height * 0.75));
+
+  const patchG = (px: number, py: number): number => {
+    const p00 = (py * width + px) * 4 + 1;
+    const p10 = p00 + 4;
+    const p01 = p00 + width * 4;
+    const p11 = p01 + 4;
+    return (rgba[p00] + rgba[p10] + rgba[p01] + rgba[p11]) * 0.25;
+  };
+
+  let gradSum = 0;
+  let greenSum = 0;
+  let count = 0;
+  for (let y = y0; y < y1; y += 2) {
+    for (let x = x0; x < x1; x += 2) {
+      const p = (y * width + x) * 4;
+      if (isSpecularGlarePixel(rgba[p], rgba[p + 1], rgba[p + 2], threshold)) continue;
+      const gx = patchG(x + 2, y) - patchG(x - 2, y);
+      const gy = patchG(x, y + 2) - patchG(x, y - 2);
+      gradSum += Math.abs(gx) + Math.abs(gy);
+      greenSum += patchG(x, y);
+      count++;
+    }
+  }
+  if (count === 0) return 0;
+  return (gradSum / count) / Math.max(24, greenSum / count);
+}
+
+/**
+ * Selects the single sharpest, cleanest frame from a short capture burst without any blending.
+ */
+export function pickSharpestSingleFrame(
+  frames: Uint8ClampedArray[],
+  width: number,
+  height: number,
+  highlightThreshold = 248,
+): { rgba: Uint8ClampedArray; referenceIndex: number } {
+  const expectedLen = width * height * 4;
+  const validFrames = frames.filter((f) => f && f.length >= expectedLen);
+  if (validFrames.length === 0) {
+    return { rgba: new Uint8ClampedArray(expectedLen), referenceIndex: 0 };
+  }
+  let bestIdx = 0;
+  let bestScore = -1;
+  for (let i = 0; i < validFrames.length; i++) {
+    const score = scoreReferenceFrame(validFrames[i], width, height, highlightThreshold);
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return { rgba: new Uint8ClampedArray(validFrames[bestIdx]), referenceIndex: bestIdx };
 }
 
 /**
@@ -355,25 +427,26 @@ function computeBurstConsensusWeights(
  * Estimates integer translation (dx, dy) aligning `moving` onto `ref` using
  * coarse-to-fine SAD on the Green channel inside the central fingertip crop,
  * plus per-frame ROI gain compensation so small AE shifts don't bias alignment.
- * A positive shift (dx, dy) means `moving[y + dy, x + dx] ≈ ref[y, x]`.
+ * Searches up to `searchRadius` so large shifts (e.g. 8px) are accurately detected
+ * and rejected instead of clamped to a smaller search bound.
  */
 function estimateTranslationShift(
   ref: Uint8ClampedArray,
   moving: Uint8ClampedArray,
   width: number,
   height: number,
-  maxShift: number,
+  searchRadius: number,
   highlightThreshold: number,
   gain: number,
 ): { dx: number; dy: number; residualSad: number } {
-  const margin = maxShift + 2;
+  const margin = searchRadius + 2;
   const roiX0 = Math.max(margin, Math.floor(width * 0.22));
   const roiX1 = Math.min(width - margin, Math.ceil(width * 0.78));
   const roiY0 = Math.max(margin, Math.floor(height * 0.22));
   const roiY1 = Math.min(height - margin, Math.ceil(height * 0.78));
 
   if (roiX1 <= roiX0 + 8 || roiY1 <= roiY0 + 8) {
-    return { dx: 0, dy: 0, residualSad: 0 };
+    return { dx: 0, dy: 0, residualSad: 999 };
   }
 
   const evalSad = (dx: number, dy: number, step: number): number => {
@@ -402,9 +475,9 @@ function estimateTranslationShift(
   let bestDy = 0;
   let bestScore = evalSad(0, 0, 2);
 
-  const coarseStep = maxShift >= 4 ? 2 : 1;
-  for (let dy = -maxShift; dy <= maxShift; dy += coarseStep) {
-    for (let dx = -maxShift; dx <= maxShift; dx += coarseStep) {
+  const coarseStep = searchRadius >= 4 ? 2 : 1;
+  for (let dy = -searchRadius; dy <= searchRadius; dy += coarseStep) {
+    for (let dx = -searchRadius; dx <= searchRadius; dx += coarseStep) {
       if (dx === 0 && dy === 0) continue;
       const score = evalSad(dx, dy, 2);
       if (score < bestScore) {
@@ -415,10 +488,10 @@ function estimateTranslationShift(
     }
   }
 
-  const fineStartX = Math.max(-maxShift, bestDx - 2);
-  const fineEndX = Math.min(maxShift, bestDx + 2);
-  const fineStartY = Math.max(-maxShift, bestDy - 2);
-  const fineEndY = Math.min(maxShift, bestDy + 2);
+  const fineStartX = Math.max(-searchRadius, bestDx - 2);
+  const fineEndX = Math.min(searchRadius, bestDx + 2);
+  const fineStartY = Math.max(-searchRadius, bestDy - 2);
+  const fineEndY = Math.min(searchRadius, bestDy + 2);
   bestScore = evalSad(bestDx, bestDy, 1);
 
   for (let dy = fineStartY; dy <= fineEndY; dy++) {
@@ -514,9 +587,12 @@ function buildFeatheredCleanWeightMap(
 }
 
 /**
- * Aligns a burst of rapid camera frames, equalizes inter-frame exposure drift,
- * rejects shaken/rotated outlier frames via residual SAD, feathers specular glare masks,
- * and averages the aligned samples to suppress ISO sensor noise and rescue faint ridges.
+ * Strictly gated multi-frame burst alignment and highlight-masked averaging.
+ * - Rejects ANY frame with shift > `maxShiftPx` (default 3 px) or residual Green MAD > `maxResidualMad` (default 4.0).
+ * - Guarantees zero border seams by restricting averaging to the shared valid overlap rectangle
+ *   and anchoring exposure gain strictly to the sharpest reference frame.
+ * - Never degrades sharpness: if stacking lowers sharpness relative to the sharpest single frame,
+ *   returns the exact unmodified reference frame.
  */
 export function stackAlignedFrames(
   frames: Uint8ClampedArray[],
@@ -551,11 +627,18 @@ export function stackAlignedFrames(
     };
   }
 
-  const maxShiftPx = Math.max(
+  const maxAllowedShiftPx = Math.max(
     0,
-    Math.min(Math.floor(Math.min(width, height) * 0.12), options?.maxShiftPx ?? 10),
+    Math.min(Math.floor(Math.min(width, height) * 0.08), options?.maxShiftPx ?? 3),
   );
+  // Search slightly wider than maxAllowedShiftPx so 4..10px shifts are detected & rejected rather than clamped
+  const searchRadius = Math.max(
+    maxAllowedShiftPx,
+    Math.min(Math.floor(Math.min(width, height) * 0.12), Math.max(10, maxAllowedShiftPx + 4)),
+  );
+  const maxResidualMad = options?.maxResidualMad ?? 4.0;
   const highlightThreshold = options?.highlightThreshold ?? 248;
+  const minSharpnessRetention = options?.minSharpnessRetention ?? 0.96;
 
   // Choose the sharpest, cleanest frame within the agreeing majority of the burst
   const consensusWeights = computeBurstConsensusWeights(
@@ -577,12 +660,14 @@ export function stackAlignedFrames(
   }
 
   const ref = validFrames[referenceIndex];
+  const refSharpness = scoreRidgeScaleSharpness(ref, width, height, highlightThreshold);
   const frameMeanGs = validFrames.map((frame) =>
     Math.max(20, computeRoiMeanGreen(frame, width, height, highlightThreshold)),
   );
   const refMeanG = frameMeanGs[referenceIndex];
-  const alignGains = validFrames.map((_, idx) =>
-    idx === referenceIndex ? 1 : Math.max(0.78, Math.min(1.28, refMeanG / frameMeanGs[idx])),
+  // Anchor gain strictly to the reference frame so reference border pixels match interior seamlessly
+  const frameGains = validFrames.map((_, idx) =>
+    idx === referenceIndex ? 1 : Math.max(0.84, Math.min(1.2, refMeanG / frameMeanGs[idx])),
   );
 
   const alignmentResults = validFrames.map((frame, idx) =>
@@ -593,38 +678,63 @@ export function stackAlignedFrames(
           frame,
           width,
           height,
-          maxShiftPx,
+          searchRadius,
           highlightThreshold,
-          alignGains[idx],
+          frameGains[idx],
         ),
   );
 
   const shifts: FrameShift[] = alignmentResults.map((r) => ({ dx: r.dx, dy: r.dy }));
   const residualSads: number[] = alignmentResults.map((r) => Math.round(r.residualSad * 100) / 100);
 
-  // Reject shaken / rotated / blurred outlier frames whose residual SAD greatly exceeds burst median
-  const nonRefSads = residualSads
-    .filter((_, idx) => idx !== referenceIndex)
-    .slice()
-    .sort((a, b) => a - b);
-  const medianSad =
-    nonRefSads.length > 0 ? nonRefSads[Math.floor(nonRefSads.length / 2)] : 0;
-  const outlierLimit = Math.max(16, medianSad * 1.65);
-
+  // Strict absolute gates: reject ANY frame exceeding shift ceiling OR absolute residual MAD ceiling
   const acceptedIndices: number[] = [];
   for (let i = 0; i < validFrames.length; i++) {
-    if (i === referenceIndex || residualSads[i] <= outlierLimit) {
+    if (i === referenceIndex) {
+      acceptedIndices.push(i);
+      continue;
+    }
+    const withinShift =
+      Math.abs(shifts[i].dx) <= maxAllowedShiftPx &&
+      Math.abs(shifts[i].dy) <= maxAllowedShiftPx;
+    const withinMad = residualSads[i] <= maxResidualMad;
+    if (withinShift && withinMad) {
       acceptedIndices.push(i);
     }
   }
   const rejectedFrames = validFrames.length - acceptedIndices.length;
 
+  // Fast path: if no secondary frame passed the strict alignment & MAD gate, return unmodified reference
+  if (acceptedIndices.length <= 1) {
+    return {
+      rgba: new Uint8ClampedArray(ref),
+      usedFrames: 1,
+      rejectedFrames,
+      referenceIndex,
+      shifts,
+      residualSads,
+      glareMaskedPixels: 0,
+    };
+  }
+
   // Equalize final output brightness toward the median ROI exposure of accepted frames
   const acceptedMeans = acceptedIndices.map((idx) => frameMeanGs[idx]).sort((a, b) => a - b);
   const targetMeanG = acceptedMeans[Math.floor(acceptedMeans.length / 2)] ?? refMeanG;
-  const frameGains = validFrames.map((_, idx) =>
-    Math.max(0.78, Math.min(1.28, targetMeanG / frameMeanGs[idx])),
+  const outputGains = validFrames.map((_, idx) =>
+    Math.max(0.84, Math.min(1.2, targetMeanG / frameMeanGs[idx])),
   );
+
+  // Compute shared valid overlap rectangle across ALL accepted frames to prevent any border drop-off seam
+  let validX0 = 0;
+  let validX1 = width;
+  let validY0 = 0;
+  let validY1 = height;
+  for (const idx of acceptedIndices) {
+    validX0 = Math.max(validX0, -shifts[idx].dx);
+    validX1 = Math.min(validX1, width - shifts[idx].dx);
+    validY0 = Math.max(validY0, -shifts[idx].dy);
+    validY1 = Math.min(validY1, height - shifts[idx].dy);
+  }
 
   // Precompute feathered glare weight maps for accepted frames
   const weightMaps = new Map<number, Float32Array>();
@@ -635,12 +745,20 @@ export function stackAlignedFrames(
     );
   }
 
+  // Initialize output with exposure-matched reference frame so any <=3px border strip matches the interior seamlessly
   const out = new Uint8ClampedArray(expectedLen);
+  const refOutGain = outputGains[referenceIndex];
+  for (let i = 0; i < expectedLen; i += 4) {
+    out[i] = Math.min(255, Math.round(ref[i] * refOutGain));
+    out[i + 1] = Math.min(255, Math.round(ref[i + 1] * refOutGain));
+    out[i + 2] = Math.min(255, Math.round(ref[i + 2] * refOutGain));
+    out[i + 3] = 255;
+  }
   let glareMaskedPixels = 0;
 
-  for (let y = 0; y < height; y++) {
+  for (let y = validY0; y < validY1; y++) {
     const rowOffset = y * width;
-    for (let x = 0; x < width; x++) {
+    for (let x = validX0; x < validX1; x++) {
       let rSum = 0;
       let gSum = 0;
       let bSum = 0;
@@ -657,12 +775,10 @@ export function stackAlignedFrames(
         const f = acceptedIndices[k];
         const sx = x + shifts[f].dx;
         const sy = y + shifts[f].dy;
-        if (sx < 0 || sx >= width || sy < 0 || sy >= height) continue;
-
         const sIdx = sy * width + sx;
         const sp = sIdx * 4;
         const frame = validFrames[f];
-        const gain = frameGains[f];
+        const gain = outputGains[f];
         const r = Math.max(0, Math.min(255, frame[sp] * gain));
         const g = Math.max(0, Math.min(255, frame[sp + 1] * gain));
         const b = Math.max(0, Math.min(255, frame[sp + 2] * gain));
@@ -699,6 +815,20 @@ export function stackAlignedFrames(
       }
       out[dp + 3] = 255;
     }
+  }
+
+  // No-degradation sharpness guard: never return a stacked frame with softer papillary ridges than the best single frame
+  const stackedSharpness = scoreRidgeScaleSharpness(out, width, height, highlightThreshold);
+  if (refSharpness > 0 && stackedSharpness < refSharpness * minSharpnessRetention) {
+    return {
+      rgba: new Uint8ClampedArray(ref),
+      usedFrames: 1,
+      rejectedFrames: validFrames.length - 1,
+      referenceIndex,
+      shifts,
+      residualSads,
+      glareMaskedPixels: 0,
+    };
   }
 
   return {

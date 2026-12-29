@@ -530,6 +530,217 @@ function computeSkinLikelihood(r: number, g: number, b: number): number {
 }
 
 /**
+ * Exact O(N) separable morphological box erosion on a binary mask (0 or 1).
+ * Clamps out-of-frame borders to the edge pixel value so a finger extending off
+ * the bottom edge of the frame is NOT eroded at the image border — only true
+ * transitions to 0 (background) inside the image erode inward.
+ */
+function erodeBinaryMask(
+  mask: Uint8Array,
+  width: number,
+  height: number,
+  radius: number,
+): Uint8Array {
+  const r = Math.max(0, Math.floor(radius));
+  if (r <= 0) return new Uint8Array(mask);
+
+  const total = width * height;
+  const horiz = new Uint8Array(total);
+  const out = new Uint8Array(total);
+
+  // Horizontal pass: pixel survives iff all samples in [x-r, x+r] are 1
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let zeros = 0;
+    for (let dx = -r; dx <= r; dx++) {
+      const sx = dx < 0 ? 0 : dx >= width ? width - 1 : dx;
+      if (mask[row + sx] === 0) zeros++;
+    }
+    horiz[row] = zeros === 0 ? 1 : 0;
+    for (let x = 1; x < width; x++) {
+      const remX = x - r - 1 < 0 ? 0 : x - r - 1;
+      const addX = x + r >= width ? width - 1 : x + r;
+      if (mask[row + remX] === 0) zeros--;
+      if (mask[row + addX] === 0) zeros++;
+      horiz[row + x] = zeros === 0 ? 1 : 0;
+    }
+  }
+
+  // Vertical pass: pixel survives iff all samples in [y-r, y+r] are 1
+  for (let x = 0; x < width; x++) {
+    let zeros = 0;
+    for (let dy = -r; dy <= r; dy++) {
+      const sy = dy < 0 ? 0 : dy >= height ? height - 1 : dy;
+      if (horiz[sy * width + x] === 0) zeros++;
+    }
+    out[x] = zeros === 0 ? 1 : 0;
+    for (let y = 1; y < height; y++) {
+      const remY = y - r - 1 < 0 ? 0 : y - r - 1;
+      const addY = y + r >= height ? height - 1 : y + r;
+      if (horiz[remY * width + x] === 0) zeros--;
+      if (horiz[addY * width + x] === 0) zeros++;
+      out[y * width + x] = zeros === 0 ? 1 : 0;
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Detects real skin-on-background finger photos and computes:
+ * - `fingerInterior`: 1 inside the finger (including any internal creases/glare), 0 on exterior background
+ * - `erodedInterior`: `fingerInterior` morphologically eroded inward by ~3.5% of finger width so the
+ *   curved finger silhouette rim never produces false high-pass/Gabor black contour outlines
+ * - `erodedSoftWeight`: smooth interior feathering strictly 0 everywhere `erodedInterior === 0`
+ *
+ * Returns `null` for ink-on-paper images, grayscale synthetic tests, or full-frame skin crops
+ * without a distinct exterior background.
+ */
+function computeErodedFingerContourMask(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): {
+  fingerInterior: Uint8Array;
+  erodedInterior: Uint8Array;
+  erodedSoftWeight: Float32Array;
+  erodeRadiusPx: number;
+} | null {
+  const total = width * height;
+  const rawSkin = new Float32Array(total);
+  let warmSkinCount = 0;
+
+  for (let i = 0; i < total; i++) {
+    const p = i * 4;
+    const s = computeSkinLikelihood(rgba[p], rgba[p + 1], rgba[p + 2]);
+    rawSkin[i] = s;
+    if (s >= 0.72) {
+      warmSkinCount++;
+    }
+  }
+
+  const warmSkinFrac = warmSkinCount / Math.max(1, total);
+  if (warmSkinFrac < 0.06) {
+    // Not a warm human skin photograph (e.g. ink-on-paper or neutral grayscale synthetic test)
+    return null;
+  }
+
+  // Gentle 2-3px pre-blur closes narrow internal dark furrows/pores without bridging exterior background
+  const smoothSkin = boxBlurFloat(
+    rawSkin,
+    width,
+    height,
+    Math.max(2, Math.min(4, Math.round(Math.min(width, height) * 0.004))),
+  );
+
+  // 4-connected BFS from all non-skin image border pixels to isolate true exterior background
+  // (guarantees internal glare patches or dark aging creases inside the fingertip are NEVER marked background)
+  const exteriorBg = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const trySeed = (idx: number) => {
+    if (exteriorBg[idx] === 0 && smoothSkin[idx] < 0.54) {
+      exteriorBg[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+
+  for (let x = 0; x < width; x++) {
+    trySeed(x);
+    trySeed((height - 1) * width + x);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    trySeed(y * width);
+    trySeed(y * width + (width - 1));
+  }
+
+  while (head < tail) {
+    const curr = queue[head++];
+    const cx = curr % width;
+    const cy = Math.floor(curr / width);
+    if (cx > 0) trySeed(curr - 1);
+    if (cx + 1 < width) trySeed(curr + 1);
+    if (cy > 0) trySeed(curr - width);
+    if (cy + 1 < height) trySeed(curr + width);
+  }
+
+  const bgFrac = tail / Math.max(1, total);
+  if (bgFrac < 0.03) {
+    // Full-frame close-up skin image with no meaningful exterior background contour
+    return null;
+  }
+
+  const fingerInterior = new Uint8Array(total);
+  const rowSpans: number[] = [];
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let minX = width;
+    let maxX = -1;
+    let insideCount = 0;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      if (exteriorBg[idx] === 0 && smoothSkin[idx] >= 0.42) {
+        fingerInterior[idx] = 1;
+        insideCount++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+      } else if (exteriorBg[idx] === 0) {
+        // Internal glare or deep dark crease surrounded by skin stays part of finger interior
+        fingerInterior[idx] = 1;
+      }
+    }
+    if (insideCount >= Math.max(12, Math.floor(width * 0.08)) && maxX > minX) {
+      rowSpans.push(maxX - minX + 1);
+    }
+  }
+
+  // Estimate finger width from median horizontal skin span across rows containing the finger
+  rowSpans.sort((a, b) => a - b);
+  const medianFingerWidth =
+    rowSpans.length > 0
+      ? rowSpans[Math.floor(rowSpans.length * 0.5)]
+      : Math.round(Math.min(width, height) * 0.45);
+
+  // Erode inward by ~3.5% of finger width (clamped to 2-4% range, at least 6px to clear high-pass + Gabor radius)
+  const erodeRadiusPx = Math.max(
+    6,
+    Math.min(30, Math.round(medianFingerWidth * 0.036)),
+  );
+
+  const erodedInterior = erodeBinaryMask(fingerInterior, width, height, erodeRadiusPx);
+
+  // Verify erosion left a usable interior core (fallback to smaller radius on ultra-narrow fingers)
+  let surviving = 0;
+  for (let i = 0; i < total; i++) {
+    if (erodedInterior[i] === 1) surviving++;
+  }
+  const finalEroded =
+    surviving >= Math.max(64, Math.floor(warmSkinCount * 0.2))
+      ? erodedInterior
+      : erodeBinaryMask(fingerInterior, width, height, Math.max(3, Math.floor(erodeRadiusPx * 0.5)));
+
+  // Soft 3px feather ONLY inward inside finalEroded; strictly 0 everywhere finalEroded === 0
+  const erodedFloat = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    erodedFloat[i] = finalEroded[i];
+  }
+  const blurredEroded = boxBlurFloat(erodedFloat, width, height, 3);
+  const erodedSoftWeight = new Float32Array(total);
+  for (let i = 0; i < total; i++) {
+    erodedSoftWeight[i] = finalEroded[i] === 1 ? blurredEroded[i] : 0;
+  }
+
+  return {
+    fingerInterior,
+    erodedInterior: finalEroded,
+    erodedSoftWeight,
+    erodeRadiusPx,
+  };
+}
+
+/**
  * Estimates the fingertip pad ellipse automatically from the real photograph using
  * block-wise ridge coherence, ridge periodicity, skin chroma, and center-prior.
  * Works for both real finger photos (masking out tables, papers, monitors) and ink prints.
@@ -1131,27 +1342,78 @@ function computeForensicRidgeFieldInternal(params: {
     }
   }
 
-  // 2. Local illumination flattening & local contrast normalization
-  const meanRadius = Math.max(5, Math.min(14, Math.round(Math.min(width, height) * 0.015)));
-  const localMean = boxBlurFloat(signal, width, height, meanRadius);
+  // 1c. Early finger silhouette detection & inward morphological erosion (skin photos only):
+  //     Masks out exterior background BEFORE localMean/highPass so bright-skin-on-black-background
+  //     step edges NEVER ring into the ridge field or produce black double/triple finger outlines.
+  const fingerContour = !inkpadMode
+    ? computeErodedFingerContourMask(rgba, width, height)
+    : null;
 
+  // 2. Local illumination flattening & local contrast normalization
+  //    (skin-masked normalized convolution when an exterior background is present)
+  const meanRadius = Math.max(5, Math.min(14, Math.round(Math.min(width, height) * 0.015)));
+  const varRadius = Math.max(8, Math.min(20, Math.round(meanRadius * 1.7)));
+
+  let localMean: Float32Array;
   const highPass = new Float32Array(total);
   const sqBuf = new Float32Array(total);
-  for (let i = 0; i < total; i++) {
-    // Dark ridges/furrows are darker than surrounding local mean -> positive highPass
-    const d = localMean[i] - signal[i];
-    highPass[i] = d;
-    sqBuf[i] = d * d;
+  let localVar: Float32Array;
+
+  if (fingerContour) {
+    const interiorW = new Float32Array(total);
+    const weightedSig = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      const w = fingerContour.fingerInterior[i];
+      interiorW[i] = w;
+      weightedSig[i] = signal[i] * w;
+    }
+    const meanNum = boxBlurFloat(weightedSig, width, height, meanRadius);
+    const meanDen = boxBlurFloat(interiorW, width, height, meanRadius);
+    localMean = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      if (fingerContour.fingerInterior[i] === 0) {
+        localMean[i] = signal[i];
+        highPass[i] = 0;
+        sqBuf[i] = 0;
+      } else {
+        const bg = meanDen[i] > 0.05 ? meanNum[i] / meanDen[i] : signal[i];
+        localMean[i] = bg;
+        const d = bg - signal[i];
+        highPass[i] = d;
+        sqBuf[i] = d * d;
+      }
+    }
+    const varNum = boxBlurFloat(sqBuf, width, height, varRadius);
+    const varDen = boxBlurFloat(interiorW, width, height, varRadius);
+    localVar = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      localVar[i] =
+        fingerContour.fingerInterior[i] === 1 && varDen[i] > 0.05
+          ? varNum[i] / varDen[i]
+          : 0;
+    }
+  } else {
+    localMean = boxBlurFloat(signal, width, height, meanRadius);
+    for (let i = 0; i < total; i++) {
+      // Dark ridges/furrows are darker than surrounding local mean -> positive highPass
+      const d = localMean[i] - signal[i];
+      highPass[i] = d;
+      sqBuf[i] = d * d;
+    }
+    localVar = boxBlurFloat(sqBuf, width, height, varRadius);
   }
 
-  const varRadius = Math.max(8, Math.min(20, Math.round(meanRadius * 1.7)));
-  const localVar = boxBlurFloat(sqBuf, width, height, varRadius);
   const rawNorm = new Float32Array(total);
   for (let i = 0; i < total; i++) {
+    if (fingerContour && fingerContour.erodedInterior[i] === 0) {
+      rawNorm[i] = 0;
+      continue;
+    }
     const std = Math.sqrt(Math.max(0, localVar[i]));
     // Soft noise floor (+ 2.2) keeps flat skin/background quiet while lifting real faint ridges
     const val = highPass[i] / (std + 2.2);
-    rawNorm[i] = Math.max(-3.0, Math.min(3.0, val));
+    const clamped = Math.max(-3.0, Math.min(3.0, val));
+    rawNorm[i] = fingerContour ? clamped * fingerContour.erodedSoftWeight[i] : clamped;
   }
 
   // 3. Initial Structure Tensor strictly on rawNorm (pre-Gabor) for mask detection & preliminary period
@@ -1209,18 +1471,57 @@ function computeForensicRidgeFieldInternal(params: {
 
   if (suppressCreases) {
     const wideMeanRadius = Math.max(12, Math.min(28, Math.round(Math.min(width, height) * 0.048)));
-    const wideLocalMean = boxBlurFloat(signal, width, height, wideMeanRadius);
+    const wideVarRadius = Math.max(14, Math.min(34, Math.round(wideMeanRadius * 1.35)));
     const wideHighPass = new Float32Array(total);
     const wideSqBuf = new Float32Array(total);
-    for (let i = 0; i < total; i++) {
-      const wd = wideLocalMean[i] - signal[i];
-      wideHighPass[i] = wd;
-      wideSqBuf[i] = wd * wd;
+    let wideLocalVar: Float32Array;
+
+    if (fingerContour) {
+      const interiorW = new Float32Array(total);
+      const weightedSig = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        const w = fingerContour.fingerInterior[i];
+        interiorW[i] = w;
+        weightedSig[i] = signal[i] * w;
+      }
+      const wideMeanNum = boxBlurFloat(weightedSig, width, height, wideMeanRadius);
+      const wideMeanDen = boxBlurFloat(interiorW, width, height, wideMeanRadius);
+      for (let i = 0; i < total; i++) {
+        if (fingerContour.erodedInterior[i] === 0) {
+          wideHighPass[i] = 0;
+          wideSqBuf[i] = 0;
+        } else {
+          const wbg = wideMeanDen[i] > 0.05 ? wideMeanNum[i] / wideMeanDen[i] : signal[i];
+          const wd = wbg - signal[i];
+          wideHighPass[i] = wd;
+          wideSqBuf[i] = wd * wd;
+        }
+      }
+      const wVarNum = boxBlurFloat(wideSqBuf, width, height, wideVarRadius);
+      const wVarDen = boxBlurFloat(interiorW, width, height, wideVarRadius);
+      wideLocalVar = new Float32Array(total);
+      for (let i = 0; i < total; i++) {
+        wideLocalVar[i] =
+          fingerContour.erodedInterior[i] === 1 && wVarDen[i] > 0.05
+            ? wVarNum[i] / wVarDen[i]
+            : 0;
+      }
+    } else {
+      const wideLocalMean = boxBlurFloat(signal, width, height, wideMeanRadius);
+      for (let i = 0; i < total; i++) {
+        const wd = wideLocalMean[i] - signal[i];
+        wideHighPass[i] = wd;
+        wideSqBuf[i] = wd * wd;
+      }
+      wideLocalVar = boxBlurFloat(wideSqBuf, width, height, wideVarRadius);
     }
-    const wideVarRadius = Math.max(14, Math.min(34, Math.round(wideMeanRadius * 1.35)));
-    const wideLocalVar = boxBlurFloat(wideSqBuf, width, height, wideVarRadius);
+
     const wideNorm = new Float32Array(total);
     for (let i = 0; i < total; i++) {
+      if (fingerContour && fingerContour.erodedInterior[i] === 0) {
+        wideNorm[i] = 0;
+        continue;
+      }
       const wStd = Math.sqrt(Math.max(0, wideLocalVar[i]));
       wideNorm[i] = Math.max(-3.0, Math.min(3.0, wideHighPass[i] / (wStd + 2.5)));
     }
@@ -1235,6 +1536,11 @@ function computeForensicRidgeFieldInternal(params: {
       const skinW = new Float32Array(total);
       const weightedSig = new Float32Array(total);
       for (let i = 0; i < total; i++) {
+        if (fingerContour && fingerContour.fingerInterior[i] === 0) {
+          skinW[i] = 0;
+          weightedSig[i] = 0;
+          continue;
+        }
         const mEff = Math.max(creaseMask[i], creaseHalo[i] * 1.45);
         const w = Math.max(0.02, 1 - Math.min(1, mEff * 2.2) * 0.98);
         skinW[i] = w;
@@ -1245,6 +1551,11 @@ function computeForensicRidgeFieldInternal(params: {
       const cleanHp = new Float32Array(total);
       const cleanSq = new Float32Array(total);
       for (let i = 0; i < total; i++) {
+        if (fingerContour && fingerContour.fingerInterior[i] === 0) {
+          cleanHp[i] = 0;
+          cleanSq[i] = 0;
+          continue;
+        }
         const bg = blurDen[i] > 0.04 ? blurNum[i] / blurDen[i] : localMean[i];
         const d = bg - signal[i];
         cleanHp[i] = d;
@@ -1255,6 +1566,10 @@ function computeForensicRidgeFieldInternal(params: {
       const cleanVarDen = boxBlurFloat(skinW, width, height, varRadius);
       const cleanRaw = new Float32Array(total);
       for (let i = 0; i < total; i++) {
+        if (fingerContour && fingerContour.erodedInterior[i] === 0) {
+          cleanRaw[i] = 0;
+          continue;
+        }
         const vEst = cleanVarDen[i] > 0.04 ? cleanVarNum[i] / cleanVarDen[i] : localVar[i];
         const std = Math.sqrt(Math.max(0, vEst));
         cleanRaw[i] = Math.max(-3.0, Math.min(3.0, cleanHp[i] / (std + 2.2)));
@@ -1268,21 +1583,37 @@ function computeForensicRidgeFieldInternal(params: {
       const cleanWideBlur = boxBlurFloat(cleanRaw, width, height, cleanWideRadius);
       const detrenchedNorm = new Float32Array(total);
       for (let i = 0; i < total; i++) {
+        if (fingerContour && fingerContour.erodedInterior[i] === 0) {
+          detrenchedNorm[i] = 0;
+          continue;
+        }
         const m = creaseMask[i];
         const v = cleanRaw[i];
         if (m <= 0.02) {
-          detrenchedNorm[i] = v;
+          detrenchedNorm[i] = fingerContour ? v * fingerContour.erodedSoftWeight[i] : v;
         } else {
           const trenchBaseline = Math.max(0, cleanPeriodBlur[i], cleanWideBlur[i]);
           const detrenched = v - trenchBaseline * Math.min(1.0, m * 1.35);
           const softClamped = Math.max(-1.8, Math.min(1.25, detrenched));
           const blend = Math.min(1, m * 0.95);
-          detrenchedNorm[i] = v * (1 - blend) + softClamped * blend;
+          const mixed = v * (1 - blend) + softClamped * blend;
+          detrenchedNorm[i] = fingerContour ? mixed * fingerContour.erodedSoftWeight[i] : mixed;
         }
       }
       norm = detrenchedNorm;
     } else {
-      norm = creaseRes.cleanedNorm;
+      if (fingerContour) {
+        const maskedClean = new Float32Array(total);
+        for (let i = 0; i < total; i++) {
+          maskedClean[i] =
+            fingerContour.erodedInterior[i] === 1
+              ? creaseRes.cleanedNorm[i] * fingerContour.erodedSoftWeight[i]
+              : 0;
+        }
+        norm = maskedClean;
+      } else {
+        norm = creaseRes.cleanedNorm;
+      }
     }
 
     // Re-evaluate pre-Gabor Structure Tensor on crease-cleaned signal so parallel trenches don't fake ridge energy
@@ -1453,8 +1784,22 @@ function computeForensicRidgeFieldInternal(params: {
         continue;
       }
 
+      // Hard-zero response & confidence on exterior background and eroded finger silhouette rim
+      if (fingerContour && fingerContour.erodedInterior[idx] === 0) {
+        confidence[idx] = 0;
+        response[idx] = 0;
+        continue;
+      }
+
       let skinWeight = 1;
-      if (skinMask) {
+      if (fingerContour) {
+        skinWeight = fingerContour.erodedSoftWeight[idx];
+        if (skinWeight <= 0.02) {
+          confidence[idx] = 0;
+          response[idx] = 0;
+          continue;
+        }
+      } else if (skinMask) {
         const s = skinMask[idx];
         if (s < 0.16) continue;
         skinWeight = s < 0.55 ? (s - 0.16) / 0.39 : 1;

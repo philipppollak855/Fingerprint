@@ -291,25 +291,24 @@ test('Firestore rules reject invalid series fields, oversized originalDataUrl, a
     false,
   );
 
-  // Verify photo `allow update` block NEVER permits mutating any of the 7 series fields
+  // Verify photo `allow update` block allows office series grouping (Action 3) while keeping hardware provenance immutable
   const photoUpdateSectionMatch = /match \/photos\/\{photoId\}[\s\S]*allow update:([\s\S]*?)allow delete:/.exec(
     rules,
   );
   assert.ok(photoUpdateSectionMatch, 'Expected match /photos/{photoId} allow update block');
   const photoUpdateBlock = photoUpdateSectionMatch[1];
-  for (const immutableSeriesKey of [
-    'captureGroupId',
-    'seriesRole',
-    'seriesIndex',
-    'angleDeltaDeg',
-    'torchUsed',
-    'isHardCaseSeries',
-    'sensorMode',
-  ]) {
+  for (const immutableHardwareKey of ['angleDeltaDeg', 'torchUsed', 'sensorMode']) {
     assert.equal(
-      photoUpdateBlock.includes(`'${immutableSeriesKey}'`),
+      photoUpdateBlock.includes(`'${immutableHardwareKey}'`),
       false,
-      `Series metadata key '${immutableSeriesKey}' must remain immutable and NOT appear in photo allow update affectedKeys`,
+      `Capture hardware provenance key '${immutableHardwareKey}' must remain immutable on photo update`,
+    );
+  }
+  for (const groupingKey of ['captureGroupId', 'seriesRole', 'seriesIndex', 'isHardCaseSeries']) {
+    assert.equal(
+      photoUpdateBlock.includes(`'${groupingKey}'`),
+      true,
+      `Office series grouping key '${groupingKey}' should be permitted in Action 3 under isValidCasePhoto`,
     );
   }
 });
