@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  fitRgbaToCanvas,
   fuseFingerprintSeries,
   renderSourceOwnerOverlayRgba,
   type FusionInputFrame,
@@ -479,3 +480,63 @@ test('8. Paket 4: hard non-degradation guarantee falls back 1:1 to best single s
   assert.equal(fused.field.diagnostics.readablePercent, fused.bestSingleReadablePercent);
 });
 
+
+const threeFrames = (moved: SyntheticRidgeOptions, extra: Partial<FusionInputFrame> = {}) =>
+  [{}, moved].map((opts, i) => ({
+    photoId: `p${i}`,
+    rgba: generateSyntheticFingerRgba(opts),
+    width: W,
+    height: H,
+    seriesRole: i === 0 ? ('base' as const) : ('tilt_left' as const),
+    ...(i === 1 ? extra : {}),
+  }));
+
+function zoomRgba(src: Uint8ClampedArray, s: number, dx: number, dy: number) {
+  const out = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const sx = Math.round((x - W / 2 - dx) / s + W / 2);
+      const sy = Math.round((y - H / 2 - dy) / s + H / 2);
+      const p = (y * W + x) * 4;
+      if (sx < 0 || sy < 0 || sx >= W || sy >= H) out.set([34, 34, 36, 255], p);
+      else out.set(src.subarray((sy * W + sx) * 4, (sy * W + sx) * 4 + 4), p);
+    }
+  }
+  return out;
+}
+
+test('independent photo with other distance and offset is found by the wide search', () => {
+  const [base, second] = threeFrames({});
+  const result = fuseFingerprintSeries(
+    [base, { ...second, rgba: zoomRgba(second.rgba, 1.25, 40, 30) }],
+    { explicitMask: FIXED_MASK, suppressCreases: false },
+  );
+  assert.ok(result.members.every((m) => m.status === 'anchor' || m.status === 'aligned'));
+  assert.ok(result.members.every((m) => m.alignmentNcc > 0.6));
+});
+
+test('foreign finger is rejected by the wide search and can be forced in by the user', () => {
+  const foreign = { differentPattern: true, shiftX: 30, rotDeg: 20 };
+  const rejected = fuseFingerprintSeries(threeFrames(foreign), { suppressCreases: false });
+  assert.equal(rejected.members[1].status, 'excluded_alignment');
+
+  const forced = fuseFingerprintSeries(threeFrames(foreign, { forceIncluded: true }), {
+    suppressCreases: false,
+  });
+  assert.equal(forced.members[1].status, 'aligned');
+  assert.equal(forced.fusedAdditionalCount, 1);
+  assert.equal(forced.fusionFallbackUsed, false);
+});
+
+test('frames with another aspect ratio are padded, not stretched', () => {
+  const [base] = threeFrames({});
+  const wideW = H;
+  const wide = fitRgbaToCanvas(base.rgba, W, H, wideW, H);
+  const result = fuseFingerprintSeries(
+    [base, { photoId: 'p1', rgba: wide, width: wideW, height: H, seriesRole: 'tilt_left' }],
+    { suppressCreases: false },
+  );
+  assert.equal(result.members[1].status === 'excluded_alignment', false);
+  assert.ok(Math.abs(result.members[1].estimatedScale - 1) < 0.35);
+  assert.equal(result.width * result.height, result.sourceOwnerMap.length);
+});

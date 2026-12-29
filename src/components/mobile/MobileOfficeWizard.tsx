@@ -50,6 +50,7 @@ import type {
   WorkflowStep,
 } from '../../types';
 import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../../types';
+import { nextSeriesInclusion } from '../../utils/seriesInclusion';
 import {
   buildUsbFolderName,
   formatCardFullName,
@@ -1746,18 +1747,17 @@ export function MobileOfficeWizard({
                           key={m.photoId}
                           type="button"
                           onClick={() => {
+                            const target = activeSeriesMembers.find((x) => x.id === m.photoId);
+                            if (!target) return;
                             const activeCount = activeSeriesMembers.filter(
                               (x) => !x.excludedFromFusion,
                             ).length;
-                            if (!isExcludedUser && activeCount <= 1) return;
-                            const nextExcluded = !isExcludedUser;
+                            const inclusion = nextSeriesInclusion(target, m.status);
+                            if (inclusion.excludedFromFusion && activeCount <= 1) return;
                             const nextMembers = activeSeriesMembers.map((x) =>
-                              x.id === m.photoId ? { ...x, excludedFromFusion: nextExcluded } : x,
+                              x.id === m.photoId ? { ...x, ...inclusion } : x,
                             );
-                            onUpdatePhoto(m.photoId, (cur) => ({
-                              ...cur,
-                              excludedFromFusion: nextExcluded,
-                            }));
+                            onUpdatePhoto(m.photoId, (cur) => ({ ...cur, ...inclusion }));
                             void renderPhotoOutputs(
                               activeProcessPhoto,
                               previewTemplate,
@@ -1789,6 +1789,7 @@ export function MobileOfficeWizard({
                             <Flashlight className="h-2.5 w-2.5 text-[#8A6D3B]" aria-hidden="true" />
                           )}
                           <span>{getSeriesRoleLabel(m.seriesRole)}</span>
+                          {m.status === 'excluded_alignment' && <span>· trotzdem nutzen</span>}
                         </button>
                       );
                     })}

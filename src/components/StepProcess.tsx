@@ -30,6 +30,7 @@ import type {
   ViewerMode,
 } from '../types';
 import { DEFAULT_FINE_TUNE, STYLE_TEMPLATES } from '../types';
+import { nextSeriesInclusion } from '../utils/seriesInclusion';
 import { formatCardFullName } from '../utils/caseLogic';
 import type { ForensicDiagnostics } from '../utils/fingerprintExtractor';
 import {
@@ -1054,13 +1055,14 @@ export function StepProcess({
     const currentlyActiveCount = activeSeriesMembers.filter((m) => !m.excludedFromFusion).length;
     const target = activeSeriesMembers.find((m) => m.id === memberId);
     if (!target) return;
-    const nextExcluded = !target.excludedFromFusion;
-    if (nextExcluded && currentlyActiveCount <= 1) return;
+    const status = activeFusionBundle?.fused.members.find((m) => m.photoId === memberId)?.status;
+    const inclusion = nextSeriesInclusion(target, status);
+    if (inclusion.excludedFromFusion && currentlyActiveCount <= 1) return;
 
     const nextMembers = activeSeriesMembers.map((m) =>
-      m.id === memberId ? { ...m, excludedFromFusion: nextExcluded } : m,
+      m.id === memberId ? { ...m, ...inclusion } : m,
     );
-    onUpdatePhoto(memberId, (cur) => ({ ...cur, excludedFromFusion: nextExcluded }));
+    onUpdatePhoto(memberId, (cur) => ({ ...cur, ...inclusion }));
     setIsLocalRunning(true);
     try {
       await applyCanvasRendering(
@@ -2310,13 +2312,16 @@ export function StepProcess({
                       const isExcludedAuto = member.status === 'excluded_alignment';
                       const isActiveMember =
                         member.status === 'anchor' || member.status === 'aligned';
+                      const isForced = activeSeriesMembers.some(
+                        (m) => m.id === member.photoId && m.forcedIntoFusion,
+                      );
                       const statusLabel =
                         member.status === 'anchor'
                           ? 'Anker'
                           : member.status === 'aligned'
-                            ? `Verbunden · ${member.contributedAreaPercent} %`
+                            ? `${isForced ? 'Erzwungen' : 'Verbunden'} · ${member.contributedAreaPercent} %`
                             : member.status === 'excluded_alignment'
-                              ? 'Ausgeschlossen'
+                              ? 'Ausgeschlossen · trotzdem nutzen'
                               : 'Manuell aus';
 
                       return (
