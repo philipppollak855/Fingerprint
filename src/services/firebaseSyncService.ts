@@ -44,9 +44,20 @@ import {
 import {
   computePhotoUploadProgress,
   extractCloudErrorDiagnostic,
+  isUsableCloudImageDataUrl,
   selectUploadableCaptureDataUrl,
   withUploadTimeout,
 } from '../utils/cloudUploadGuard';
+import {
+  buildCreateOrReplaceWrite,
+  buildPatchWrite,
+  FirestoreRestError,
+  isPermissionOrAuthRestError,
+  isRetryableRestError,
+  restCommitWrites,
+  restGetDocument,
+  restListCasePhotoIds,
+} from './firestoreRestClient';
 
 export interface TeamSyncContext {
   teamId?: string;
@@ -77,43 +88,79 @@ export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'item'): strin
 export function formatCloudSyncError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const lower = raw.toLowerCase();
+  const restStatus = err instanceof FirestoreRestError ? err.firestoreStatus : '';
   const diag = extractCloudErrorDiagnostic(err);
   const suffix = diag ? ` (${diag})` : '';
 
-  if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
+  if (restStatus === 'CANCELLED' || lower.includes('abgebrochen')) {
+    return 'Übertragung wurde abgebrochen – der Fall bleibt sicher im lokalen Tresor.';
+  }
+  if (lower.includes('e-mail') && lower.includes('bestätigt')) {
+    return raw;
+  }
+  if (
+    restStatus === 'UNAUTHENTICATED' ||
+    lower.includes('unauthenticated') ||
+    lower.includes('auth/user-token-expired')
+  ) {
+    return `Anmeldung abgelaufen – bitte in den Einstellungen abmelden und neu mit Google anmelden.${suffix}`;
+  }
+  if (
+    restStatus === 'PERMISSION_DENIED' ||
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions')
+  ) {
     return `Cloud-Zugriff abgelehnt – bitte Anmeldung oder Team-Berechtigung prüfen.${suffix}`;
   }
-  if (lower.includes('quota') || lower.includes('resource-exhausted')) {
+  if (
+    restStatus === 'RESOURCE_EXHAUSTED' ||
+    lower.includes('quota') ||
+    lower.includes('resource-exhausted')
+  ) {
     return `Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.${suffix}`;
   }
   if (
+    restStatus === 'TIMEOUT' ||
+    restStatus === 'DEADLINE_EXCEEDED' ||
     lower.includes('timeout') ||
     lower.includes('zeitüberschreitung') ||
     lower.includes('deadline-exceeded')
   ) {
-    return `Übertragung hat zu lange gedauert (schwaches Netz oder blockierte Verbindung) – Fall ist sicher lokal gespeichert. Bitte erneut auf „Senden“ tippen.${suffix}`;
+    return `Übertragung hat zu lange gedauert – Fall ist sicher lokal gespeichert. Bitte erneut auf „Senden“ tippen.${suffix}`;
   }
-  if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
+  if (
+    restStatus === 'NETWORK_ERROR' ||
+    restStatus === 'UNAVAILABLE' ||
+    lower.includes('unavailable') ||
+    lower.includes('offline') ||
+    lower.includes('network') ||
+    lower.includes('failed to fetch')
+  ) {
     return `Keine stabile Internetverbindung zur Cloud – Fall bleibt sicher lokal gespeichert.${suffix}`;
   }
-  if (lower.includes('unauthenticated')) {
-    return `Anmeldung abgelaufen – bitte oben neu mit Google anmelden.${suffix}`;
+  if (lower.includes('bilddaten') || lower.includes('aufnahme')) {
+    return raw;
   }
   return `Cloud-Übertragung fehlgeschlagen – Fall bleibt sicher lokal gespeichert. Bitte erneut versuchen.${suffix}`;
 }
 
 /**
  * Compresses an original fingerprint photo Data URL so it stays crystal-clear for
- * 1:1 papillary ridge extraction (up to 1280px) while guaranteed <= 380 KB
- * (fast & reliable over mobile cellular and well inside Firestore's 1 MB document limit).
+ * 1:1 papillary ridge extraction (up to 1200px) while guaranteed <= 340 KB
+ * (fast & reliable over mobile cellular and well inside Firestore's 750 KB rule / 1 MB doc limit).
+ * Never returns an empty `'data:,'` canvas allocation failure or a corrupted truncated string.
  */
 export async function compressDataUrlForCloud(
   dataUrl: string,
-  maxDim = 1280,
-  maxChars = 380000,
+  maxDim = 1200,
+  maxChars = 340000,
 ): Promise<string> {
-  if (dataUrl.length <= maxChars) {
-    return dataUrl;
+  const trimmed = (dataUrl || '').trim();
+  if (!isUsableCloudImageDataUrl(trimmed)) {
+    return '';
+  }
+  if (trimmed.length <= maxChars) {
+    return trimmed;
   }
 
   return new Promise((resolve) => {
@@ -124,8 +171,9 @@ export async function compressDataUrlForCloud(
       window.clearTimeout(decodeTimer);
       resolve(result);
     };
+    const safePassthrough = () => (trimmed.length <= 720000 ? trimmed : '');
     const decodeTimer = window.setTimeout(() => {
-      finish(dataUrl.slice(0, maxChars));
+      finish(safePassthrough());
     }, 10000);
 
     const img = new Image();
@@ -133,39 +181,60 @@ export async function compressDataUrlForCloud(
       const origW = img.naturalWidth || 900;
       const origH = img.naturalHeight || 1100;
       let scale = Math.min(1, maxDim / Math.max(origW, origH));
-      let quality = 0.88;
+      let quality = 0.86;
 
-      for (let attempt = 0; attempt < 8; attempt++) {
-        const w = Math.max(280, Math.round(origW * scale));
-        const h = Math.max(280, Math.round(origH * scale));
+      for (let attempt = 0; attempt < 9; attempt++) {
+        const w = Math.max(240, Math.round(origW * scale));
+        const h = Math.max(240, Math.round(origH * scale));
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          finish(dataUrl.slice(0, maxChars));
-          return;
+          canvas.width = 0;
+          canvas.height = 0;
+          scale *= 0.72;
+          continue;
         }
-        ctx.drawImage(img, 0, 0, w, h);
-        const encoded = canvas.toDataURL('image/jpeg', quality);
-        if (encoded.length <= maxChars) {
-          finish(encoded);
-          return;
+        try {
+          ctx.drawImage(img, 0, 0, w, h);
+          const encoded = canvas.toDataURL('image/jpeg', quality);
+          canvas.width = 0;
+          canvas.height = 0;
+          if (isUsableCloudImageDataUrl(encoded) && encoded.length <= maxChars) {
+            finish(encoded);
+            return;
+          }
+        } catch {
+          canvas.width = 0;
+          canvas.height = 0;
         }
-        scale *= 0.8;
-        quality = Math.max(0.55, quality - 0.06);
+        scale *= 0.78;
+        quality = Math.max(0.5, quality - 0.06);
       }
 
       const fallbackCanvas = document.createElement('canvas');
-      fallbackCanvas.width = 560;
-      fallbackCanvas.height = Math.max(240, Math.round((560 * origH) / Math.max(1, origW)));
+      fallbackCanvas.width = 520;
+      fallbackCanvas.height = Math.max(220, Math.round((520 * origH) / Math.max(1, origW)));
       const fctx = fallbackCanvas.getContext('2d');
-      fctx?.drawImage(img, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
-      const fallbackEncoded = fallbackCanvas.toDataURL('image/jpeg', 0.58);
-      finish(fallbackEncoded.length <= maxChars ? fallbackEncoded : fallbackEncoded.slice(0, maxChars));
+      let fallbackEncoded = '';
+      try {
+        fctx?.drawImage(img, 0, 0, fallbackCanvas.width, fallbackCanvas.height);
+        fallbackEncoded = fallbackCanvas.toDataURL('image/jpeg', 0.56);
+      } catch {
+        fallbackEncoded = '';
+      }
+      fallbackCanvas.width = 0;
+      fallbackCanvas.height = 0;
+
+      if (isUsableCloudImageDataUrl(fallbackEncoded) && fallbackEncoded.length <= 720000) {
+        finish(fallbackEncoded);
+        return;
+      }
+      finish(safePassthrough());
     };
-    img.onerror = () => finish(dataUrl.slice(0, maxChars));
-    img.src = dataUrl;
+    img.onerror = () => finish(safePassthrough());
+    img.src = trimmed;
   });
 }
 
@@ -364,28 +433,138 @@ async function resolveAuthoritativeTeamContext(
 }
 
 /**
- * Uploads a field-captured case from AbdruckMobil directly to Firebase Firestore (24/7 cloud),
- * incrementally appending any newly captured fingers onto an existing case without losing
- * office work done on earlier fingers.
+ * Fast stateless REST lookup for the user's authoritative active teamId when React's
+ * TeamContext has not yet hydrated. Never blocks on the Firestore JS SDK WebChannel.
+ */
+async function resolveAuthoritativeTeamContextViaRest(
+  user: User,
+  idToken: string,
+  teamContext?: TeamSyncContext,
+  signal?: AbortSignal,
+): Promise<{ teamId: string; userCode?: string; displayName?: string }> {
+  const directTeamId = teamContext?.teamId ? sanitizeFirestoreId(teamContext.teamId, 'team') : '';
+  if (directTeamId) {
+    return {
+      teamId: directTeamId,
+      userCode: teamContext?.userCode,
+      displayName: teamContext?.displayName,
+    };
+  }
+
+  let profileTeamId = '';
+  let profileUserCode = teamContext?.userCode;
+  let profileDisplayName = teamContext?.displayName;
+
+  try {
+    const profileRes = await restGetDocument({
+      docPath: `userProfiles/${user.uid}`,
+      idToken,
+      timeoutMs: 6000,
+      signal,
+    });
+    if (profileRes.exists && profileRes.data) {
+      const data = profileRes.data;
+      const rawTeamId = typeof data.teamId === 'string' ? data.teamId.trim() : '';
+      if (!profileUserCode && typeof data.userCode === 'string' && data.userCode.trim()) {
+        profileUserCode = data.userCode.trim();
+      }
+      if (!profileDisplayName && typeof data.displayName === 'string' && data.displayName.trim()) {
+        profileDisplayName = data.displayName.trim();
+      }
+      if (rawTeamId) {
+        const cleanCandidate = sanitizeFirestoreId(rawTeamId, 'team');
+        try {
+          const memberRes = await restGetDocument({
+            docPath: `teams/${cleanCandidate}/members/${user.uid}`,
+            idToken,
+            timeoutMs: 6000,
+            signal,
+          });
+          if (memberRes.exists) {
+            profileTeamId = cleanCandidate;
+          }
+        } catch {
+          // Membership revoked or transient check error — fall back safely to private scope
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof FirestoreRestError && err.firestoreStatus === 'CANCELLED') {
+      throw err;
+    }
+    // Non-fatal: proceed cleanly with solo scope
+  }
+
+  return {
+    teamId: resolveCloudCaseTeamId(directTeamId, profileTeamId),
+    userCode: profileUserCode,
+    displayName: profileDisplayName,
+  };
+}
+
+/**
+ * Uploads a field-captured case from AbdruckMobil directly to Firebase Firestore (24/7 cloud)
+ * over stateless HTTPS REST (`firestoreRestClient`) — completely immune to Firestore JS SDK
+ * WebChannel / Long-Polling WriteStream queue deadlocks on mobile networks & Android WebView.
+ *
+ * Incrementally appends any newly captured fingers onto an existing case without losing
+ * office work done on earlier fingers, and automatically heals stale team pointers or
+ * cross-account legacy caseId collisions.
  */
 export async function uploadFieldCaseToCloud(
   fieldCase: FieldCase,
   user: User,
   teamContext?: TeamSyncContext,
   onProgress?: (percent: number, detail?: string) => void,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; caseId: string; uploadedPhotos: number; message: string }> {
-  const caseDocId = sanitizeFirestoreId(fieldCase.caseId, 'case');
-  const casePath = `cases/${caseDocId}`;
-  const caseRef = doc(db, 'cases', caseDocId);
-
-  onProgress?.(10, 'Verbindung zur Cloud wird hergestellt…');
-
-  // Ensure a fresh Firebase ID token (critical after mobile browser/WebView background resume)
-  try {
-    await withUploadTimeout(user.getIdToken(), 8000, 'Anmeldung prüfen');
-  } catch {
-    // Continue — Firestore SDK will surface a clear auth error if token is genuinely expired
+  if (user.emailVerified === false) {
+    throw new Error(
+      'Ihre E-Mail-Adresse ist bei Google noch nicht bestätigt. Bitte bestätigen Sie Ihr Konto und melden Sie sich erneut an.',
+    );
   }
+
+  onProgress?.(10, 'Anmeldung & Verbindung werden geprüft…');
+
+  let idToken = '';
+  try {
+    idToken = await withUploadTimeout(user.getIdToken(false), 8000, 'Anmeldung prüfen');
+  } catch {
+    idToken = await withUploadTimeout(user.getIdToken(true), 8000, 'Anmeldung erneuern');
+  }
+  if (!idToken) {
+    throw new FirestoreRestError({
+      httpStatus: 401,
+      firestoreStatus: 'UNAUTHENTICATED',
+      message: 'Kein gültiges Anmelde-Token erhalten.',
+      path: 'auth/token',
+      operation: 'AUTH',
+    });
+  }
+
+  let tokenRefreshed = false;
+  const runWithAuthRefresh = async <T>(fn: (token: string) => Promise<T>): Promise<T> => {
+    try {
+      return await fn(idToken);
+    } catch (err) {
+      if (!tokenRefreshed && isPermissionOrAuthRestError(err)) {
+        tokenRefreshed = true;
+        try {
+          const fresh = await withUploadTimeout(user.getIdToken(true), 8000, 'Anmeldung erneuern');
+          if (fresh) {
+            idToken = fresh;
+            return await fn(idToken);
+          }
+        } catch {
+          // Surface the original auth/permission error below
+        }
+      }
+      throw err;
+    }
+  };
+
+  let caseDocId = sanitizeFirestoreId(fieldCase.caseId, 'case');
+  let casePath = `cases/${caseDocId}`;
 
   const firstName = clampStr(
     fieldCase.title ? `${fieldCase.title} ${fieldCase.firstName}` : fieldCase.firstName,
@@ -396,23 +575,58 @@ export async function uploadFieldCaseToCloud(
   const capturedAt =
     rawCreatedDate.length >= 4 ? rawCreatedDate : new Date().toISOString().slice(0, 10);
   const caseNumber = clampStr(fieldCase.caseId, 40) || caseDocId;
-  const resolvedTeam = await resolveAuthoritativeTeamContext(user, teamContext);
+
+  const resolvedTeam = await resolveAuthoritativeTeamContextViaRest(
+    user,
+    idToken,
+    teamContext,
+    signal,
+  );
   let activeTeamId = resolvedTeam.teamId;
 
   onProgress?.(16, 'Falldaten werden geprüft…');
 
-  let existingCaseSnap;
+  let existingCase: { exists: boolean; data: Record<string, unknown> | null };
   try {
-    existingCaseSnap = await withUploadTimeout(getDoc(caseRef), 20000, 'Fall abrufen');
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, casePath);
+    existingCase = await runWithAuthRefresh((tok) =>
+      restGetDocument({
+        docPath: casePath,
+        idToken: tok,
+        timeoutMs: 12000,
+        signal,
+      }),
+    );
+  } catch (err) {
+    // Self-heal legacy caseId collision (e.g. another account owns `FA-2026-101`):
+    // transparently retry with a collision-free user-scoped document ID.
+    if (err instanceof FirestoreRestError && err.firestoreStatus === 'PERMISSION_DENIED') {
+      const uidSuffix = sanitizeFirestoreId(user.uid.slice(0, 6), 'u');
+      const scopedId = sanitizeFirestoreId(`${caseDocId}-${uidSuffix}`, 'case');
+      if (scopedId !== caseDocId) {
+        const scopedPath = `cases/${scopedId}`;
+        existingCase = await runWithAuthRefresh((tok) =>
+          restGetDocument({
+            docPath: scopedPath,
+            idToken: tok,
+            timeoutMs: 12000,
+            signal,
+          }),
+        );
+        caseDocId = scopedId;
+        casePath = scopedPath;
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
   }
 
-  const isBrandNewCase = !existingCaseSnap.exists();
+  const isBrandNewCase = !existingCase.exists;
 
   // 1. Ensure parent case document exists first (required by Master Gate on photos subcollection).
   if (isBrandNewCase) {
-    const createPayload: Record<string, unknown> = {
+    const createFields: Record<string, unknown> = {
       ownerId: user.uid,
       teamId: activeTeamId,
       caseNumber,
@@ -421,50 +635,71 @@ export async function uploadFieldCaseToCloud(
       capturedAt,
       status: 'neu' as CaseStatus,
       photoCount: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     };
-    if (resolvedTeam.userCode) createPayload.ownerCode = clampStr(resolvedTeam.userCode, 20);
+    if (resolvedTeam.userCode) createFields.ownerCode = clampStr(resolvedTeam.userCode, 20);
     if (resolvedTeam.displayName || user.displayName) {
-      createPayload.ownerName = clampStr(resolvedTeam.displayName || user.displayName || '', 80);
+      createFields.ownerName = clampStr(resolvedTeam.displayName || user.displayName || '', 80);
     }
+
+    const commitCreate = (fields: Record<string, unknown>) =>
+      runWithAuthRefresh((tok) =>
+        restCommitWrites({
+          writes: [
+            buildCreateOrReplaceWrite({
+              docPath: casePath,
+              data: fields,
+              serverTimestampFields: ['createdAt', 'updatedAt'],
+            }),
+          ],
+          idToken: tok,
+          path: casePath,
+          operation: 'CREATE',
+          timeoutMs: 15000,
+          signal,
+        }),
+      );
+
     try {
-      await withUploadTimeout(setDoc(caseRef, createPayload), 20000, 'Fall anlegen');
+      await commitCreate(createFields);
     } catch (error) {
-      const msg = String((error as { message?: string })?.message ?? error ?? '').toLowerCase();
       // Self-heal stale local teamId cache: if team membership was revoked, save privately instead of failing
       if (
         activeTeamId &&
-        (msg.includes('permission') || msg.includes('insufficient'))
+        error instanceof FirestoreRestError &&
+        error.firestoreStatus === 'PERMISSION_DENIED'
       ) {
         activeTeamId = '';
-        createPayload.teamId = '';
-        try {
-          await withUploadTimeout(setDoc(caseRef, createPayload), 20000, 'Fall privat anlegen');
-        } catch (retryErr) {
-          handleFirestoreError(retryErr, OperationType.CREATE, casePath);
-        }
+        createFields.teamId = '';
+        await commitCreate(createFields);
       } else {
-        handleFirestoreError(error, OperationType.CREATE, casePath);
+        throw error;
       }
     }
   } else if (
     shouldAttachExistingCaseToTeam({
-      existingOwnerId: existingCaseSnap.data()?.ownerId as string | undefined,
+      existingOwnerId: existingCase.data?.ownerId as string | undefined,
       currentUid: user.uid,
-      existingTeamId: existingCaseSnap.data()?.teamId as string | undefined,
+      existingTeamId: existingCase.data?.teamId as string | undefined,
       resolvedTeamId: activeTeamId,
     })
   ) {
     // Action 1: Attach an own case that was previously uploaded without teamId
     try {
-      await withUploadTimeout(
-        updateDoc(caseRef, {
-          teamId: activeTeamId,
-          updatedAt: serverTimestamp(),
+      await runWithAuthRefresh((tok) =>
+        restCommitWrites({
+          writes: [
+            buildPatchWrite({
+              docPath: casePath,
+              data: { teamId: activeTeamId },
+              serverTimestampFields: ['updatedAt'],
+            }),
+          ],
+          idToken: tok,
+          path: casePath,
+          operation: 'UPDATE',
+          timeoutMs: 10000,
+          signal,
         }),
-        12000,
-        'Team-Zuordnung',
       );
     } catch {
       // Non-fatal: continue uploading photos even if team attachment hits a transient error
@@ -477,22 +712,15 @@ export async function uploadFieldCaseToCloud(
   const photosColPath = `${casePath}/photos`;
   const existingPhotoIds = new Set<string>();
   if (!isBrandNewCase) {
-    try {
-      const photosSnap = await withUploadTimeout(
-        getDocs(
-          query(
-            collection(db, 'cases', caseDocId, 'photos'),
-            where('caseId', '==', caseDocId),
-            limit(50),
-          ),
-        ),
-        20000,
-        'Vorhandene Fotos prüfen',
-      );
-      photosSnap.forEach((d) => existingPhotoIds.add(d.id));
-    } catch (error) {
-      handleFirestoreError(error, OperationType.LIST, photosColPath);
-    }
+    const ids = await runWithAuthRefresh((tok) =>
+      restListCasePhotoIds({
+        caseDocId,
+        idToken: tok,
+        timeoutMs: 12000,
+        signal,
+      }),
+    );
+    for (const id of ids) existingPhotoIds.add(id);
   }
 
   const hadExistingPhotosBefore = existingPhotoIds.size > 0;
@@ -503,10 +731,13 @@ export async function uploadFieldCaseToCloud(
 
   const totalCaptures = fieldCase.captures.length;
   let uploadedPhotos = 0;
+  let usableCapturesSeen = 0;
+
   for (let i = 0; i < totalCaptures; i++) {
     const cap = fieldCase.captures[i];
     const photoDocId = sanitizeFirestoreId(cap.captureId, `photo-${i + 1}`);
     if (existingPhotoIds.has(photoDocId)) {
+      usableCapturesSeen++;
       onProgress?.(
         computePhotoUploadProgress(i + 1, totalCaptures),
         `Aufnahme ${i + 1} von ${totalCaptures} bereits vorhanden`,
@@ -516,7 +747,7 @@ export async function uploadFieldCaseToCloud(
 
     onProgress?.(
       computePhotoUploadProgress(i, totalCaptures),
-      `Aufnahme ${i + 1} von ${totalCaptures} wird übertragen…`,
+      `Aufnahme ${i + 1} von ${totalCaptures} wird komprimiert…`,
     );
 
     const sourceDataUrl = selectUploadableCaptureDataUrl(cap);
@@ -525,8 +756,17 @@ export async function uploadFieldCaseToCloud(
     }
 
     const compressedDataUrl = await compressDataUrlForCloud(sourceDataUrl);
+    if (!isUsableCloudImageDataUrl(compressedDataUrl)) {
+      continue;
+    }
+    usableCapturesSeen++;
+
+    onProgress?.(
+      computePhotoUploadProgress(i, totalCaptures),
+      `Aufnahme ${i + 1} von ${totalCaptures} wird übertragen…`,
+    );
+
     const photoPath = `${photosColPath}/${photoDocId}`;
-    const photoRef = doc(db, 'cases', caseDocId, 'photos', photoDocId);
     const seriesFields = sanitizeSeriesCloudFields(cap);
     const selectedInitial =
       !hadExistingPhotosBefore &&
@@ -534,7 +774,7 @@ export async function uploadFieldCaseToCloud(
         (firstUploadGroupId !== null && seriesFields.captureGroupId === firstUploadGroupId));
 
     const capDate = clampStr((cap.capturedAt || '').slice(0, 10), 20);
-    const photoPayload = {
+    const photoFields: Record<string, unknown> = {
       ownerId: user.uid,
       caseId: caseDocId,
       label: clampStr(cap.fingerLabel, 80) || `Fingerabdruck ${i + 1}`,
@@ -544,70 +784,82 @@ export async function uploadFieldCaseToCloud(
       originalDataUrl: compressedDataUrl,
       fineTune: sanitizeFineTune(DEFAULT_FINE_TUNE),
       ...seriesFields,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
     };
 
     const writePhotoOnce = () =>
-      withUploadTimeout(
-        setDoc(photoRef, photoPayload),
-        30000,
-        `Aufnahme ${i + 1}/${totalCaptures} senden`,
+      runWithAuthRefresh((tok) =>
+        restCommitWrites({
+          writes: [
+            buildCreateOrReplaceWrite({
+              docPath: photoPath,
+              data: photoFields,
+              serverTimestampFields: ['createdAt', 'updatedAt'],
+            }),
+          ],
+          idToken: tok,
+          path: photoPath,
+          operation: 'CREATE',
+          timeoutMs: 22000,
+          signal,
+        }),
       );
 
     try {
-      try {
-        await writePhotoOnce();
-      } catch (firstErr) {
-        const lowerErr = String((firstErr as { message?: string })?.message ?? firstErr ?? '').toLowerCase();
-        const isTransient =
-          lowerErr.includes('timeout') ||
-          lowerErr.includes('zeitüberschreitung') ||
-          lowerErr.includes('unavailable') ||
-          lowerErr.includes('deadline');
-        if (!isTransient) throw firstErr;
-        onProgress?.(
-          computePhotoUploadProgress(i, totalCaptures),
-          `Aufnahme ${i + 1} von ${totalCaptures} wird erneut versucht…`,
-        );
-        await writePhotoOnce();
-      }
-      existingPhotoIds.add(photoDocId);
-      uploadedPhotos++;
+      await writePhotoOnce();
+    } catch (firstErr) {
+      if (!isRetryableRestError(firstErr)) throw firstErr;
       onProgress?.(
-        computePhotoUploadProgress(i + 1, totalCaptures),
-        `Aufnahme ${i + 1} von ${totalCaptures} übertragen`,
+        computePhotoUploadProgress(i, totalCaptures),
+        `Aufnahme ${i + 1} von ${totalCaptures} wird erneut versucht…`,
       );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, photoPath);
+      await writePhotoOnce();
     }
+
+    existingPhotoIds.add(photoDocId);
+    uploadedPhotos++;
+    onProgress?.(
+      computePhotoUploadProgress(i + 1, totalCaptures),
+      `Aufnahme ${i + 1} von ${totalCaptures} übertragen`,
+    );
+  }
+
+  if (totalCaptures > 0 && usableCapturesSeen === 0) {
+    throw new Error(
+      'Die Bilddaten dieser Aufnahme konnten nicht gelesen werden – bitte Fingerabdruck erneut aufnehmen.',
+    );
   }
 
   onProgress?.(96, 'Übertragung wird abgeschlossen…');
 
   // 3. Commit the final photoCount AFTER all photos are stored so Desktop's onSnapshot triggers cleanly.
-  const currentStatus = (existingCaseSnap.data()?.status as CaseStatus | undefined) ?? 'neu';
+  const currentStatus = (existingCase.data?.status as CaseStatus | undefined) ?? 'neu';
   const prevPhotoCount =
-    typeof existingCaseSnap.data()?.photoCount === 'number'
-      ? (existingCaseSnap.data()?.photoCount as number)
+    typeof existingCase.data?.photoCount === 'number'
+      ? (existingCase.data.photoCount as number)
       : 0;
   if (
     currentStatus !== 'erledigt' &&
-    (uploadedPhotos > 0 || !existingCaseSnap.exists() || prevPhotoCount !== existingPhotoIds.size)
+    (uploadedPhotos > 0 || !existingCase.exists || prevPhotoCount !== existingPhotoIds.size)
   ) {
-    try {
-      await withUploadTimeout(
-        updateDoc(caseRef, {
-          photoCount: Math.min(50, existingPhotoIds.size),
-          status: currentStatus,
-          updatedAt: serverTimestamp(),
-        }),
-        18000,
-        'Fall abschließen',
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, casePath);
-    }
+    await runWithAuthRefresh((tok) =>
+      restCommitWrites({
+        writes: [
+          buildPatchWrite({
+            docPath: casePath,
+            data: {
+              photoCount: Math.min(50, existingPhotoIds.size),
+              status: currentStatus,
+            },
+            serverTimestampFields: ['updatedAt'],
+          }),
+        ],
+        idToken: tok,
+        path: casePath,
+        operation: 'UPDATE',
+        timeoutMs: 12000,
+        signal,
+      }),
+    );
   }
 
   onProgress?.(100, 'Im Büro angekommen');

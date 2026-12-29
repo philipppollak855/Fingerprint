@@ -31,6 +31,8 @@ function safeFileSegment(raw: string): string {
   return (raw || 'item').replace(/[^A-Za-z0-9_-]+/g, '_');
 }
 
+const writtenNativePaths = new Set<string>();
+
 /**
  * On native Android/iOS (Capacitor), stores unmodified full-resolution fingerprint photos
  * inside the app's private Directory.Data folder (invisible to the public photo gallery and
@@ -54,6 +56,13 @@ async function offloadOriginalsToNativeFs(cases: FieldCase[]): Promise<FieldCase
       }
 
       const relPath = `tresor/${safeFileSegment(fieldCase.caseId)}/${safeFileSegment(cap.captureId)}.jpg`;
+      if (writtenNativePaths.has(relPath)) {
+        storedCaptures.push({
+          ...cap,
+          originalDataUrl: `${NATIVE_REF_PREFIX}${parsed.mime}|${relPath}`,
+        });
+        continue;
+      }
       try {
         await Filesystem.writeFile({
           path: relPath,
@@ -61,6 +70,7 @@ async function offloadOriginalsToNativeFs(cases: FieldCase[]): Promise<FieldCase
           directory: Directory.Data,
           recursive: true,
         });
+        writtenNativePaths.add(relPath);
         storedCaptures.push({
           ...cap,
           originalDataUrl: `${NATIVE_REF_PREFIX}${parsed.mime}|${relPath}`,

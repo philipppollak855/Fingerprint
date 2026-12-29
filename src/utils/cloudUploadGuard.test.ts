@@ -114,5 +114,14 @@ describe('cloudUploadGuard', () => {
     assert.ok(jsonDiag?.includes('CREATE'));
     assert.ok(jsonDiag?.includes('photos/cap-1'));
     assert.ok(jsonDiag?.includes('Missing or insufficient permissions'));
+
+    const restDiag = extractCloudErrorDiagnostic({
+      httpStatus: 403,
+      firestoreStatus: 'PERMISSION_DENIED',
+      operation: 'CREATE',
+      path: 'cases/FA-2026-200/photos/cap-2',
+      message: 'Missing or insufficient permissions.',
+    });
+    assert.equal(restDiag, 'CREATE · photos/cap-2 · PERMISSION_DENIED (403)');
   });
 });

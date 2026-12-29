@@ -116,6 +116,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
   const lastRootBackTapRef = useRef<number>(0);
   const exitHintTimerRef = useRef<number | null>(null);
   const syncInFlightRef = useRef<Set<string>>(new Set());
+  const syncAbortControllersRef = useRef<Map<string, AbortController>>(new Map());
 
   const casesRef = useRef<FieldCase[]>(cases);
   const settingsRef = useRef<FieldSettings>(settings);
@@ -264,7 +265,15 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
     [activeCaseId, cases],
   );
 
-  // Cloud-first production transfer runner (24/7 Firebase Cloud Sync without needing a running office PC)
+  const cancelSyncForCase = useCallback((caseId: string) => {
+    const controller = syncAbortControllersRef.current.get(caseId);
+    if (controller) {
+      controller.abort();
+      syncAbortControllersRef.current.delete(caseId);
+    }
+  }, []);
+
+  // Cloud-first production transfer runner (24/7 Firebase Cloud Sync via direct stateless HTTPS REST)
   const runSyncForCase = useCallback(
     async (caseId: string, overrideUser?: User | null) => {
       if (syncInFlightRef.current.has(caseId)) return;
@@ -298,6 +307,8 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         return;
       }
 
+      const abortController = new AbortController();
+      syncAbortControllersRef.current.set(caseId, abortController);
       syncInFlightRef.current.add(caseId);
       setCases((prev) =>
         prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'syncing' } : c)),
@@ -314,7 +325,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       });
 
       try {
-        const totalTimeoutMs = Math.max(60000, target.captures.length * 30000 + 25000);
+        const totalTimeoutMs = Math.max(45000, target.captures.length * 25000 + 20000);
         const cloudRes = await withUploadTimeout(
           uploadFieldCaseToCloud(
             target,
@@ -327,6 +338,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
                 setSyncDetailMap((prev) => ({ ...prev, [caseId]: detail }));
               }
             },
+            abortController.signal,
           ),
           totalTimeoutMs,
           'Gesamtübertragung',
@@ -347,6 +359,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         );
         setSyncNoticeMap((prev) => ({ ...prev, [caseId]: cloudRes.message }));
       } catch (err) {
+        abortController.abort();
         console.warn('[CloudSync] Fall-Übertragung abgebrochen:', err);
         setCases((prev) =>
           prev.map((c) => (c.caseId === caseId ? { ...c, syncStatus: 'local_saved' } : c)),
@@ -356,6 +369,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           [caseId]: formatCloudSyncError(err),
         }));
       } finally {
+        syncAbortControllersRef.current.delete(caseId);
         syncInFlightRef.current.delete(caseId);
         setSyncProgressMap((prev) => {
           const next = { ...prev };
@@ -739,6 +753,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
         <CaseDetailView
           fieldCase={activeCase}
           syncProgress={syncProgressMap[activeCase.caseId]}
+          syncDetail={syncDetailMap[activeCase.caseId] ?? null}
           syncNotice={syncNoticeMap[activeCase.caseId] ?? null}
           cloudUserEmail={user?.email ?? null}
           cloudSigningIn={isSigningIn}
@@ -757,6 +772,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
           onDeleteCaptureGroup={(groupId) => void handleDeleteCaptureGroup(groupId)}
           onDeleteCase={() => void handleDeleteCase(activeCase.caseId)}
           onSendToOffice={() => void runSyncForCase(activeCase.caseId)}
+          onCancelSync={() => cancelSyncForCase(activeCase.caseId)}
         />
       )}
 
@@ -781,15 +797,24 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
                     ? 'Im Büro angekommen'
                     : 'Sicher lokal gesichert'}
               </h1>
-              <p className="text-sm leading-relaxed text-[#5F5C55]">
-                {activeCase.syncStatus === 'syncing'
-                  ? syncDetailMap[activeCase.caseId] ||
-                    `Die Aufnahmen für ${formatSortedPersonName(activeCase)} werden gerade übertragen.`
-                  : syncNoticeMap[activeCase.caseId] ||
-                    `Alle ${activeCase.captures.length} ${
-                      activeCase.captures.length === 1 ? 'Abdruck' : 'Abdrücke'
-                    } für ${formatSortedPersonName(activeCase)} sind sicher hinterlegt.`}
-              </p>
+              {activeCase.syncStatus === 'local_saved' && syncNoticeMap[activeCase.caseId] ? (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-[#F0D5B2] bg-[#FDF6EC] px-3 py-2 text-xs leading-relaxed font-medium text-[#8A4F10]"
+                >
+                  {syncNoticeMap[activeCase.caseId]}
+                </p>
+              ) : (
+                <p className="text-sm leading-relaxed text-[#5F5C55]">
+                  {activeCase.syncStatus === 'syncing'
+                    ? syncDetailMap[activeCase.caseId] ||
+                      `Die Aufnahmen für ${formatSortedPersonName(activeCase)} werden gerade übertragen.`
+                    : syncNoticeMap[activeCase.caseId] ||
+                      `Alle ${activeCase.captures.length} ${
+                        activeCase.captures.length === 1 ? 'Abdruck' : 'Abdrücke'
+                      } für ${formatSortedPersonName(activeCase)} sind sicher hinterlegt.`}
+                </p>
+              )}
             </div>
 
             {activeCase.syncStatus === 'syncing' &&
@@ -801,9 +826,16 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
                       style={{ width: `${syncProgressMap[activeCase.caseId]}%` }}
                     />
                   </div>
-                  <p className="text-xs font-medium text-[#1D5488] tabular-nums">
-                    {syncProgressMap[activeCase.caseId]} %
-                  </p>
+                  <div className="flex items-center justify-between text-xs font-medium text-[#1D5488] tabular-nums">
+                    <span>{syncProgressMap[activeCase.caseId]} %</span>
+                    <button
+                      type="button"
+                      onClick={() => cancelSyncForCase(activeCase.caseId)}
+                      className="rounded-lg px-2 py-0.5 text-[11px] font-semibold text-[#6E6A61] hover:bg-[#F2EFE8] hover:text-[#23221F]"
+                    >
+                      Abbrechen
+                    </button>
+                  </div>
                 </div>
               )}
 

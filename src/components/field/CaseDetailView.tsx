@@ -26,6 +26,7 @@ import { SyncStatusBadge } from './VaultHome';
 interface CaseDetailViewProps {
   fieldCase: FieldCase;
   syncProgress?: number;
+  syncDetail?: string | null;
   syncNotice?: string | null;
   cloudUserEmail?: string | null;
   cloudSigningIn?: boolean;
@@ -37,11 +38,13 @@ interface CaseDetailViewProps {
   onDeleteCaptureGroup?: (captureGroupId: string) => void;
   onDeleteCase?: () => void;
   onSendToOffice: () => void;
+  onCancelSync?: () => void;
 }
 
 export function CaseDetailView({
   fieldCase,
   syncProgress,
+  syncDetail,
   syncNotice,
   cloudUserEmail,
   cloudSigningIn = false,
@@ -53,6 +56,7 @@ export function CaseDetailView({
   onDeleteCaptureGroup,
   onDeleteCase,
   onSendToOffice,
+  onCancelSync,
 }: CaseDetailViewProps) {
   const [showContrastMap, setShowContrastMap] = useState<Record<string, boolean>>({});
   const [selectedGroupAngle, setSelectedGroupAngle] = useState<Record<string, number>>({});
@@ -150,12 +154,62 @@ export function CaseDetailView({
       <main className="flex flex-1 min-h-0 flex-col gap-2.5 px-3.5 py-2.5 lg:hidden">
         {mobileTab === 0 ? (
           <>
-            {/* Compact status strip */}
-            <div className="shrink-0 flex items-center justify-between gap-2 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2">
-              <SyncStatusBadge status={fieldCase.syncStatus} />
-              <span className="truncate text-[11px] text-[#6E6A61] tabular-nums">
-                {formatGermanDateTime(fieldCase.createdAt)}
-              </span>
+            {/* Compact status strip + live upload feedback always visible on Tab 0 */}
+            <div className="shrink-0 space-y-1.5 rounded-xl border border-[#E5E0D5] bg-white px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <SyncStatusBadge status={fieldCase.syncStatus} />
+                <span className="truncate text-[11px] text-[#6E6A61] tabular-nums">
+                  {formatGermanDateTime(fieldCase.createdAt)}
+                </span>
+              </div>
+
+              {isSyncing && typeof syncProgress === 'number' && (
+                <div className="space-y-1 pt-0.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#1D5488]">
+                    <span className="truncate">{syncDetail || 'Wird ans Büro übertragen…'}</span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="tabular-nums">{syncProgress} %</span>
+                      {onCancelSync && (
+                        <button
+                          type="button"
+                          onClick={onCancelSync}
+                          className="rounded-md bg-[#F2EFE8] px-1.5 py-0.5 text-[10px] font-semibold text-[#4D4A44]"
+                        >
+                          Abbrechen
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E3EDF7]">
+                    <div
+                      className="h-full rounded-full bg-[#2563A6] transition-all duration-200"
+                      style={{ width: `${syncProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {cloudAuthError && (
+                <p
+                  role="alert"
+                  className="rounded-lg bg-[#FDF2F2] px-2.5 py-1.5 text-[11px] font-medium text-[#8A2220]"
+                >
+                  {cloudAuthError}
+                </p>
+              )}
+
+              {!isSyncing && syncNotice && (
+                <p
+                  role={fieldCase.syncStatus === 'synced' ? 'status' : 'alert'}
+                  className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-snug font-medium ${
+                    fieldCase.syncStatus === 'synced'
+                      ? 'bg-[#F2F7F4] text-[#244E36]'
+                      : 'border border-[#F0D5B2] bg-[#FDF6EC] text-[#8A4F10]'
+                  }`}
+                >
+                  {syncNotice}
+                </p>
+              )}
             </div>
 
             {/* Single-stage capture viewer */}
@@ -304,9 +358,20 @@ export function CaseDetailView({
 
                 {isSyncing && typeof syncProgress === 'number' && (
                   <div className="space-y-1">
-                    <div className="flex justify-between text-[11px] font-medium text-[#1D5488]">
-                      <span>Wird ans Büro übertragen…</span>
-                      <span className="tabular-nums">{syncProgress} %</span>
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#1D5488]">
+                      <span className="truncate">{syncDetail || 'Wird ans Büro übertragen…'}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="tabular-nums">{syncProgress} %</span>
+                        {onCancelSync && (
+                          <button
+                            type="button"
+                            onClick={onCancelSync}
+                            className="rounded-md bg-[#F2EFE8] px-1.5 py-0.5 text-[10px] font-semibold text-[#4D4A44]"
+                          >
+                            Abbrechen
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#E3EDF7]">
                       <div
@@ -324,7 +389,14 @@ export function CaseDetailView({
                 )}
 
                 {syncNotice && (
-                  <p role="status" className="rounded-xl bg-[#F2F7F4] px-3 py-2 text-xs text-[#244E36]">
+                  <p
+                    role={fieldCase.syncStatus === 'synced' ? 'status' : 'alert'}
+                    className={`rounded-xl px-3 py-2 text-xs leading-relaxed font-medium ${
+                      fieldCase.syncStatus === 'synced'
+                        ? 'bg-[#F2F7F4] text-[#244E36]'
+                        : 'border border-[#F0D5B2] bg-[#FDF6EC] text-[#8A4F10]'
+                    }`}
+                  >
                     {syncNotice}
                   </p>
                 )}
@@ -476,9 +548,20 @@ export function CaseDetailView({
 
           {isSyncing && typeof syncProgress === 'number' && (
             <div className="space-y-1.5">
-              <div className="flex justify-between text-xs font-medium text-[#1D5488]">
-                <span>Abdrücke werden verschlüsselt ans Büro übertragen…</span>
-                <span className="tabular-nums">{syncProgress} %</span>
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-[#1D5488]">
+                <span>{syncDetail || 'Abdrücke werden verschlüsselt ans Büro übertragen…'}</span>
+                <div className="flex items-center gap-2.5">
+                  <span className="tabular-nums">{syncProgress} %</span>
+                  {onCancelSync && (
+                    <button
+                      type="button"
+                      onClick={onCancelSync}
+                      className="rounded-lg border border-[#DCD6C9] bg-white px-2 py-0.5 text-[11px] font-semibold text-[#4D4A44] hover:bg-[#F2EFE8]"
+                    >
+                      Abbrechen
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="h-2 w-full overflow-hidden rounded-full bg-[#E3EDF7]">
                 <div
@@ -500,8 +583,12 @@ export function CaseDetailView({
 
           {syncNotice && (
             <div
-              role="status"
-              className="rounded-xl border border-[#DCE5DF] bg-[#F2F7F4] px-4 py-3 text-sm text-[#244E36]"
+              role={fieldCase.syncStatus === 'synced' ? 'status' : 'alert'}
+              className={`rounded-xl border px-4 py-3 text-sm ${
+                fieldCase.syncStatus === 'synced'
+                  ? 'border-[#DCE5DF] bg-[#F2F7F4] text-[#244E36]'
+                  : 'border-[#F0D5B2] bg-[#FDF6EC] text-[#8A4F10]'
+              }`}
             >
               {syncNotice}
             </div>

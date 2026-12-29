@@ -117,6 +117,29 @@ export function extractCloudErrorDiagnostic(err: unknown): string | null {
     return `Zeitüberschreitung · ${err.step}`;
   }
 
+  if (
+    err &&
+    typeof err === 'object' &&
+    'firestoreStatus' in err &&
+    typeof (err as { firestoreStatus?: unknown }).firestoreStatus === 'string'
+  ) {
+    const restErr = err as {
+      httpStatus?: number;
+      firestoreStatus: string;
+      operation?: string;
+      path?: string;
+      message?: string;
+    };
+    const pathTail = restErr.path
+      ? restErr.path.split('/').filter(Boolean).slice(-2).join('/')
+      : '';
+    const codeTag =
+      typeof restErr.httpStatus === 'number' && restErr.httpStatus > 0
+        ? `${restErr.firestoreStatus} (${restErr.httpStatus})`
+        : restErr.firestoreStatus;
+    return [restErr.operation, pathTail, codeTag].filter(Boolean).join(' · ') || null;
+  }
+
   const raw = err instanceof Error ? err.message : String(err ?? '');
   if (!raw.trim()) return null;
 

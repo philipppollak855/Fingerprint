@@ -240,6 +240,9 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let cancelled = false;
     reconcilingLossRef.current = null;
     setTeamLoading(true);
+    const loadingGuard = window.setTimeout(() => {
+      if (!cancelled) setTeamLoading(false);
+    }, 5000);
 
     const unsubDetails = subscribeTeamDetails(
       profileTeamId,
@@ -247,6 +250,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
       (nextTeam) => {
         if (cancelled) return;
         if (nextTeam) {
+          window.clearTimeout(loadingGuard);
           setTeam(nextTeam);
           setTeamLoading(false);
         }
@@ -264,6 +268,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (reconcilingLossRef.current === profileTeamId) return;
         reconcilingLossRef.current = profileTeamId;
         clearPersistedTeamBackup(user.uid);
+        window.clearTimeout(loadingGuard);
         setTeam(null);
         setMembers([]);
         setOutgoingInvites([]);
@@ -276,6 +281,7 @@ export const TeamProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     return () => {
       cancelled = true;
+      window.clearTimeout(loadingGuard);
       unsubDetails();
     };
   }, [user, profileTeamId]);
