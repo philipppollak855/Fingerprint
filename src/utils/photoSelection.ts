@@ -66,6 +66,10 @@ export function mergeCloudCasePhotosPreservingLocal({
         keepLocalEdits || typeof localP.excludedFromFusion === 'boolean'
           ? localP.excludedFromFusion
           : cloudP.excludedFromFusion,
+      forcedIntoFusion:
+        keepLocalEdits || typeof localP.forcedIntoFusion === 'boolean'
+          ? localP.forcedIntoFusion
+          : cloudP.forcedIntoFusion,
       selectedForProcessing: keepLocalEdits
         ? localP.selectedForProcessing
         : cloudP.selectedForProcessing,

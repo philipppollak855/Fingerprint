@@ -33,6 +33,8 @@ export interface FusionInputFrame {
   angleDeltaDeg?: number;
   torchUsed?: boolean;
   excludedByUser?: boolean;
+  /** Fuse this frame even when it fails the alignment quality gate */
+  forceIncluded?: boolean;
 }
 
 export interface FrameAlignmentTransform {
@@ -123,11 +125,58 @@ export interface FuseSeriesOptions {
 
 export const ALIGNMENT_MIN_NCC = 0.22;
 export const ALIGNMENT_MIN_OVERLAP = 0.40;
+/** Below this NCC the narrow search may have locked onto a wrong offset, so the wide search also runs */
+const ALIGNMENT_CONFIDENT_NCC = 0.45;
+const WIDE_SEARCH_SCALES = [0.65, 0.72, 0.8, 0.9, 1.0, 1.12, 1.25, 1.4, 1.55];
 export const LOCAL_PATCH_MIN_NCC = 0.25;
 export const LOCAL_PATCH_MAX_SHIFT_PX = 6;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+/**
+ * Aspect-preserving resize onto a dstW×dstH canvas; the remainder is filled with the
+ * source's mean border color so it reads as background.
+ */
+export function fitRgbaToCanvas(
+  src: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): Uint8ClampedArray {
+  const scale = Math.min(dstW / srcW, dstH / srcH);
+  const w = Math.max(1, Math.min(dstW, Math.round(srcW * scale)));
+  const h = Math.max(1, Math.min(dstH, Math.round(srcH * scale)));
+  const resized = resizeRgbaBilinear(src, srcW, srcH, w, h);
+  if (w === dstW && h === dstH) return resized;
+
+  const sum = [0, 0, 0];
+  let count = 0;
+  for (let y = 0; y < h; y++) {
+    const step = y === 0 || y === h - 1 ? 1 : Math.max(1, w - 1);
+    for (let x = 0; x < w; x += step) {
+      const p = (y * w + x) * 4;
+      sum[0] += resized[p];
+      sum[1] += resized[p + 1];
+      sum[2] += resized[p + 2];
+      count++;
+    }
+  }
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  for (let p = 0; p < out.length; p += 4) {
+    out[p] = sum[0] / count;
+    out[p + 1] = sum[1] / count;
+    out[p + 2] = sum[2] / count;
+    out[p + 3] = 255;
+  }
+  const offX = Math.floor((dstW - w) / 2);
+  const offY = Math.floor((dstH - h) / 2);
+  for (let y = 0; y < h; y++) {
+    out.set(resized.subarray(y * w * 4, (y + 1) * w * 4), ((y + offY) * dstW + offX) * 4);
+  }
+  return out;
 }
 
 /**
@@ -592,8 +641,10 @@ function alignMovingFrameGlobal(params: {
   moving: PreGaborRidgeComponents;
   movingPrepared: ReturnType<typeof buildMaskAndMaskedSignal>;
   movingMeta: FusionInputFrame;
+  /** Full-range translation + scale + rotation search for independently taken photos */
+  wide?: boolean;
 }): FrameAlignmentTransform {
-  const { anchor, anchorPrepared, moving, movingPrepared, movingMeta } = params;
+  const { anchor, anchorPrepared, moving, movingPrepared, movingMeta, wide = false } = params;
   const { width, height } = anchor;
   const minDim = Math.min(width, height);
   const imgCx = width * 0.5;
@@ -626,7 +677,58 @@ function alignMovingFrameGlobal(params: {
   }
   const hypotheses: CoarseHypothesis[] = [];
 
-  for (const seed of geoSeeds) {
+  if (wide) {
+    const rotationCenters = allowEasyPolarityFlip ? [0, 90, -90, 180] : [0];
+    const wideShift = Math.round(minDim * 0.3);
+    const wideStep = Math.max(4, Math.round(minDim * 0.05));
+    for (const center of rotationCenters) {
+      for (let dAngle = -48; dAngle <= 48; dAngle += 6) {
+        const ang = center + dAngle;
+        for (const scale of WIDE_SEARCH_SCALES) {
+          const baseT = computeCentroidSeedTranslation({
+            anchorCxPx,
+            anchorCyPx,
+            movingCxPx,
+            movingCyPx,
+            imgCx,
+            imgCy,
+            angleDeg: ang,
+            scale,
+          });
+          let cellBest: CoarseHypothesis | null = null;
+          for (let dy = -wideShift; dy <= wideShift; dy += wideStep) {
+            for (let dx = -wideShift; dx <= wideShift; dx += wideStep) {
+              const tx = baseT.tx + dx;
+              const ty = baseT.ty + dy;
+              const ev = evaluateOrientationFieldScore({
+                anchorVx: anchor.orientVx,
+                anchorVy: anchor.orientVy,
+                anchorValid: anchorPrepared.validMask,
+                anchorPointsX: orientPts.xs,
+                anchorPointsY: orientPts.ys,
+                anchorPointsIdx: orientPts.idxs,
+                movingVx: moving.orientVx,
+                movingVy: moving.orientVy,
+                movingValid: movingPrepared.validMask,
+                width,
+                height,
+                angleDeg: ang,
+                scale,
+                tx,
+                ty,
+              });
+              if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && (!cellBest || ev.score > cellBest.score)) {
+                cellBest = { angleDeg: ang, scale, tx, ty, score: ev.score };
+              }
+            }
+          }
+          if (cellBest) hypotheses.push(cellBest);
+        }
+      }
+    }
+  }
+
+  for (const seed of wide ? [] : geoSeeds) {
     let seedBest: CoarseHypothesis | null = null;
     const halfSweep = geoSeeds.length > 2 ? 15 : 18;
     const scaleProbeFactors =
@@ -712,7 +814,7 @@ function alignMovingFrameGlobal(params: {
     );
     if (!duplicate) {
       topHypotheses.push(h);
-      if (topHypotheses.length >= 5) break;
+      if (topHypotheses.length >= (wide ? 16 : 5)) break;
     }
   }
 
@@ -730,37 +832,41 @@ function alignMovingFrameGlobal(params: {
     Math.min(3, Math.floor((anchor.singleField.ridgeWavelengthPx || 7) * 0.3)),
   );
   const localSpan = Math.max(6, orientShiftStep + 2);
+  const hypScaleFactors = wide ? [0.94, 0.97, 1.0, 1.03, 1.06] : [1.0];
   for (const hyp of topHypotheses) {
-    for (let da = -6; da <= 6; da += 2) {
-      const ang = hyp.angleDeg + da;
-      for (let dy = -localSpan; dy <= localSpan; dy += nyquistStep) {
-        for (let dx = -localSpan; dx <= localSpan; dx += nyquistStep) {
-          const tx = hyp.tx + dx;
-          const ty = hyp.ty + dy;
-          const ev = evaluateGlobalTransformNcc({
-            anchorSig: anchorPrepared.maskedSignal,
-            anchorValid: anchorPrepared.validMask,
-            anchorPointsX: coarsePts.xs,
-            anchorPointsY: coarsePts.ys,
-            anchorPointsIdx: coarsePts.idxs,
-            movingSig: movingPrepared.maskedSignal,
-            movingValid: movingPrepared.validMask,
-            width,
-            height,
-            angleDeg: ang,
-            scale: hyp.scale,
-            tx,
-            ty,
-          });
-          const obj = scoreSignedNcc(ev.signedNcc, allowEasyPolarityFlip);
-          if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && obj > bestObjScore) {
-            bestObjScore = obj;
-            bestSignedNcc = ev.signedNcc;
-            bestAngle = ang;
-            bestScale = hyp.scale;
-            bestTx = tx;
-            bestTy = ty;
-            bestOverlap = ev.overlapRatio;
+    for (const hypFactor of hypScaleFactors) {
+    const hypScale = hyp.scale * hypFactor;
+      for (let da = -6; da <= 6; da += 2) {
+        const ang = hyp.angleDeg + da;
+        for (let dy = -localSpan; dy <= localSpan; dy += nyquistStep) {
+          for (let dx = -localSpan; dx <= localSpan; dx += nyquistStep) {
+            const tx = hyp.tx + dx;
+            const ty = hyp.ty + dy;
+            const ev = evaluateGlobalTransformNcc({
+              anchorSig: anchorPrepared.maskedSignal,
+              anchorValid: anchorPrepared.validMask,
+              anchorPointsX: coarsePts.xs,
+              anchorPointsY: coarsePts.ys,
+              anchorPointsIdx: coarsePts.idxs,
+              movingSig: movingPrepared.maskedSignal,
+              movingValid: movingPrepared.validMask,
+              width,
+              height,
+              angleDeg: ang,
+              scale: hypScale,
+              tx,
+              ty,
+            });
+            const obj = scoreSignedNcc(ev.signedNcc, allowEasyPolarityFlip);
+            if (ev.overlapRatio >= ALIGNMENT_MIN_OVERLAP && obj > bestObjScore) {
+              bestObjScore = obj;
+              bestSignedNcc = ev.signedNcc;
+              bestAngle = ang;
+              bestScale = hypScale;
+              bestTx = tx;
+              bestTy = ty;
+              bestOverlap = ev.overlapRatio;
+            }
           }
         }
       }
@@ -1258,28 +1364,30 @@ export function fuseFingerprintSeries(
     activeIndices.push(0);
   }
 
-  // Determine common working resolution from the first active frame (max edge <= maxWorkingDim)
-  const refFrame = frames[activeIndices[0]];
-  const scaleToWork = Math.min(1, maxWorkingDim / Math.max(refFrame.width, refFrame.height));
-  const workW = Math.max(64, Math.round(refFrame.width * scaleToWork));
-  const workH = Math.max(64, Math.round(refFrame.height * scaleToWork));
-  const total = workW * workH;
-
-  // Step 1 & 2: Normalize sizes & extract pre-Gabor components per active frame
-  const extractedByIndex = new Map<number, PreGaborRidgeComponents>();
-  for (const idx of activeIndices) {
-    const f = frames[idx];
-    const rgba = resizeRgbaBilinear(f.rgba, f.width, f.height, workW, workH);
-    const comp = extractPreGaborRidgeComponents({
-      rgba,
-      width: workW,
-      height: workH,
-      explicitMask: options.explicitMask,
+  // Step 1 & 2: Extract pre-Gabor components per active frame at its own aspect ratio
+  const workingSize = (f: FusionInputFrame) => {
+    const scale = Math.min(1, maxWorkingDim / Math.max(f.width, f.height));
+    return {
+      width: Math.max(64, Math.round(f.width * scale)),
+      height: Math.max(64, Math.round(f.height * scale)),
+    };
+  };
+  const extract = (
+    f: FusionInputFrame,
+    size: { width: number; height: number },
+    explicitMask?: Partial<FingertipMask> | null,
+  ) =>
+    extractPreGaborRidgeComponents({
+      rgba: fitRgbaToCanvas(f.rgba, f.width, f.height, size.width, size.height),
+      ...size,
+      explicitMask,
       channelMode: options.channelMode ?? 'auto',
       suppressCreases: options.suppressCreases ?? true,
       inkpadMode: options.inkpadMode ?? false,
     });
-    extractedByIndex.set(idx, comp);
+  const extractedByIndex = new Map<number, PreGaborRidgeComponents>();
+  for (const idx of activeIndices) {
+    extractedByIndex.set(idx, extract(frames[idx], workingSize(frames[idx])));
   }
 
   // Step 3: Select geometric anchor & identify best single frame.
@@ -1290,14 +1398,36 @@ export function fuseFingerprintSeries(
 
   let anchorIdx = anchorCandidates[0];
   let bestAnchorScore = -Infinity;
+
+  for (const idx of anchorCandidates) {
+    const d = extractedByIndex.get(idx)!.singleField.diagnostics;
+    const anchorScore =
+      d.readablePercent +
+      0.12 * d.largestCorePercent -
+      0.25 * d.clippedPercent +
+      (frames[idx].seriesRole === 'base' ? 2.5 : 0);
+
+    if (anchorScore > bestAnchorScore) {
+      bestAnchorScore = anchorScore;
+      anchorIdx = idx;
+    }
+  }
+
+  // The caller's mask describes the anchor image only; other frames keep their own segmentation
+  const { width: workW, height: workH } = workingSize(frames[anchorIdx]);
+  const total = workW * workH;
+  if (options.explicitMask) {
+    extractedByIndex.set(
+      anchorIdx,
+      extract(frames[anchorIdx], { width: workW, height: workH }, options.explicitMask),
+    );
+  }
+
   let bestSingleIdx = activeIndices[0];
   let bestSingleReadablePercent = -1;
   let bestSingleCorePercent = -1;
-
   for (const idx of activeIndices) {
-    const f = frames[idx];
-    const comp = extractedByIndex.get(idx)!;
-    const d = comp.singleField.diagnostics;
+    const d = extractedByIndex.get(idx)!.singleField.diagnostics;
     if (
       d.readablePercent > bestSingleReadablePercent ||
       (d.readablePercent === bestSingleReadablePercent && d.largestCorePercent > bestSingleCorePercent)
@@ -1305,17 +1435,6 @@ export function fuseFingerprintSeries(
       bestSingleReadablePercent = d.readablePercent;
       bestSingleCorePercent = d.largestCorePercent;
       bestSingleIdx = idx;
-    }
-    if (!anchorCandidates.includes(idx)) continue;
-    const anchorScore =
-      d.readablePercent +
-      0.12 * d.largestCorePercent -
-      0.25 * d.clippedPercent +
-      (f.seriesRole === 'base' ? 2.5 : 0);
-
-    if (anchorScore > bestAnchorScore) {
-      bestAnchorScore = anchorScore;
-      anchorIdx = idx;
     }
   }
 
@@ -1430,22 +1549,11 @@ export function fuseFingerprintSeries(
     };
   });
 
-  for (const idx of activeIndices) {
-    if (idx === anchorIdx) continue;
-    const movingComp = extractedByIndex.get(idx)!;
-    const movingPrepared = buildMaskAndMaskedSignal(movingComp);
-    const movingMeta = frames[idx];
-
-    const globalTransform = options.aligner
-      ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
-      : alignMovingFrameGlobal({
-          anchor: anchorComp,
-          anchorPrepared,
-          moving: movingComp,
-          movingPrepared,
-          movingMeta,
-        });
-
+  const registerFrame = (
+    movingComp: PreGaborRidgeComponents,
+    movingMeta: FusionInputFrame,
+    globalTransform: FrameAlignmentTransform,
+  ) => {
     // Warp with +1 sign first to execute the hard polarity check strictly on overlapping pixels
     const rawWarped = warpMovingComponents({
       moving: movingComp,
@@ -1516,6 +1624,49 @@ export function fuseFingerprintSeries(
       }
     }
 
+    return { globalTransform, warped: workingWarped, finalNcc, overlapRatio, polarityInverted };
+  };
+
+  let forcedFrameUsed = false;
+  for (const idx of activeIndices) {
+    if (idx === anchorIdx) continue;
+    const movingMeta = frames[idx];
+    let movingComp = extractedByIndex.get(idx)!;
+    if (movingComp.width !== workW || movingComp.height !== workH) {
+      movingComp = extract(movingMeta, { width: workW, height: workH });
+    }
+    const movingPrepared = buildMaskAndMaskedSignal(movingComp);
+    const alignParams = {
+      anchor: anchorComp,
+      anchorPrepared,
+      moving: movingComp,
+      movingPrepared,
+      movingMeta,
+    };
+
+    let result = registerFrame(
+      movingComp,
+      movingMeta,
+      options.aligner
+        ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
+        : alignMovingFrameGlobal(alignParams),
+    );
+    const narrowWeak =
+      result.finalNcc < ALIGNMENT_CONFIDENT_NCC || result.overlapRatio < ALIGNMENT_MIN_OVERLAP;
+    if (narrowWeak && !options.aligner) {
+      const wide = registerFrame(
+        movingComp,
+        movingMeta,
+        alignMovingFrameGlobal({ ...alignParams, wide: true }),
+      );
+      if (wide.finalNcc > result.finalNcc && wide.overlapRatio >= ALIGNMENT_MIN_OVERLAP) {
+        result = wide;
+      }
+    }
+    const passed =
+      result.finalNcc >= ALIGNMENT_MIN_NCC && result.overlapRatio >= ALIGNMENT_MIN_OVERLAP;
+
+    const { globalTransform, warped, finalNcc, overlapRatio, polarityInverted } = result;
     const report = memberReports[idx];
     report.alignmentNcc = Math.round(finalNcc * 1000) / 1000;
     report.polarityInverted = polarityInverted;
@@ -1525,10 +1676,13 @@ export function fuseFingerprintSeries(
     report.estimatedTy = globalTransform.ty;
     report.overlapRatio = Math.round(overlapRatio * 1000) / 1000;
 
-    // Alignment Quality Gate
-    if (finalNcc < ALIGNMENT_MIN_NCC || overlapRatio < ALIGNMENT_MIN_OVERLAP) {
-      report.status = 'excluded_alignment';
-      continue;
+    // Alignment Quality Gate (the user may override it per frame)
+    if (!passed) {
+      if (!movingMeta.forceIncluded) {
+        report.status = 'excluded_alignment';
+        continue;
+      }
+      forcedFrameUsed = true;
     }
 
     report.status = 'aligned';
@@ -1536,12 +1690,12 @@ export function fuseFingerprintSeries(
     alignedSources.push({
       frameIndex: idx,
       alignWeight,
-      norm: workingWarped.norm,
-      conf: workingWarped.conf,
-      glare: workingWarped.glare,
-      crease: workingWarped.crease,
-      orientVx: workingWarped.orientVx,
-      orientVy: workingWarped.orientVy,
+      norm: warped.norm,
+      conf: warped.conf,
+      glare: warped.glare,
+      crease: warped.crease,
+      orientVx: warped.orientVx,
+      orientVy: warped.orientVy,
     });
   }
 
@@ -1632,9 +1786,10 @@ export function fuseFingerprintSeries(
 
   const buildBestSingleFallback = (): FusedSeriesResult => {
     const bestPrepared = buildMaskAndMaskedSignal(bestSingleComp);
-    const fbResidual = new Uint8Array(total);
-    const fbOwnerMap = new Uint8Array(total).fill(255);
-    for (let i = 0; i < total; i++) {
+    const fbTotal = bestSingleComp.width * bestSingleComp.height;
+    const fbResidual = new Uint8Array(fbTotal);
+    const fbOwnerMap = new Uint8Array(fbTotal).fill(255);
+    for (let i = 0; i < fbTotal; i++) {
       if (bestPrepared.insideMask[i] !== 1) continue;
       if (bestSingleComp.glareMask[i] === 1 || bestSingleComp.preGaborConf[i] <= 1e-4) {
         fbResidual[i] = 1;
@@ -1649,8 +1804,8 @@ export function fuseFingerprintSeries(
     }));
     const bestReadable = bestSingleComp.singleField.diagnostics.readablePercent;
     return {
-      width: workW,
-      height: workH,
+      width: bestSingleComp.width,
+      height: bestSingleComp.height,
       field: bestSingleComp.singleField,
       preGaborConfidence: bestSingleComp.preGaborConf,
       residualUnreadableMask: fbResidual,
@@ -1695,7 +1850,7 @@ export function fuseFingerprintSeries(
   const fusedReadablePercent = fusedField.diagnostics.readablePercent;
 
   // Hard Non-Degradation Law #2: Fusion may NEVER return a worse result than the best single frame!
-  if (fusedReadablePercent < bestSingleReadablePercent) {
+  if (fusedReadablePercent < bestSingleReadablePercent && !forcedFrameUsed) {
     return buildBestSingleFallback();
   }
 

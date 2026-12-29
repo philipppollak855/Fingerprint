@@ -98,6 +98,11 @@ import {
   type InitialGlareGrid,
   type LiveCoverageGain,
 } from '../../field/coverageTracker';
+import {
+  extractSeriesFrameOutline,
+  mapOutlineToViewport,
+  type SeriesFrameOutline,
+} from '../../field/seriesOutline';
 import { useRelativeOrientation } from '../../hooks/useRelativeOrientation';
 import type { ForensicDiagnostics, RidgeChannelMode } from '../../utils/fingerprintExtractor';
 import type { FingerprintPattern } from '../../utils/fingerprintGenerator';
@@ -141,8 +146,38 @@ interface CameraAssistantViewProps {
 
 const LINE_MODE_INTERVAL_MS = 42; // ~24 FPS keeps mobile GPU & CPU smooth with near-zero latency
 const AE_SETTLING_COOLDOWN_MS = 1600; // Wait >=1.5s after any EV change for Android AE loop to settle
+/** Minimum time to place the finger after arming a manual series before auto-capture */
+const SERIES_ARM_DELAY_MS = 1500;
 const DEMO_PATTERNS: FingerprintPattern[] = ['whorl', 'loop-right', 'loop-left', 'arch'];
 const PREFERRED_LENS_STORAGE_KEY = 'abdruckmobil_preferred_lens_v1';
+
+/** Traces the shot within the preview's aspect ratio (a high-res still may show more than the video). */
+function outlineFromSnapshot(
+  source: HTMLCanvasElement,
+  previewAspect: number,
+): SeriesFrameOutline | null {
+  const cropW = Math.min(source.width, source.height * previewAspect);
+  const cropH = Math.min(source.height, source.width / previewAspect);
+  const scale = Math.min(1, 480 / Math.max(cropW, cropH));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(cropW * scale);
+  canvas.height = Math.round(cropH * scale);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(
+    source,
+    (source.width - cropW) / 2,
+    (source.height - cropH) / 2,
+    cropW,
+    cropH,
+    0,
+    0,
+    canvas.width,
+    canvas.height,
+  );
+  const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  return extractSeriesFrameOutline(data, canvas.width, canvas.height);
+}
 
 async function captureHighResStillViaImageCapture(
   track: MediaStreamTrack | undefined,
@@ -297,6 +332,11 @@ export function CameraAssistantView({
   const seriesStepEnteredAtRef = useRef<number>(0);
   const steadyNonGreenSinceRef = useRef<number | null>(null);
   const pendingManualSeriesRef = useRef<boolean>(false);
+  const seriesArmedAtRef = useRef<number>(0);
+  const [seriesArmed, setSeriesArmed] = useState(false);
+  const [baseOutline, setBaseOutline] = useState<(SeriesFrameOutline & { zoom: number }) | null>(
+    null,
+  );
   const seriesEmittedRef = useRef<boolean>(false);
   const gapClosedTimerRef = useRef<number | null>(null);
   const orientationRef = useRef(orientation);
@@ -553,6 +593,21 @@ export function CameraAssistantView({
    * 3. If sharp -> brief green confirmation -> proceeds to Review.
    * 4. If slightly blurred by hand movement -> brief refocus notice, fires autofocus, and smoothly resumes live camera.
    */
+  const armSeries = () => {
+    pendingManualSeriesRef.current = true;
+    seriesArmedAtRef.current = performance.now();
+    greenSinceRef.current = null;
+    lastGreenAtRef.current = null;
+    steadyNonGreenSinceRef.current = null;
+    setHoldProgress(0);
+    setSeriesArmed(true);
+  };
+
+  const disarmSeries = () => {
+    pendingManualSeriesRef.current = false;
+    setSeriesArmed(false);
+  };
+
   const triggerCapture = useCallback(
     async (manualTrigger = false) => {
       if (capturingRef.current) return;
@@ -955,7 +1010,7 @@ export function CameraAssistantView({
         });
 
         const manualSeriesRequested = pendingManualSeriesRef.current;
-        pendingManualSeriesRef.current = false;
+        disarmSeries();
 
         if (!hardCaseEval.shouldEscalate && !manualSeriesRequested) {
           resetAdaptiveEv();
@@ -1000,6 +1055,11 @@ export function CameraAssistantView({
           baseSeriesGeoRef.current = fallbackGeo;
           setBaseSeriesGeo(fallbackGeo);
         }
+        const outline =
+          snapshotCanvas && video
+            ? outlineFromSnapshot(snapshotCanvas, video.videoWidth / video.videoHeight)
+            : null;
+        setBaseOutline(outline ? { ...outline, zoom: zoomRef.current } : null);
         smoothedScaleRef.current = 1;
         setSmoothedScaleRatio(1);
         setLiveSeriesGeo(null);
@@ -1812,6 +1872,9 @@ export function CameraAssistantView({
             activePhase === 'series_tilt_left' ||
             activePhase === 'series_tilt_right' ||
             activePhase === 'series_torch_rot90';
+          const isArmDelayActive =
+            pendingManualSeriesRef.current &&
+            now - seriesArmedAtRef.current < SERIES_ARM_DELAY_MS;
           const isModalPaused =
             settingsSheetOpenRef.current ||
             activePhase === 'series_offer' ||
@@ -1839,7 +1902,7 @@ export function CameraAssistantView({
           }
 
           // Live stall check in single_idle: calmly offer series after >=3500ms on glare/ridge/dark (NOT focus)
-          if (activePhase === 'single_idle') {
+          if (activePhase === 'single_idle' && !pendingManualSeriesRef.current) {
             if (result.steadyOk && result.state !== 'green') {
               if (steadyNonGreenSinceRef.current === null) {
                 steadyNonGreenSinceRef.current = now;
@@ -1994,6 +2057,7 @@ export function CameraAssistantView({
           const allowAutoTriggerHere =
             autoTriggerRef.current &&
             !isModalPaused &&
+            !isArmDelayActive &&
             (!inActiveSeries || seriesGateSatisfied);
 
           if (allowAutoTriggerHere) {
@@ -2102,10 +2166,9 @@ export function CameraAssistantView({
     const initialSensorMode: SeriesSensorMode = perm === 'granted' ? 'gyro' : 'manual_visual';
 
     if (seriesStateRef.current.shots.length === 0) {
-      // Offered during live stall before Shot 1 -> capture base shot first, then step straight into tilt_left
-      pendingManualSeriesRef.current = true;
+      // Offered during live stall before Shot 1 -> let the user align first, then step into tilt_left
       dispatchSeries({ type: 'DECLINE_SERIES_KEEP_BASE' });
-      void triggerCapture(true);
+      armSeries();
       return;
     }
 
@@ -2132,8 +2195,7 @@ export function CameraAssistantView({
   const handleManualStartSeries = async () => {
     if (capturingRef.current || isSeriesActivePhase(seriesStateRef.current.phase)) return;
     await orientation.requestPermission();
-    pendingManualSeriesRef.current = true;
-    void triggerCapture(true);
+    armSeries();
   };
 
   const handleSkipCurrentSeriesStep = () => {
@@ -2175,6 +2237,7 @@ export function CameraAssistantView({
   };
 
   const handleSafeCancel = () => {
+    disarmSeries();
     setTorchOn(false);
     if (seriesStateRef.current.shots.length > 0 && isSeriesActivePhase(seriesStateRef.current.phase)) {
       const next = dispatchSeries({ type: 'CANCEL_SERIES' });
@@ -2239,6 +2302,27 @@ export function CameraAssistantView({
       ? baseSeriesGeo.contourPoints
       : buildFallbackEllipseContour()
     : null;
+
+  const firstShotOutlinePoints =
+    inActiveSeriesStep && baseOutline
+      ? mapOutlineToViewport(baseOutline, viewport.w, viewport.h)
+          .map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+          .join(' ')
+      : null;
+
+  // Follows later zoom changes around the preview center and turns with the rot90 step
+  let firstShotOutlineTransform: string | undefined;
+  if (baseOutline && firstShotOutlinePoints) {
+    const zoomRatio = currentZoom / baseOutline.zoom;
+    const points = mapOutlineToViewport(baseOutline, viewport.w, viewport.h);
+    const cx = points.reduce((sum, p) => sum + p.x, 0) / points.length;
+    const cy = points.reduce((sum, p) => sum + p.y, 0) / points.length;
+    firstShotOutlineTransform = [
+      `translate(${viewport.w / 2} ${viewport.h / 2}) scale(${zoomRatio})`,
+      `translate(${-viewport.w / 2} ${-viewport.h / 2})`,
+      activeSeriesRole === 'torch_rot90' ? `rotate(90 ${cx} ${cy})` : '',
+    ].join(' ');
+  }
 
   const dashedContourSvgPoints = activeContourPoints
     ? activeContourPoints
@@ -2359,6 +2443,29 @@ export function CameraAssistantView({
             mask="url(#finger-oval-cutout)"
           />
 
+          {/* Solid outline of the first shot, placed exactly where it was captured */}
+          {firstShotOutlinePoints && !frozenFrameDataUrl && (
+            <g
+              data-testid="camera-series-first-shot-outline"
+              transform={firstShotOutlineTransform}
+              fill="none"
+              strokeLinejoin="round"
+            >
+              <polygon
+                points={firstShotOutlinePoints}
+                stroke="rgba(0, 0, 0, 0.75)"
+                strokeWidth="7"
+                vectorEffect="non-scaling-stroke"
+              />
+              <polygon
+                points={firstShotOutlinePoints}
+                stroke="#22D3EE"
+                strokeWidth="3"
+                vectorEffect="non-scaling-stroke"
+              />
+            </g>
+          )}
+
           {/* High-contrast double-stroke target outline + position crosshair during guided series (steps 2–4) */}
           {dashedContourSvgPoints && !frozenFrameDataUrl && (
             <g
@@ -2372,26 +2479,30 @@ export function CameraAssistantView({
                     : undefined
                 }
               >
-                {/* Dark backing shadow stroke for guaranteed visibility on bright skin & dark gloves */}
-                <polygon
-                  points={dashedContourSvgPoints}
-                  fill="none"
-                  stroke="rgba(0, 0, 0, 0.65)"
-                  strokeWidth="5"
-                  strokeDasharray="8 6"
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                />
-                {/* Crisp high-contrast primary dashed contour (green when scale+position OK, amber when adjusting) */}
-                <polygon
-                  points={dashedContourSvgPoints}
-                  fill="none"
-                  stroke={seriesGeometryOk ? '#22C55E' : '#F59E0B'}
-                  strokeWidth="2.6"
-                  strokeDasharray="8 6"
-                  strokeLinejoin="round"
-                  strokeLinecap="round"
-                />
+                {!firstShotOutlinePoints && (
+                  <>
+                    {/* Dark backing shadow stroke for guaranteed visibility on bright skin & dark gloves */}
+                    <polygon
+                      points={dashedContourSvgPoints}
+                      fill="none"
+                      stroke="rgba(0, 0, 0, 0.65)"
+                      strokeWidth="5"
+                      strokeDasharray="8 6"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                    {/* Crisp high-contrast primary dashed contour (green when scale+position OK, amber when adjusting) */}
+                    <polygon
+                      points={dashedContourSvgPoints}
+                      fill="none"
+                      stroke={seriesGeometryOk ? '#22C55E' : '#F59E0B'}
+                      strokeWidth="2.6"
+                      strokeDasharray="8 6"
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                    />
+                  </>
+                )}
                 {/* Calm target center ring (r = 10 px) */}
                 <g data-testid="camera-series-target-crosshair">
                   <circle
@@ -2696,6 +2807,29 @@ export function CameraAssistantView({
         aria-label="Tippen zum Scharfstellen"
         className="relative z-10 flex-1 bg-transparent focus:outline-none"
       />
+
+      {/* Manual series armed: first shot waits until the finger is in place */}
+      {seriesArmed && (
+        <div
+          data-testid="camera-series-armed-card"
+          className="absolute inset-x-3 bottom-[170px] z-30 mx-auto flex max-w-md items-center justify-between gap-3 rounded-2xl border border-[#86EFAC]/35 bg-[#151A17]/95 p-3 text-white shadow-xl"
+        >
+          <p className="text-sm font-semibold leading-snug">
+            Finger ausrichten
+            <span className="block text-xs font-normal text-white/75">
+              Danach löst die Kamera bei ruhigem Finger aus – oder den Auslöser drücken.
+            </span>
+          </p>
+          <button
+            type="button"
+            data-testid="camera-series-armed-cancel-btn"
+            onClick={disarmSeries}
+            className="min-h-[46px] shrink-0 rounded-xl border border-white/15 bg-white/10 px-3.5 text-xs font-semibold hover:bg-white/15"
+          >
+            Abbrechen
+          </button>
+        </div>
+      )}
 
       {/* GUIDED HARD-CASE SERIES OFFER CARD (calm, non-alarming) */}
       {seriesState.phase === 'series_offer' && (

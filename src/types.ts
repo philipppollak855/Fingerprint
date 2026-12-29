@@ -177,6 +177,8 @@ export interface FingerprintPhoto {
   sensorMode?: SeriesSensorMode;
   /** Office-local flag allowing staff to exclude/re-include individual shaky series frames */
   excludedFromFusion?: boolean;
+  /** Fuse this series shot even when automatic alignment rejects it */
+  forcedIntoFusion?: boolean;
   /** Optional normalized fingertip ellipse detected by AI Vision or auto-segmentation */
   fingertipMask?: FingertipMaskRect;
   /** Optional calm German analysis hint from automatic extraction */
