@@ -2321,7 +2321,9 @@ export function StepProcess({
                           : member.status === 'aligned'
                             ? `${isForced ? 'Erzwungen' : 'Verbunden'} · ${member.contributedAreaPercent} %`
                             : member.status === 'excluded_alignment'
-                              ? 'Ausgeschlossen · trotzdem nutzen'
+                              ? isForced
+                                ? 'Passt nicht · nicht nutzbar'
+                                : 'Ausgeschlossen · trotzdem nutzen'
                               : 'Manuell aus';
 
                       return (

@@ -515,17 +515,14 @@ test('independent photo with other distance and offset is found by the wide sear
   assert.ok(result.members.every((m) => m.alignmentNcc > 0.6));
 });
 
-test('foreign finger is rejected by the wide search and can be forced in by the user', () => {
+test('foreign finger is rejected and cannot be forced in without a plausible alignment', () => {
   const foreign = { differentPattern: true, shiftX: 30, rotDeg: 20 };
-  const rejected = fuseFingerprintSeries(threeFrames(foreign), { suppressCreases: false });
-  assert.equal(rejected.members[1].status, 'excluded_alignment');
-
-  const forced = fuseFingerprintSeries(threeFrames(foreign, { forceIncluded: true }), {
-    suppressCreases: false,
-  });
-  assert.equal(forced.members[1].status, 'aligned');
-  assert.equal(forced.fusedAdditionalCount, 1);
-  assert.equal(forced.fusionFallbackUsed, false);
+  for (const forceIncluded of [false, true]) {
+    const result = fuseFingerprintSeries(threeFrames(foreign, { forceIncluded }), {
+      suppressCreases: false,
+    });
+    assert.equal(result.members[1].status, 'excluded_alignment');
+  }
 });
 
 test('frames with another aspect ratio are padded, not stretched', () => {
@@ -539,4 +536,29 @@ test('frames with another aspect ratio are padded, not stretched', () => {
   assert.equal(result.members[1].status === 'excluded_alignment', false);
   assert.ok(Math.abs(result.members[1].estimatedScale - 1) < 0.35);
   assert.equal(result.width * result.height, result.sourceOwnerMap.length);
+});
+
+/** Curved distortion as caused by tilting the finger: no shift, rotation or scale undoes it */
+function bendRgba(src: Uint8ClampedArray) {
+  const out = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const sx = Math.round(x + 28 * ((y - H / 2) / (H / 2)) ** 2 - 9);
+      const sy = Math.round(y + 24 * ((x - W / 2) / (W / 2)) ** 2 - 8);
+      const p = (y * W + x) * 4;
+      if (sx < 0 || sy < 0 || sx >= W || sy >= H) out.set([34, 34, 36, 255], p);
+      else out.set(src.subarray((sy * W + sx) * 4, (sy * W + sx) * 4 + 4), p);
+    }
+  }
+  return out;
+}
+
+test('a bent view of the same finger is fused through the elastic warp', () => {
+  const [base, second] = threeFrames({});
+  const result = fuseFingerprintSeries([base, { ...second, rgba: bendRgba(base.rgba) }], {
+    suppressCreases: false,
+  });
+  assert.equal(result.members[1].status, 'aligned');
+  assert.equal(result.members[1].elasticWarp, true);
+  assert.ok(result.members[1].alignmentNcc > 0.6);
 });
