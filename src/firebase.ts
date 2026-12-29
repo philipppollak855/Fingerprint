@@ -24,7 +24,10 @@ function createMobileSafeFirestore(): Firestore {
   try {
     return initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
       firebaseConfig.firestoreDatabaseId,
     );
   } catch {

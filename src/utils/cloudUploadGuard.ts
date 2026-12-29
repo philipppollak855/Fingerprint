@@ -4,8 +4,9 @@ import type { FieldCase } from '../field/types';
  * Pure, DOM-free Cloud Upload Guard Helpers
  * ---------------------------------------------------------------------------
  * Prevents Firestore mobile/WebView sends from hanging indefinitely on
- * "Wird ans Büro gesendet…" and guarantees interrupted uploads never stay
- * permanently stuck in IndexedDB as `syncStatus: 'syncing'`.
+ * "Wird ans Büro gesendet…", validates outgoing data URLs & required fields,
+ * extracts concise diagnostic tags from Firestore errors, and guarantees
+ * interrupted uploads never stay permanently stuck in IndexedDB as `'syncing'`.
  */
 
 export class CloudUploadTimeoutError extends Error {
@@ -77,4 +78,75 @@ export function computePhotoUploadProgress(completedPhotos: number, totalPhotos:
   const safeTotal = Math.max(1, totalPhotos);
   const clampedDone = Math.max(0, Math.min(safeTotal, completedPhotos));
   return Math.round(25 + (clampedDone / safeTotal) * 68);
+}
+
+/**
+ * Checks whether a stored image URL is a genuine uploadable `data:image/...` payload
+ * (and NOT an unresolved `capfs://` native path or empty string).
+ */
+export function isUsableCloudImageDataUrl(url: string | undefined | null): boolean {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  return trimmed.length >= 20 && /^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed);
+}
+
+/**
+ * Selects the best uploadable Data URL for a capture (preferring full-res original,
+ * gracefully falling back to contrastPreview if original is an unresolved native ref).
+ */
+export function selectUploadableCaptureDataUrl(cap: {
+  originalDataUrl?: string | null;
+  contrastPreviewDataUrl?: string | null;
+}): string | null {
+  if (isUsableCloudImageDataUrl(cap.originalDataUrl)) {
+    return cap.originalDataUrl!.trim();
+  }
+  if (isUsableCloudImageDataUrl(cap.contrastPreviewDataUrl)) {
+    return cap.contrastPreviewDataUrl!.trim();
+  }
+  return null;
+}
+
+/**
+ * Extracts a short, human-readable diagnostic tag (code + step/collection) from a raw
+ * Firebase error, CloudUploadTimeoutError, or handleFirestoreError JSON payload so
+ * real-device issues can be identified immediately without dumping raw JSON.
+ */
+export function extractCloudErrorDiagnostic(err: unknown): string | null {
+  if (err instanceof CloudUploadTimeoutError) {
+    return `Zeitüberschreitung · ${err.step}`;
+  }
+
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  if (!raw.trim()) return null;
+
+  try {
+    const parsed = JSON.parse(raw) as {
+      error?: string;
+      operationType?: string;
+      path?: string | null;
+    };
+    if (parsed && typeof parsed.error === 'string') {
+      const inner = parsed.error;
+      const op = parsed.operationType ? parsed.operationType.toUpperCase() : '';
+      const pathTail = parsed.path
+        ? parsed.path.split('/').filter(Boolean).slice(-2).join('/')
+        : '';
+      const shortErr = inner
+        .replace(/^FirebaseError:\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80);
+      return [op, pathTail, shortErr].filter(Boolean).join(' · ');
+    }
+  } catch {
+    // Not JSON — inspect plain error string below
+  }
+
+  const cleaned = raw
+    .replace(/^FirebaseError:\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 90);
+  return cleaned || null;
 }

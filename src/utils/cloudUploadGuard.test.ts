@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {
   CloudUploadTimeoutError,
   computePhotoUploadProgress,
+  extractCloudErrorDiagnostic,
+  isUsableCloudImageDataUrl,
   recoverStuckSyncingCases,
+  selectUploadableCaptureDataUrl,
   stripTransientSyncingForStorage,
   withUploadTimeout,
 } from './cloudUploadGuard.ts';
@@ -71,5 +74,45 @@ describe('cloudUploadGuard', () => {
     assert.equal(p0, 25);
     assert.ok(p1 > p0 && p2 > p1 && p3 > p2);
     assert.equal(p3, 93);
+  });
+
+  it('selectUploadableCaptureDataUrl rejects unresolved capfs:// refs and falls back to contrastPreviewDataUrl', () => {
+    const validPreview = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+    assert.equal(isUsableCloudImageDataUrl('capfs://image/jpeg|tresor/FA-1/cap-1.jpg'), false);
+    assert.equal(isUsableCloudImageDataUrl(validPreview), true);
+    assert.equal(
+      selectUploadableCaptureDataUrl({
+        originalDataUrl: 'capfs://image/jpeg|tresor/FA-1/cap-1.jpg',
+        contrastPreviewDataUrl: validPreview,
+      }),
+      validPreview,
+    );
+    assert.equal(
+      selectUploadableCaptureDataUrl({
+        originalDataUrl: '',
+        contrastPreviewDataUrl: 'too-short',
+      }),
+      null,
+    );
+  });
+
+  it('extractCloudErrorDiagnostic surfaces concise operation/path/error info for debugging', () => {
+    const timeoutDiag = extractCloudErrorDiagnostic(
+      new CloudUploadTimeoutError('Aufnahme 2/3 senden', 30000),
+    );
+    assert.equal(timeoutDiag, 'Zeitüberschreitung · Aufnahme 2/3 senden');
+
+    const jsonDiag = extractCloudErrorDiagnostic(
+      new Error(
+        JSON.stringify({
+          error: 'FirebaseError: Missing or insufficient permissions.',
+          operationType: 'create',
+          path: 'cases/FA-2026-102/photos/cap-1',
+        }),
+      ),
+    );
+    assert.ok(jsonDiag?.includes('CREATE'));
+    assert.ok(jsonDiag?.includes('photos/cap-1'));
+    assert.ok(jsonDiag?.includes('Missing or insufficient permissions'));
   });
 });

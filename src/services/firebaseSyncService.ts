@@ -43,6 +43,8 @@ import {
 } from '../utils/teamCaseSyncLogic';
 import {
   computePhotoUploadProgress,
+  extractCloudErrorDiagnostic,
+  selectUploadableCaptureDataUrl,
   withUploadTimeout,
 } from '../utils/cloudUploadGuard';
 
@@ -75,38 +77,40 @@ export function sanitizeFirestoreId(raw: string, fallbackPrefix = 'item'): strin
 export function formatCloudSyncError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const lower = raw.toLowerCase();
+  const diag = extractCloudErrorDiagnostic(err);
+  const suffix = diag ? ` (${diag})` : '';
 
   if (lower.includes('permission-denied') || lower.includes('missing or insufficient permissions')) {
-    return 'Cloud-Zugriff abgelehnt – bitte Anmeldung oder Team-Berechtigung prüfen.';
+    return `Cloud-Zugriff abgelehnt – bitte Anmeldung oder Team-Berechtigung prüfen.${suffix}`;
   }
   if (lower.includes('quota') || lower.includes('resource-exhausted')) {
-    return 'Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.';
+    return `Tageslimit der kostenlosen Cloud-Datenbank erreicht – wird morgen automatisch zurückgesetzt.${suffix}`;
   }
   if (
     lower.includes('timeout') ||
     lower.includes('zeitüberschreitung') ||
     lower.includes('deadline-exceeded')
   ) {
-    return 'Übertragung hat zu lange gedauert (schwaches Netz oder blockierte Verbindung) – Fall ist sicher lokal gespeichert. Bitte erneut auf „Senden“ tippen.';
+    return `Übertragung hat zu lange gedauert (schwaches Netz oder blockierte Verbindung) – Fall ist sicher lokal gespeichert. Bitte erneut auf „Senden“ tippen.${suffix}`;
   }
   if (lower.includes('unavailable') || lower.includes('offline') || lower.includes('network')) {
-    return 'Keine stabile Internetverbindung zur Cloud – Fall bleibt sicher lokal gespeichert.';
+    return `Keine stabile Internetverbindung zur Cloud – Fall bleibt sicher lokal gespeichert.${suffix}`;
   }
   if (lower.includes('unauthenticated')) {
-    return 'Anmeldung abgelaufen – bitte oben neu mit Google anmelden.';
+    return `Anmeldung abgelaufen – bitte oben neu mit Google anmelden.${suffix}`;
   }
-  return 'Cloud-Übertragung fehlgeschlagen – Fall bleibt sicher lokal gespeichert. Bitte erneut versuchen.';
+  return `Cloud-Übertragung fehlgeschlagen – Fall bleibt sicher lokal gespeichert. Bitte erneut versuchen.${suffix}`;
 }
 
 /**
  * Compresses an original fingerprint photo Data URL so it stays crystal-clear for
- * 1:1 papillary ridge extraction (up to 1350px) while guaranteed <= 680 KB
- * (safely inside Firestore's 1 MB document limit and firestore.rules' 750 KB cap).
+ * 1:1 papillary ridge extraction (up to 1280px) while guaranteed <= 380 KB
+ * (fast & reliable over mobile cellular and well inside Firestore's 1 MB document limit).
  */
 export async function compressDataUrlForCloud(
   dataUrl: string,
-  maxDim = 1350,
-  maxChars = 680000,
+  maxDim = 1280,
+  maxChars = 380000,
 ): Promise<string> {
   if (dataUrl.length <= maxChars) {
     return dataUrl;
@@ -376,27 +380,38 @@ export async function uploadFieldCaseToCloud(
 
   onProgress?.(10, 'Verbindung zur Cloud wird hergestellt…');
 
+  // Ensure a fresh Firebase ID token (critical after mobile browser/WebView background resume)
+  try {
+    await withUploadTimeout(user.getIdToken(), 8000, 'Anmeldung prüfen');
+  } catch {
+    // Continue — Firestore SDK will surface a clear auth error if token is genuinely expired
+  }
+
   const firstName = clampStr(
     fieldCase.title ? `${fieldCase.title} ${fieldCase.firstName}` : fieldCase.firstName,
     80,
   );
-  const lastName = clampStr(fieldCase.lastName || 'Unbekannt', 80);
-  const capturedAt = clampStr(fieldCase.createdAt.slice(0, 10), 20) || new Date().toISOString().slice(0, 10);
-  const caseNumber = clampStr(fieldCase.caseId || caseDocId, 40);
+  const lastName = clampStr(fieldCase.lastName, 80) || 'Unbekannt';
+  const rawCreatedDate = clampStr((fieldCase.createdAt || '').slice(0, 10), 20);
+  const capturedAt =
+    rawCreatedDate.length >= 4 ? rawCreatedDate : new Date().toISOString().slice(0, 10);
+  const caseNumber = clampStr(fieldCase.caseId, 40) || caseDocId;
   const resolvedTeam = await resolveAuthoritativeTeamContext(user, teamContext);
-  const activeTeamId = resolvedTeam.teamId;
+  let activeTeamId = resolvedTeam.teamId;
 
   onProgress?.(16, 'Falldaten werden geprüft…');
 
   let existingCaseSnap;
   try {
-    existingCaseSnap = await withUploadTimeout(getDoc(caseRef), 18000, 'Fall abrufen');
+    existingCaseSnap = await withUploadTimeout(getDoc(caseRef), 20000, 'Fall abrufen');
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, casePath);
   }
 
+  const isBrandNewCase = !existingCaseSnap.exists();
+
   // 1. Ensure parent case document exists first (required by Master Gate on photos subcollection).
-  if (!existingCaseSnap.exists()) {
+  if (isBrandNewCase) {
     const createPayload: Record<string, unknown> = {
       ownerId: user.uid,
       teamId: activeTeamId,
@@ -414,9 +429,24 @@ export async function uploadFieldCaseToCloud(
       createPayload.ownerName = clampStr(resolvedTeam.displayName || user.displayName || '', 80);
     }
     try {
-      await withUploadTimeout(setDoc(caseRef, createPayload), 18000, 'Fall anlegen');
+      await withUploadTimeout(setDoc(caseRef, createPayload), 20000, 'Fall anlegen');
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, casePath);
+      const msg = String((error as { message?: string })?.message ?? error ?? '').toLowerCase();
+      // Self-heal stale local teamId cache: if team membership was revoked, save privately instead of failing
+      if (
+        activeTeamId &&
+        (msg.includes('permission') || msg.includes('insufficient'))
+      ) {
+        activeTeamId = '';
+        createPayload.teamId = '';
+        try {
+          await withUploadTimeout(setDoc(caseRef, createPayload), 20000, 'Fall privat anlegen');
+        } catch (retryErr) {
+          handleFirestoreError(retryErr, OperationType.CREATE, casePath);
+        }
+      } else {
+        handleFirestoreError(error, OperationType.CREATE, casePath);
+      }
     }
   } else if (
     shouldAttachExistingCaseToTeam({
@@ -443,24 +473,26 @@ export async function uploadFieldCaseToCloud(
 
   onProgress?.(22, 'Aufnahmen werden vorbereitet…');
 
-  // 2. Fetch existing photo IDs so we only create newly captured fingers (never overwrite processed office photos)
+  // 2. Fetch existing photo IDs ONLY when appending to an already-existing cloud case
   const photosColPath = `${casePath}/photos`;
   const existingPhotoIds = new Set<string>();
-  try {
-    const photosSnap = await withUploadTimeout(
-      getDocs(
-        query(
-          collection(db, 'cases', caseDocId, 'photos'),
-          where('caseId', '==', caseDocId),
-          limit(50),
+  if (!isBrandNewCase) {
+    try {
+      const photosSnap = await withUploadTimeout(
+        getDocs(
+          query(
+            collection(db, 'cases', caseDocId, 'photos'),
+            where('caseId', '==', caseDocId),
+            limit(50),
+          ),
         ),
-      ),
-      18000,
-      'Vorhandene Fotos prüfen',
-    );
-    photosSnap.forEach((d) => existingPhotoIds.add(d.id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, photosColPath);
+        20000,
+        'Vorhandene Fotos prüfen',
+      );
+      photosSnap.forEach((d) => existingPhotoIds.add(d.id));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, photosColPath);
+    }
   }
 
   const hadExistingPhotosBefore = existingPhotoIds.size > 0;
@@ -487,11 +519,8 @@ export async function uploadFieldCaseToCloud(
       `Aufnahme ${i + 1} von ${totalCaptures} wird übertragen…`,
     );
 
-    const sourceDataUrl =
-      cap.originalDataUrl && cap.originalDataUrl.length >= 20
-        ? cap.originalDataUrl
-        : cap.contrastPreviewDataUrl;
-    if (!sourceDataUrl || sourceDataUrl.length < 20) {
+    const sourceDataUrl = selectUploadableCaptureDataUrl(cap);
+    if (!sourceDataUrl) {
       continue;
     }
 
@@ -504,11 +533,12 @@ export async function uploadFieldCaseToCloud(
       (uploadedPhotos === 0 ||
         (firstUploadGroupId !== null && seriesFields.captureGroupId === firstUploadGroupId));
 
+    const capDate = clampStr((cap.capturedAt || '').slice(0, 10), 20);
     const photoPayload = {
       ownerId: user.uid,
       caseId: caseDocId,
-      label: clampStr(cap.fingerLabel || `Fingerabdruck ${i + 1}`, 80),
-      capturedAt: clampStr(cap.capturedAt.slice(0, 10), 20) || capturedAt,
+      label: clampStr(cap.fingerLabel, 80) || `Fingerabdruck ${i + 1}`,
+      capturedAt: capDate.length >= 4 ? capDate : capturedAt,
       quality: mapQualityRating(cap.qualityScore),
       selectedForProcessing: selectedInitial,
       originalDataUrl: compressedDataUrl,
@@ -518,12 +548,30 @@ export async function uploadFieldCaseToCloud(
       updatedAt: serverTimestamp(),
     };
 
-    try {
-      await withUploadTimeout(
+    const writePhotoOnce = () =>
+      withUploadTimeout(
         setDoc(photoRef, photoPayload),
-        25000,
+        30000,
         `Aufnahme ${i + 1}/${totalCaptures} senden`,
       );
+
+    try {
+      try {
+        await writePhotoOnce();
+      } catch (firstErr) {
+        const lowerErr = String((firstErr as { message?: string })?.message ?? firstErr ?? '').toLowerCase();
+        const isTransient =
+          lowerErr.includes('timeout') ||
+          lowerErr.includes('zeitüberschreitung') ||
+          lowerErr.includes('unavailable') ||
+          lowerErr.includes('deadline');
+        if (!isTransient) throw firstErr;
+        onProgress?.(
+          computePhotoUploadProgress(i, totalCaptures),
+          `Aufnahme ${i + 1} von ${totalCaptures} wird erneut versucht…`,
+        );
+        await writePhotoOnce();
+      }
       existingPhotoIds.add(photoDocId);
       uploadedPhotos++;
       onProgress?.(

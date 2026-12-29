@@ -319,6 +319,11 @@ export function VaultHome({
                         />
                       </div>
                     )}
+                    {item.syncStatus === 'local_saved' && syncNoticeMap[item.caseId] && (
+                      <p className="line-clamp-2 rounded-lg bg-[#FDF4E8] px-2 py-1 text-[10px] leading-snug text-[#8A5410]">
+                        {syncNoticeMap[item.caseId]}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
