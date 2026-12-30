@@ -20,6 +20,7 @@ import {
   type ElasticWarp,
   type RidgeSignal,
 } from './elasticRegistration';
+import { extractMinutiae, matchMinutiae, type Minutia } from './minutiaeMatching';
 
 /**
  * Deterministic Multi-View Ridge-Field Fusion (AbdruckAtelier)
@@ -1898,6 +1899,29 @@ function fuseAroundAnchor(
     return warp ? { warp, polarityInverted } : null;
   };
 
+  const minutiaeCache = new Map<PreGaborRidgeComponents, Minutia[]>();
+  const minutiaeOf = (comp: PreGaborRidgeComponents): Minutia[] => {
+    let found = minutiaeCache.get(comp);
+    if (!found) {
+      found = extractMinutiae({
+        signal: ridgeSignal(comp.rawRidgeNorm, comp.preGaborConf, comp.glareMask),
+        width: comp.width,
+        height: comp.height,
+        ridgePeriodPx: comp.ridgeWavelengthPx,
+      });
+      minutiaeCache.set(comp, found);
+    }
+    return found;
+  };
+  /** Starting positions from matching ridge endings and bifurcations, independent of the masks */
+  const minutiaePriors = (movingComp: PreGaborRidgeComponents, reference = anchorComp) =>
+    matchMinutiae({
+      anchor: minutiaeOf(reference),
+      moving: minutiaeOf(movingComp),
+      ridgePeriodPx: reference.ridgeWavelengthPx,
+      movingRidgePeriodPx: movingComp.ridgeWavelengthPx,
+    }).map((h) => h.prior);
+
   let forcedFrameUsed = false;
   const addAlignedSource = (
     idx: number,
@@ -1982,6 +2006,12 @@ function fuseAroundAnchor(
       tryElastic(centroidPrior(movingComp));
       // Background in the mask can put the centres far off while the finger barely moved
       if (!elastic?.warp.accepted) tryElastic(ZERO_PRIOR);
+      if (!elastic?.warp.accepted) {
+        for (const prior of minutiaePriors(movingComp)) {
+          tryElastic(prior);
+          if (elastic?.warp.accepted) break;
+        }
+      }
       // The wide search is slow, so it only runs when the elastic match found nothing
       if (!elastic?.warp.accepted && !attempt.quick) {
         const wide = registerFrame(
@@ -2075,6 +2105,12 @@ function fuseAroundAnchor(
         };
         let step = runElastic(movingComp, centroidPrior(movingComp, via.comp), false, reference);
         if (!step?.warp.accepted) step = runElastic(movingComp, ZERO_PRIOR, false, reference);
+      if (!step?.warp.accepted) {
+        for (const prior of minutiaePriors(movingComp, via.comp)) {
+          step = runElastic(movingComp, prior, false, reference);
+          if (step?.warp.accepted) break;
+        }
+      }
         if (!step?.warp.accepted) continue;
         const map = composeMaps(via.map, step.warp, workW, workH);
         const sign = step.polarityInverted ? -1 : 1;
