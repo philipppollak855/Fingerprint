@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   fitRgbaToCanvas,
+  affineMap,
+  composeMaps,
   fuseFingerprintSeries,
   renderSourceOwnerOverlayRgba,
   type FusionInputFrame,
@@ -561,4 +563,14 @@ test('a bent view of the same finger is fused through the elastic warp', () => {
   assert.equal(result.members[1].status, 'aligned');
   assert.equal(result.members[1].elasticWarp, true);
   assert.ok(result.members[1].alignmentNcc > 0.6);
+});
+
+test('chained maps lead through the intermediate frame and drop pixels outside it', () => {
+  const size = 20;
+  const shift = (tx: number, ty: number) => affineMap({ a: 1, b: 0, c: 0, d: 1, tx, ty }, size, size);
+  const chained = composeMaps(shift(5.25, 0), shift(2, 3), size, size);
+  const i = 4 * size + 6;
+  assert.equal(chained.mapX[i], 13.25);
+  assert.equal(chained.mapY[i], 7);
+  assert.equal(chained.mapX[4 * size + 18], -1);
 });
