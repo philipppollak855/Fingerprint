@@ -76,7 +76,7 @@ export interface TeamInvite {
   updatedAt?: string;
 }
 
-export type ViewerMode = 'split' | 'overlay' | 'result';
+export type ViewerMode = 'split' | 'overlay' | 'result' | '3d';
 
 export type QualityRating = 'Sehr scharf' | 'Gut geeignet' | 'Prüfen empfohlen';
 

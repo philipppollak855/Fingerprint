@@ -63,7 +63,7 @@ export function StepSelect({
   );
   const selectedUnitCount = selectedEntries.length;
 
-  // Allow retrospective merging into 1 fused series whenever 2..4 distinct photos/units are selected
+  // Allow retrospective merging into 1 fused series whenever 2 or more distinct photos/units are selected
   const mergeCandidatePhotoIds = useMemo(() => {
     if (selectedEntries.length < 2) return [];
     const ids: string[] = [];
@@ -74,7 +74,7 @@ export function StepSelect({
         ids.push(entry.item.id);
       }
     }
-    return ids.length >= 2 && ids.length <= 4 ? ids : [];
+    return ids.length >= 2 ? ids : [];
   }, [selectedEntries]);
 
   async function handleFiles(fileList: FileList | null) {
@@ -163,7 +163,7 @@ export function StepSelect({
                 >
                   <img
                     src={shownPhoto.originalDataUrl}
-                    alt={`Härtefall-Serie ${entry.label} (${getSeriesRoleLabel(shownPhoto.seriesRole)})`}
+                    alt={`Härtefall-Serie ${entry.label} (${getSeriesRoleLabel(shownPhoto.seriesRole, shownPhoto.seriesIndex)})`}
                     referrerPolicy="no-referrer"
                     className="h-full w-full object-contain p-3 transition-transform duration-200 group-hover:scale-[1.015]"
                   />
@@ -211,12 +211,12 @@ export function StepSelect({
                       >
                         <img
                           src={member.originalDataUrl}
-                          alt={getSeriesRoleLabel(member.seriesRole)}
+                          alt={getSeriesRoleLabel(member.seriesRole, member.seriesIndex)}
                           referrerPolicy="no-referrer"
                           className="h-9 w-full rounded object-cover"
                         />
                         <span className="truncate text-[10px] font-medium text-[#46443F]">
-                          {getSeriesRoleLabel(member.seriesRole)}
+                          {getSeriesRoleLabel(member.seriesRole, member.seriesIndex)}
                         </span>
                       </button>
                     );

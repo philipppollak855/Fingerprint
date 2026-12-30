@@ -379,6 +379,7 @@ export function CameraAssistantView({
       seriesState.phase === 'series_tilt_left' ||
       seriesState.phase === 'series_tilt_right' ||
       seriesState.phase === 'series_torch_confirm' ||
+      seriesState.phase === 'series_extra' ||
       seriesState.phase === 'series_complete'
     ) {
       setTorchOn(false);
@@ -648,7 +649,8 @@ export function CameraAssistantView({
             const inGuidedTiltOrRot =
               curPhase === 'series_tilt_left' ||
               curPhase === 'series_tilt_right' ||
-              curPhase === 'series_torch_rot90';
+              curPhase === 'series_torch_rot90' ||
+              curPhase === 'series_extra';
 
             const fullCanvas = document.createElement('canvas');
             fullCanvas.width = cropW;
@@ -809,7 +811,8 @@ export function CameraAssistantView({
         const inSeriesStep =
           currentPhase === 'series_tilt_left' ||
           currentPhase === 'series_tilt_right' ||
-          currentPhase === 'series_torch_rot90';
+          currentPhase === 'series_torch_rot90' ||
+          currentPhase === 'series_extra';
 
         // Enforce full sharpness verification in EVERY step (auto-triggered series steps must be genuinely sharp!)
         const decision = evaluateFrozenShot({
@@ -852,6 +855,7 @@ export function CameraAssistantView({
         let nonBlockingCompatWarning: string | null = null;
         if (
           inSeriesStep &&
+          currentPhase !== 'series_extra' &&
           baseEvalSnapRef.current &&
           baseSeriesGeoRef.current &&
           evalRgba &&
@@ -934,7 +938,11 @@ export function CameraAssistantView({
         // ---- Case A: Active Hard-Case Series Step (2, 3, or 4) ----
         if (inSeriesStep) {
           const activeRole = getActiveSeriesRole(currentPhase) ?? 'tilt_left';
-          const angleEval = evaluateTargetAngle(orientationRef.current.getRelativeAngles(), activeRole);
+          const angleDeltaDeg =
+            activeRole === 'extra'
+              ? 0
+              : evaluateTargetAngle(orientationRef.current.getRelativeAngles(), activeRole)
+                  .dominantDeltaDeg;
 
           let covAfterCommit: LiveCoverageGain | null = latestCoverageRef.current;
           if (glareGridRef.current && evalRgba && evalW > 0 && evalH > 0) {
@@ -972,7 +980,7 @@ export function CameraAssistantView({
           const nextState = dispatchSeries({
             type: 'RECORD_STEP_SHOT',
             shot: capturedShot,
-            angleDeltaDeg: angleEval.dominantDeltaDeg,
+            angleDeltaDeg,
             shouldOfferTorchAfterRight,
             ledFrameClipped,
           });
@@ -1877,6 +1885,7 @@ export function CameraAssistantView({
             now - seriesArmedAtRef.current < SERIES_ARM_DELAY_MS;
           const isModalPaused =
             settingsSheetOpenRef.current ||
+            activePhase === 'series_extra' ||
             activePhase === 'series_offer' ||
             activePhase === 'series_torch_confirm';
 
@@ -2249,13 +2258,14 @@ export function CameraAssistantView({
     onCancel();
   };
 
+  const inExtraShots = seriesState.phase === 'series_extra';
   const inActiveSeriesStep =
     seriesState.phase === 'series_tilt_left' ||
     seriesState.phase === 'series_tilt_right' ||
     seriesState.phase === 'series_torch_rot90';
   const activeSeriesRole = getActiveSeriesRole(seriesState.phase);
   const currentAngleEval: TargetAngleEvaluation | null =
-    inActiveSeriesStep && activeSeriesRole
+    inActiveSeriesStep && activeSeriesRole && activeSeriesRole !== 'extra'
       ? evaluateTargetAngle(orientation.relativeAngles, activeSeriesRole)
       : null;
   const stepNum = getSeriesStepNumber(seriesState.phase);
@@ -2264,6 +2274,8 @@ export function CameraAssistantView({
       ? `Winkel ${stepNum}/${seriesState.totalSteps} · Links kippen`
       : seriesState.phase === 'series_tilt_right'
         ? `Winkel ${stepNum}/${seriesState.totalSteps} · Rechts kippen`
+        : inExtraShots
+          ? `${seriesState.shots.length} Bilder aufgenommen`
         : seriesState.phase === 'series_torch_rot90'
           ? `Winkel ${stepNum}/${seriesState.totalSteps} · Quer 90°`
           : null;
@@ -2304,7 +2316,7 @@ export function CameraAssistantView({
     : null;
 
   const firstShotOutlinePoints =
-    inActiveSeriesStep && baseOutline
+    (inActiveSeriesStep || inExtraShots) && baseOutline
       ? mapOutlineToViewport(baseOutline, viewport.w, viewport.h)
           .map((pt) => `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
           .join(' ')
@@ -2920,6 +2932,31 @@ export function CameraAssistantView({
             >
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Fertig ({seriesState.shots.length} behalten)</span>
+            </button>
+          </div>
+        )}
+
+        {inExtraShots && (
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              data-testid="series-extra-shot-btn"
+              disabled={capturing}
+              onClick={() => void triggerCapture(true)}
+              className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl border border-white/25 bg-black/65 px-3 text-xs font-semibold text-white disabled:opacity-60"
+            >
+              <Camera className="h-4 w-4" aria-hidden="true" />
+              <span>Weiteres Bild aufnehmen</span>
+            </button>
+            <button
+              type="button"
+              data-testid="series-complete-btn"
+              disabled={capturing}
+              onClick={handleFinishSeriesNow}
+              className="flex min-h-[46px] items-center justify-center gap-2 rounded-xl bg-[#4A6B5D] px-3 text-xs font-semibold text-white disabled:opacity-60"
+            >
+              <Check className="h-4 w-4" aria-hidden="true" />
+              <span>Serie abschließen ({seriesState.shots.length})</span>
             </button>
           </div>
         )}

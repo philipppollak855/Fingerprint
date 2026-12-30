@@ -1326,9 +1326,12 @@ export async function fetchCloudCasePhotos(
         ...(typeof rawSeries.captureGroupId === 'string'
           ? { captureGroupId: rawSeries.captureGroupId }
           : {}),
+        // The deployed rules know no 'extra' role, so such shots are stored without one
         ...(typeof rawSeries.seriesRole === 'string'
           ? { seriesRole: rawSeries.seriesRole as SeriesRole }
-          : {}),
+          : rawSeries.captureGroupId
+            ? { seriesRole: 'extra' as const }
+            : {}),
         ...(typeof rawSeries.seriesIndex === 'number' ? { seriesIndex: rawSeries.seriesIndex } : {}),
         ...(typeof rawSeries.angleDeltaDeg === 'number'
           ? { angleDeltaDeg: rawSeries.angleDeltaDeg }

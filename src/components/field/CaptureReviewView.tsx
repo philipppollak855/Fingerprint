@@ -312,12 +312,12 @@ export function CaptureReviewView({
                     >
                       <img
                         src={item.originalDataUrl}
-                        alt={getSeriesRoleLabel(item.seriesRole)}
+                        alt={getSeriesRoleLabel(item.seriesRole, item.seriesIndex)}
                         className="h-9 w-8 rounded-lg object-cover bg-[#181715]"
                       />
                       <div className="min-w-0">
                         <p className="text-[11px] font-semibold text-[#23221F] leading-tight">
-                          {getSeriesRoleLabel(item.seriesRole)}
+                          {getSeriesRoleLabel(item.seriesRole, item.seriesIndex)}
                         </p>
                         {typeof item.angleDeltaDeg === 'number' && Math.abs(item.angleDeltaDeg) >= 1 && (
                           <p className="text-[10px] text-[#6E6A61] tabular-nums">
@@ -331,7 +331,7 @@ export function CaptureReviewView({
                       <button
                         type="button"
                         onClick={() => onRemoveSeriesShot(idx)}
-                        aria-label={`${getSeriesRoleLabel(item.seriesRole)} entfernen`}
+                        aria-label={`${getSeriesRoleLabel(item.seriesRole, item.seriesIndex)} entfernen`}
                         className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-[#E5E0D5] bg-white text-[#6E6A61] shadow-xs hover:bg-[#FDF2F2] hover:text-[#B42318]"
                       >
                         <X className="h-3 w-3" aria-hidden="true" />

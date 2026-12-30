@@ -574,3 +574,27 @@ test('chained maps lead through the intermediate frame and drop pixels outside i
   assert.equal(chained.mapY[i], 7);
   assert.equal(chained.mapX[4 * size + 18], -1);
 });
+
+test('series of any length: every usable extra shot is fused and unusable ones are dropped', () => {
+  const frame = (seriesIndex: number, opts: SyntheticRidgeOptions = {}): FusionInputFrame => ({
+    photoId: `p-${seriesIndex}`,
+    rgba: generateSyntheticFingerRgba(opts),
+    width: W,
+    height: H,
+    seriesRole: seriesIndex === 0 ? 'base' : 'extra',
+    seriesIndex,
+  });
+  const frames = [0, 1, 2, 3, 4, 5, 6].map((i) => frame(i, { shiftX: i % 3, shiftY: -(i % 2) }));
+  frames.push(frame(7, { differentPattern: true }));
+
+  const res = fuseFingerprintSeries(frames, { explicitMask: FIXED_MASK, suppressCreases: false });
+
+  assert.equal(res.members.length, 8);
+  assert.deepEqual(
+    res.members.map((m) => m.seriesIndex),
+    [0, 1, 2, 3, 4, 5, 6, 7],
+  );
+  const statuses = res.members.map((m) => m.status);
+  assert.equal(statuses.filter((s) => s === 'aligned' || s === 'anchor').length, 7);
+  assert.ok(statuses[7].startsWith('excluded'));
+});

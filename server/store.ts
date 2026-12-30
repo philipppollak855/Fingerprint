@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { resolveConfinedPath, sanitizeFsSegment } from './security';
 
-export type StoredSeriesRole = 'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90';
+export type StoredSeriesRole = 'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90' | 'extra';
 export type StoredSeriesSensorMode = 'gyro' | 'manual_visual';
 
 export interface StoredFieldCapture {
@@ -117,6 +117,7 @@ const VALID_SERIES_ROLES = new Set<StoredSeriesRole>([
   'tilt_left',
   'tilt_right',
   'torch_rot90',
+  'extra',
 ]);
 const VALID_SENSOR_MODES = new Set<StoredSeriesSensorMode>(['gyro', 'manual_visual']);
 const SERIES_GROUP_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
@@ -139,7 +140,7 @@ function sanitizeIncomingSeriesFields(rawCap: IncomingFieldCapturePayload): Part
     typeof rawCap.seriesIndex === 'number' &&
     Number.isInteger(rawCap.seriesIndex) &&
     rawCap.seriesIndex >= 0 &&
-    rawCap.seriesIndex <= 5
+    rawCap.seriesIndex <= 99
   ) {
     out.seriesIndex = rawCap.seriesIndex;
   }

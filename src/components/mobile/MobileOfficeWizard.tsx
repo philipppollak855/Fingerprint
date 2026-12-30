@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, lazy, Suspense } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -117,6 +117,8 @@ import {
 import { StatusBadge } from '../CaseSidebar';
 import { PWAInstallButton } from '../PWAInstallButton';
 import { UsbDrivePickerModal } from '../UsbDrivePickerModal';
+
+const Fingerprint3DViewer = lazy(() => import('../Fingerprint3DViewer'));
 
 type MobileOfficeStep = 0 | 1 | 2 | 3;
 
@@ -1547,7 +1549,7 @@ export function MobileOfficeWizard({
                     </div>
                     <p className="text-[11px] text-[#6E6A61]">
                       {currentPhotoSeriesMembers.length >= 2
-                        ? `${getSeriesRoleLabel(currentPhoto.seriesRole)} · Automatische Fusion`
+                        ? `${getSeriesRoleLabel(currentPhoto.seriesRole, currentPhoto.seriesIndex)} · Automatische Fusion`
                         : currentPhoto.quality}
                     </p>
                   </div>
@@ -1788,7 +1790,7 @@ export function MobileOfficeWizard({
                           {m.torchUsed && (
                             <Flashlight className="h-2.5 w-2.5 text-[#8A6D3B]" aria-hidden="true" />
                           )}
-                          <span>{getSeriesRoleLabel(m.seriesRole)}</span>
+                          <span>{getSeriesRoleLabel(m.seriesRole, m.seriesIndex)}</span>
                           {m.status === 'excluded_alignment' && (
                             <span>
                               {activeSeriesMembers.some((x) => x.id === m.photoId && x.forcedIntoFusion)
@@ -1837,6 +1839,16 @@ export function MobileOfficeWizard({
                     <Loader2 className="h-4 w-4 animate-spin text-[#4A6B5D]" aria-hidden="true" />
                     <span>Wird freigestellt…</span>
                   </div>
+                ) : viewerMode === '3d' && activeProcessPhoto.finalPreviewDataUrl ? (
+                  <Suspense fallback={<span className="text-xs text-[#5F5C55]">3D wird geladen…</span>}>
+                    <Fingerprint3DViewer
+                      imageUrl={
+                        redOverlayMap[activeProcessPhoto.id] ||
+                        activeProcessPhoto.exportTransparentPngDataUrl ||
+                        activeProcessPhoto.finalPreviewDataUrl
+                      }
+                    />
+                  </Suspense>
                 ) : viewerMode === 'overlay' ? (
                   <div className="relative h-full w-full">
                     <img
@@ -1981,7 +1993,7 @@ export function MobileOfficeWizard({
                                 className="h-2 w-2 rounded-full"
                                 style={{ backgroundColor: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})` }}
                               />
-                              {getSeriesRoleLabel(m.seriesRole)} ({m.contributedAreaPercent}%)
+                              {getSeriesRoleLabel(m.seriesRole, m.seriesIndex)} ({m.contributedAreaPercent}%)
                             </span>
                           );
                         })}
@@ -2245,6 +2257,7 @@ export function MobileOfficeWizard({
                       { id: 'result', label: 'Ansicht' },
                       { id: 'split', label: 'Vergleich' },
                       { id: 'overlay', label: '1:1' },
+                      { id: '3d', label: '3D' },
                     ] as { id: ViewerMode; label: string }[]
                   ).map((m) => (
                     <button
