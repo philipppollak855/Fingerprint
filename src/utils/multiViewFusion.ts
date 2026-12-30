@@ -7,6 +7,7 @@ import type {
 import {
   extractPreGaborRidgeComponents,
   finalizeRidgeFieldFromFusedNorm,
+  READABLE_CONFIDENCE_THRESHOLD,
   type CachedRidgeField,
   type FingertipMask,
   type PreGaborRidgeComponents,
@@ -21,6 +22,15 @@ import {
   type RidgeSignal,
 } from './elasticRegistration';
 import { extractMinutiae, matchMinutiae, type Minutia } from './minutiaeMatching';
+import {
+  connectedExtension,
+  cropPlane,
+  extendMap,
+  fingertipShape,
+  padPlane,
+  type CanvasRect,
+  type PixelMap,
+} from './mosaicCanvas';
 
 /**
  * Deterministic Multi-View Ridge-Field Fusion (AbdruckAtelier)
@@ -123,7 +133,12 @@ export interface FusedSeriesResult {
   fusedAdditionalCount: number;
   /** Per-frame alignment, polarity, status, and pixel contribution report */
   members: FusionMemberReport[];
+  /** Where the anchor photo lies, present when other frames enlarged the canvas around it */
+  anchorFrame?: CanvasRect;
 }
+
+/** Room around the anchor photo for frames that reach beyond it, per side */
+const CANVAS_PADDING = 0.35;
 
 export interface FuseSeriesOptions {
   onProgress?: (progress: FusionProgress) => void;
@@ -1087,11 +1102,15 @@ function warpMovingComponents(params: {
   localDx?: Float32Array;
   localDy?: Float32Array;
   /** Non-rigid mapping that replaces the global transform */
-  elastic?: ElasticWarp;
+  elastic?: PixelMap;
+  /** Size of the elastic mapping when it differs from the frame */
+  output?: { width: number; height: number };
 }): WarpedFrameBuffers {
   const { moving, width, height, angleDeg, scale, tx, ty, polaritySign, localDx, localDy, elastic } =
     params;
-  const total = width * height;
+  const outWidth = params.output?.width ?? width;
+  const outHeight = params.output?.height ?? height;
+  const total = outWidth * outHeight;
   const norm = new Float32Array(total);
   const conf = new Float32Array(total);
   const glare = new Uint8Array(total);
@@ -1111,9 +1130,9 @@ function warpMovingComponents(params: {
   const cos2R = Math.cos(2 * rad);
   const sin2R = Math.sin(2 * rad);
 
-  for (let y = 0; y < height; y++) {
-    const row = y * width;
-    for (let x = 0; x < width; x++) {
+  for (let y = 0; y < outHeight; y++) {
+    const row = y * outWidth;
+    for (let x = 0; x < outWidth; x++) {
       const idx = row + x;
       const lx = localDx ? localDx[idx] : 0;
       const ly = localDy ? localDy[idx] : 0;
@@ -1407,9 +1426,6 @@ export const FUSION_READABLE_TOLERANCE = 2;
 
 const ZERO_PRIOR: AffinePrior = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
 
-/** Per anchor pixel: position in another frame (-1 = none) and the local rotation towards it */
-type PixelMap = Pick<ElasticWarp, 'mapX' | 'mapY' | 'rotation'>;
-
 export function affineMap(p: AffinePrior, width: number, height: number): PixelMap {
   const mapX = new Float32Array(width * height);
   const mapY = new Float32Array(width * height);
@@ -1424,15 +1440,22 @@ export function affineMap(p: AffinePrior, width: number, height: number): PixelM
 }
 
 /** Chains anchor -> via with via -> target */
-export function composeMaps(first: PixelMap, second: PixelMap, width: number, height: number): PixelMap {
+export function composeMaps(
+  first: PixelMap,
+  second: PixelMap,
+  width: number,
+  height: number,
+  secondWidth = width,
+  secondHeight = height,
+): PixelMap {
   const mapX = new Float32Array(width * height).fill(-1);
   const mapY = new Float32Array(width * height).fill(-1);
   const rotation = new Float32Array(width * height);
   for (let i = 0; i < width * height; i++) {
     const x = Math.round(first.mapX[i]);
     const y = Math.round(first.mapY[i]);
-    if (x < 0 || y < 0 || x >= width || y >= height) continue;
-    const k = y * width + x;
+    if (x < 0 || y < 0 || x >= secondWidth || y >= secondHeight) continue;
+    const k = y * secondWidth + x;
     if (second.mapX[k] < 0 || second.mapY[k] < 0) continue;
     mapX[i] = second.mapX[k] + first.mapX[i] - x;
     mapY[i] = second.mapY[k] + first.mapY[i] - y;
@@ -1704,20 +1727,9 @@ function fuseAroundAnchor(
     crease: Float32Array;
     orientVx: Float32Array;
     orientVy: Float32Array;
+    /** Fingertip pixels of this frame on the canvas */
+    shape: Uint8Array;
   }
-
-  const alignedSources: AlignedSource[] = [
-    {
-      frameIndex: anchorIdx,
-      alignWeight: 1.0,
-      norm: anchorComp.rawRidgeNorm,
-      conf: anchorComp.preGaborConf,
-      glare: anchorComp.glareMask,
-      crease: anchorComp.creaseMask,
-      orientVx: anchorComp.orientVx,
-      orientVy: anchorComp.orientVy,
-    },
-  ];
 
   const memberReports: FusionMemberReport[] = frames.map((f, idx) => {
     const comp = extractedByIndex.get(idx);
@@ -1841,6 +1853,62 @@ function fuseAroundAnchor(
   };
   const anchorSignal = ridgeSignal(anchorComp.rawRidgeNorm, anchorComp.preGaborConf, anchorComp.glareMask);
 
+  // Sources are collected on a padded canvas; only the pixels that get used survive the final crop
+  const padding = options.aligner || attempt.quick ? 0 : CANVAS_PADDING;
+  const anchorRect: CanvasRect = {
+    x: Math.round(workW * padding),
+    y: Math.round(workH * padding),
+    width: workW,
+    height: workH,
+  };
+  const canvasW = workW + 2 * anchorRect.x;
+  const canvasH = workH + 2 * anchorRect.y;
+  const canvasTotal = canvasW * canvasH;
+  const onCanvasPlane = <T extends Float32Array | Uint8Array>(plane: T, fill = 0) =>
+    padPlane(plane, anchorRect, canvasW, canvasH, fill);
+  const canvasSignal: RidgeSignal = {
+    norm: onCanvasPlane(anchorSignal.norm),
+    valid: onCanvasPlane(anchorSignal.valid),
+  };
+  const canvasGlare = onCanvasPlane(anchorComp.glareMask);
+  const anchorShape = onCanvasPlane(fingertipShape(anchorComp));
+  const alignedSources: AlignedSource[] = [
+    {
+      frameIndex: anchorIdx,
+      alignWeight: 1.0,
+      norm: onCanvasPlane(anchorComp.rawRidgeNorm),
+      conf: onCanvasPlane(anchorComp.preGaborConf),
+      glare: onCanvasPlane(anchorComp.glareMask, 1),
+      crease: onCanvasPlane(anchorComp.creaseMask),
+      orientVx: onCanvasPlane(anchorComp.orientVx),
+      orientVy: onCanvasPlane(anchorComp.orientVy),
+      shape: anchorShape,
+    },
+  ];
+
+  /** A frame placed on the whole canvas through a canvas-sized map */
+  const warpToCanvas = (comp: PreGaborRidgeComponents, map: PixelMap, sign: 1 | -1) => {
+    const warped = warpMovingComponents({
+      moving: comp,
+      width: workW,
+      height: workH,
+      angleDeg: 0,
+      scale: 1,
+      tx: 0,
+      ty: 0,
+      polaritySign: sign,
+      elastic: map,
+      output: { width: canvasW, height: canvasH },
+    });
+    const ownShape = fingertipShape(comp);
+    const shape = new Uint8Array(canvasTotal);
+    for (let i = 0; i < canvasTotal; i++) {
+      if (warped.inBounds[i] !== 1) continue;
+      shape[i] = ownShape[Math.round(map.mapY[i]) * workW + Math.round(map.mapX[i])];
+    }
+    return { ...warped, shape };
+  };
+
   /** Shift that puts the two fingertip centres on top of each other */
   const centroidPrior = (
     movingComp: PreGaborRidgeComponents,
@@ -1927,20 +1995,20 @@ function fuseAroundAnchor(
   let forcedFrameUsed = false;
   const addAlignedSource = (
     idx: number,
-    warped: WarpedFrameBuffers,
+    warped: ReturnType<typeof warpToCanvas>,
     finalNcc: number,
-    reference: RidgeSignal = anchorSignal,
+    reference: RidgeSignal = canvasSignal,
   ) => {
     // Only locally agreeing ridges may contribute, which prevents doubled lines
     const trust = computeLocalTrust({
       anchor: reference,
       warped: ridgeSignal(warped.norm, warped.conf, warped.glare),
-      width: workW,
-      height: workH,
+      width: canvasW,
+      height: canvasH,
       ridgePeriodPx: anchorComp.ridgeWavelengthPx,
-      anchorGlare: anchorComp.glareMask,
+      anchorGlare: canvasGlare,
     });
-    for (let i = 0; i < total; i++) warped.conf[i] *= trust[i];
+    for (let i = 0; i < canvasTotal; i++) warped.conf[i] *= trust[i];
 
     memberReports[idx].status = 'aligned';
     const alignWeight = clamp((finalNcc - 0.15) / 0.55, 0.25, 1.0);
@@ -1953,6 +2021,7 @@ function fuseAroundAnchor(
       crease: warped.crease,
       orientVx: warped.orientVx,
       orientVy: warped.orientVy,
+      shape: warped.shape,
     });
   };
   interface Bridge {
@@ -2071,17 +2140,31 @@ function fuseAroundAnchor(
     }
 
     // Taken before local trust thins the confidence out
-    const bridgeSignal = ridgeSignal(warped.norm, warped.conf.slice(), warped.glare);
-    addAlignedSource(idx, warped, finalNcc);
+    const sign = (useElastic ? elastic!.polarityInverted : polarityInverted) ? -1 : 1;
+    const map = extendMap(
+      useElastic ? elastic!.warp : affineMap(rigidPrior(globalTransform), workW, workH),
+      workW,
+      workH,
+      anchorRect.x,
+      anchorRect.y,
+      canvasW,
+      canvasH,
+    );
+    const placed = warpToCanvas(movingComp, map, sign);
+    // Inside the anchor photo the registered pixels stand as they were measured
+    for (const key of ['norm', 'conf', 'glare', 'crease', 'orientVx', 'orientVy'] as const) {
+      for (let y = 0; y < workH; y++) {
+        placed[key].set(
+          warped[key].subarray(y * workW, (y + 1) * workW),
+          (anchorRect.y + y) * canvasW + anchorRect.x,
+        );
+      }
+    }
+    const bridgeSignal = ridgeSignal(placed.norm, placed.conf.slice(), placed.glare);
+    addAlignedSource(idx, placed, finalNcc);
     // Only frames that passed on their own may serve as a stepping stone
     if (rigidPassed || useElastic) {
-      const sign = (useElastic ? elastic!.polarityInverted : polarityInverted) ? -1 : 1;
-      chainable.push({
-        comp: movingComp,
-        sign,
-        map: useElastic ? elastic!.warp : affineMap(rigidPrior(globalTransform), workW, workH),
-        signal: bridgeSignal,
-      });
+      chainable.push({ comp: movingComp, sign, map, signal: bridgeSignal });
     }
   }
 
@@ -2114,22 +2197,12 @@ function fuseAroundAnchor(
         }
       }
         if (!step?.warp.accepted) continue;
-        const map = composeMaps(via.map, step.warp, workW, workH);
+        const measured = composeMaps(via.map, step.warp, canvasW, canvasH, workW, workH);
         const sign = step.polarityInverted ? -1 : 1;
-        const warped = warpMovingComponents({
-          moving: movingComp,
-          width: workW,
-          height: workH,
-          angleDeg: 0,
-          scale: 1,
-          tx: 0,
-          ty: 0,
-          polaritySign: sign,
-          elastic: { ...step.warp, ...map },
-        });
-        const signal = ridgeSignal(warped.norm, warped.conf.slice(), warped.glare);
+        const checked = warpToCanvas(movingComp, measured, sign);
+        const signal = ridgeSignal(checked.norm, checked.conf, checked.glare);
         if (!signal.valid.includes(1)) continue;
-        const { ncc, pixels } = ridgeCorrelation(anchorSignal, signal);
+        const { ncc, pixels } = ridgeCorrelation(canvasSignal, signal);
         // Enough shared area lets the anchor confirm or veto the chain; otherwise only the
         // match to the bridge frame vouches for it, which then has to be a confident one
         const checkable = pixels >= minPixels / 3;
@@ -2140,16 +2213,20 @@ function fuseAroundAnchor(
         memberReport.elasticWarp = true;
         // Beyond the anchor's own ridges the bridge frame is what local trust is judged by
         const trustReference: RidgeSignal = {
-          norm: anchorSignal.norm.slice(),
-          valid: anchorSignal.valid.slice(),
+          norm: canvasSignal.norm.slice(),
+          valid: canvasSignal.valid.slice(),
         };
-        for (let i = 0; i < total; i++) {
+        for (let i = 0; i < canvasTotal; i++) {
           if (trustReference.valid[i] === 1 || via.signal.valid[i] !== 1) continue;
           trustReference.norm[i] = via.signal.norm[i];
           trustReference.valid[i] = 1;
         }
-        addAlignedSource(idx, warped, finalNcc, trustReference);
-        nextBridges.push({ comp: movingComp, sign, map, signal });
+        // Past the matched patches the placement continues affinely; local trust filters it
+        const map = extendMap(measured, canvasW, canvasH, 0, 0, canvasW, canvasH);
+        const placed = warpToCanvas(movingComp, map, sign);
+        const bridgeSignal = ridgeSignal(placed.norm, placed.conf.slice(), placed.glare);
+        addAlignedSource(idx, placed, finalNcc, trustReference);
+        nextBridges.push({ comp: movingComp, sign, map, signal: bridgeSignal });
         break;
       }
     }
@@ -2158,20 +2235,20 @@ function fuseAroundAnchor(
 
   // Step 5: Confidence-weighted fusion per pixel
   report('fuse', activeIndices.length, 'Bilder werden zusammengerechnet…');
-  const fusedNorm = new Float32Array(total);
-  const fusedConf = new Float32Array(total);
-  const fusedOrientVx = new Float32Array(total);
-  const fusedOrientVy = new Float32Array(total);
-  const fusedCreaseMask = new Float32Array(total);
-  const residualUnreadableMask = new Uint8Array(total);
-  const sourceOwnerMap = new Uint8Array(total).fill(255);
+  const fusedNorm = new Float32Array(canvasTotal);
+  const fusedConf = new Float32Array(canvasTotal);
+  const fusedOrientVx = new Float32Array(canvasTotal);
+  const fusedOrientVy = new Float32Array(canvasTotal);
+  const fusedCreaseMask = new Float32Array(canvasTotal);
+  const residualUnreadableMask = new Uint8Array(canvasTotal);
+  const sourceOwnerMap = new Uint8Array(canvasTotal).fill(255);
 
   const ownedPixelCounts = new Uint32Array(frames.length);
   let totalOwnedMaskPixels = 0;
 
   const numSources = alignedSources.length;
 
-  for (let i = 0; i < total; i++) {
+  for (let i = 0; i < canvasTotal; i++) {
     let sumW = 0;
     let normAcc = 0;
     let vxAcc = 0;
@@ -2225,11 +2302,31 @@ function fuseAroundAnchor(
       fusedCreaseMask[i] = creaseAcc / sumW;
       residualUnreadableMask[i] = 0;
       sourceOwnerMap[i] = bestFrameIdx;
+    }
+  }
 
-      if (anchorPrepared.insideMask[i] === 1 && bestFrameIdx < frames.length) {
-        ownedPixelCounts[bestFrameIdx]++;
-        totalOwnedMaskPixels++;
+  // The canvas grows only by trusted ridges of other fingertips that join the anchor's
+  const candidate = new Uint8Array(canvasTotal);
+  for (let s = 1; s < numSources; s++) {
+    const src = alignedSources[s];
+    for (let i = 0; i < canvasTotal; i++) {
+      if (src.shape[i] === 1 && src.conf[i] > 0 && fusedConf[i] >= READABLE_CONFIDENCE_THRESHOLD) {
+        candidate[i] = 1;
       }
+    }
+  }
+  const extension = connectedExtension(anchorShape, candidate, canvasW);
+  const extendedPx = extension.reduce((sum, v) => sum + v, 0);
+  // Slivers along the anchor's outline are no reason to change the picture
+  const extended = extendedPx >= (4 * anchorComp.ridgeWavelengthPx) ** 2;
+  if (!extended) extension.fill(0);
+
+  const ownedInside = onCanvasPlane(anchorPrepared.insideMask);
+  for (let i = 0; i < canvasTotal; i++) {
+    const owner = sourceOwnerMap[i];
+    if ((ownedInside[i] === 1 || extension[i] === 1) && owner < frames.length) {
+      ownedPixelCounts[owner]++;
+      totalOwnedMaskPixels++;
     }
   }
 
@@ -2287,24 +2384,71 @@ function fuseAroundAnchor(
   }
 
   // Step 6: ONE single Gabor pass on the fused normalized ridge field
+  let rect = anchorRect;
+  let outputMask: FingertipMask = anchorComp.mask;
+  let silhouette = anchorComp.singleField.silhouetteMask;
+  let counted = anchorComp.singleField.countedMask;
+  if (extended) {
+    const anchorSil = silhouette ? onCanvasPlane(silhouette) : null;
+    const anchorCounted = counted ? onCanvasPlane(counted) : null;
+    const canvasSil = new Float32Array(canvasTotal);
+    const canvasCounted = new Uint8Array(canvasTotal);
+    let minX = canvasW;
+    let minY = canvasH;
+    let maxX = 0;
+    let maxY = 0;
+    for (let i = 0; i < canvasTotal; i++) {
+      if (anchorShape[i] !== 1 && extension[i] !== 1) continue;
+      canvasSil[i] = extension[i] === 1 ? 1 : (anchorSil?.[i] ?? 1);
+      canvasCounted[i] = extension[i] === 1 ? 1 : (anchorCounted?.[i] ?? 1);
+      minX = Math.min(minX, i % canvasW);
+      maxX = Math.max(maxX, i % canvasW);
+      minY = Math.min(minY, Math.floor(i / canvasW));
+      maxY = Math.max(maxY, Math.floor(i / canvasW));
+    }
+    // Margin for the Gabor kernel; the anchor photo always stays complete
+    const margin = 24;
+    const left = Math.max(0, Math.min(anchorRect.x, minX - margin));
+    const top = Math.max(0, Math.min(anchorRect.y, minY - margin));
+    const right = Math.min(canvasW, Math.max(anchorRect.x + workW, maxX + margin + 1));
+    const bottom = Math.min(canvasH, Math.max(anchorRect.y + workH, maxY + margin + 1));
+    rect = { x: left, y: top, width: right - left, height: bottom - top };
+    silhouette = cropPlane(canvasSil, canvasW, rect);
+    counted = cropPlane(canvasCounted, canvasW, rect);
+    // Wide enough to enclose everything, so the silhouette alone outlines the print
+    outputMask = {
+      ...anchorComp.mask,
+      cx: ((minX + maxX) / 2 - left) / rect.width,
+      cy: ((minY + maxY) / 2 - top) / rect.height,
+      rx: ((maxX - minX) / 2 / rect.width) * 1.6,
+      ry: ((maxY - minY) / 2 / rect.height) * 1.6,
+      angleDeg: 0,
+    };
+  }
+  const crop = <T extends Float32Array | Uint8Array>(plane: T) => cropPlane(plane, canvasW, rect);
+  const outputConf = crop(fusedConf);
+  const outputResidual = crop(residualUnreadableMask);
+  const outputOwner = crop(sourceOwnerMap);
   const fusedField = finalizeRidgeFieldFromFusedNorm({
-    fusedNorm,
-    fusedPreGaborConfidence: fusedConf,
-    fusedOrientVx,
-    fusedOrientVy,
-    residualUnreadableMask,
-    fusedCreaseMask,
-    width: workW,
-    height: workH,
-    mask: anchorComp.mask,
+    fusedNorm: crop(fusedNorm),
+    fusedPreGaborConfidence: outputConf,
+    fusedOrientVx: crop(fusedOrientVx),
+    fusedOrientVy: crop(fusedOrientVy),
+    residualUnreadableMask: outputResidual,
+    fusedCreaseMask: crop(fusedCreaseMask),
+    width: rect.width,
+    height: rect.height,
+    mask: outputMask,
     selectedChannel: anchorComp.selectedChannel,
     fallbackWavelengthPx: anchorComp.ridgeWavelengthPx,
     inkpadMode: options.inkpadMode ?? false,
-    silhouetteMask: anchorComp.singleField.silhouetteMask,
-    countedMask: anchorComp.singleField.countedMask,
+    silhouetteMask: silhouette,
+    countedMask: counted,
     fingerWidthPx: anchorComp.singleField.fingerWidthPx,
     fingerAxisDeg: anchorComp.singleField.fingerAxisDeg,
   });
+  // The photo keeps its own mask; the enlarged one only describes the canvas
+  if (extended) fusedField.sourceMask = anchorComp.mask;
 
   const fusedReadablePercent = fusedField.diagnostics.readablePercent;
 
@@ -2316,12 +2460,15 @@ function fuseAroundAnchor(
   const readableGainPercent = Math.max(0, fusedReadablePercent - bestSingleReadablePercent);
 
   return {
-    width: workW,
-    height: workH,
+    width: rect.width,
+    height: rect.height,
     field: fusedField,
-    preGaborConfidence: fusedConf,
-    residualUnreadableMask,
-    sourceOwnerMap,
+    preGaborConfidence: outputConf,
+    residualUnreadableMask: outputResidual,
+    sourceOwnerMap: outputOwner,
+    anchorFrame: extended
+      ? { x: anchorRect.x - rect.x, y: anchorRect.y - rect.y, width: workW, height: workH }
+      : undefined,
     anchorPhotoId: frames[anchorIdx].photoId,
     bestSingleReadablePercent,
     bestSinglePhotoId: frames[bestSingleIdx].photoId,
@@ -2365,6 +2512,7 @@ export function renderSourceOwnerOverlayRgba(fused: FusedSeriesResult): Uint8Cla
       if (rxLoc * rxLoc + ryLoc * ryLoc > 1.0) continue;
 
       const idx = row + x;
+      if (field.sourceMask && field.silhouetteMask![idx] <= 0.04) continue;
       const p = idx * 4;
       const owner = sourceOwnerMap[idx];
 

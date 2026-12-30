@@ -79,6 +79,8 @@ export interface CachedRidgeField {
   creaseMask: Float32Array;
   /** Effective fingertip mask */
   mask: FingertipMask;
+  /** Mask on the source photo, set when `mask` describes a canvas enlarged beyond it */
+  sourceMask?: FingertipMask;
   /** Estimated ridge wavelength in pixels */
   ridgeWavelengthPx: number;
   /** Overall ridge coverage inside fingertip mask */

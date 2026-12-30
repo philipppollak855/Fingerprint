@@ -312,13 +312,30 @@ export async function fuseSeriesPhotoDataUrls(params: {
     const anchorPhoto = photos.find((p) => p.id === fused.anchorPhotoId) ?? photos[0];
     const bestSinglePhoto = photos.find((p) => p.id === fused.bestSinglePhotoId) ?? anchorPhoto;
 
+    let anchorDataUrl =
+      // a fallback result carries the best single shot's ridge field, so render on that image
+      (fused.fusionFallbackUsed ? bestSinglePhoto : anchorPhoto)?.originalDataUrl ?? '';
+    // The comparison view lays the print over the photo, which needs the same canvas
+    if (fused.anchorFrame && anchorDataUrl) {
+      const { x, y, width, height } = fused.anchorFrame;
+      const canvas = document.createElement('canvas');
+      canvas.width = fused.width;
+      canvas.height = fused.height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, fused.width, fused.height);
+        ctx.drawImage(await loadImage(anchorDataUrl), x, y, width, height);
+        anchorDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+      }
+    }
+
     const bundle: SeriesFusionBundle = {
       fused,
       sourceOwnerOverlayDataUrl,
       confidenceOverlayDataUrl,
       bestSingleDataUrl: bestSinglePhoto?.originalDataUrl ?? '',
-      // a fallback result carries the best single shot's ridge field, so render on that image
-      anchorDataUrl: (fused.fusionFallbackUsed ? bestSinglePhoto : anchorPhoto)?.originalDataUrl ?? '',
+      anchorDataUrl,
     };
 
     return bundle;
@@ -432,7 +449,10 @@ export async function applyConfidencePostMaskToAiInk(params: {
       const nx = x / fW - mask.cx;
       const rxLoc = (nx * cosA + ny * sinA) / mask.rx;
       const ryLoc = (-nx * sinA + ny * cosA) / mask.ry;
-      if (rxLoc * rxLoc + ryLoc * ryLoc <= 1.0) {
+      if (
+        rxLoc * rxLoc + ryLoc * ryLoc <= 1.0 &&
+        (!field.sourceMask || field.silhouetteMask![y * fW + x] > 0.25)
+      ) {
         if (x < fMinX) fMinX = x;
         if (x > fMaxX) fMaxX = x;
         if (y < fMinY) fMinY = y;
@@ -1156,7 +1176,7 @@ export async function processFingerprintOutputs(params: {
     exportCardPngDataUrl,
     redOverlayDataUrl,
     confidenceOverlayDataUrl,
-    usedMask: field.mask,
+    usedMask: field.sourceMask ?? field.mask,
     diagnostics: field.diagnostics,
   };
 }
