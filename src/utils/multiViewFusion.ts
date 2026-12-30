@@ -1399,6 +1399,9 @@ function computeLocalPatchWarpField(params: {
  * Deterministically fuses 1..N captured views of the same fingertip strictly in
  * the pre-Gabor normalized ridge field and executes ONE final zero-phase Gabor pass.
  */
+/** Longest chain of frames between a registered frame and the anchor */
+const MAX_CHAIN_HOPS = 4;
+
 const ZERO_PRIOR: AffinePrior = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
 
 /** Per anchor pixel: position in another frame (-1 = none) and the local rotation towards it */
@@ -1896,10 +1899,15 @@ function fuseAroundAnchor(
   };
 
   let forcedFrameUsed = false;
-  const addAlignedSource = (idx: number, warped: WarpedFrameBuffers, finalNcc: number) => {
+  const addAlignedSource = (
+    idx: number,
+    warped: WarpedFrameBuffers,
+    finalNcc: number,
+    reference: RidgeSignal = anchorSignal,
+  ) => {
     // Only locally agreeing ridges may contribute, which prevents doubled lines
     const trust = computeLocalTrust({
-      anchor: anchorSignal,
+      anchor: reference,
       warped: ridgeSignal(warped.norm, warped.conf, warped.glare),
       width: workW,
       height: workH,
@@ -1921,7 +1929,14 @@ function fuseAroundAnchor(
       orientVy: warped.orientVy,
     });
   };
-  const chainable: { comp: PreGaborRidgeComponents; sign: 1 | -1; map: PixelMap }[] = [];
+  interface Bridge {
+    comp: PreGaborRidgeComponents;
+    sign: 1 | -1;
+    map: PixelMap;
+    /** All its ridges on the anchor canvas, including those it may not contribute itself */
+    signal: RidgeSignal;
+  }
+  const chainable: Bridge[] = [];
 
   for (const idx of activeIndices) {
     if (idx === anchorIdx) continue;
@@ -2023,6 +2038,8 @@ function fuseAroundAnchor(
       forcedFrameUsed = true;
     }
 
+    // Taken before local trust thins the confidence out
+    const bridgeSignal = ridgeSignal(warped.norm, warped.conf.slice(), warped.glare);
     addAlignedSource(idx, warped, finalNcc);
     // Only frames that passed on their own may serve as a stepping stone
     if (rigidPassed || useElastic) {
@@ -2031,50 +2048,74 @@ function fuseAroundAnchor(
         comp: movingComp,
         sign,
         map: useElastic ? elastic!.warp : affineMap(rigidPrior(globalTransform), workW, workH),
+        signal: bridgeSignal,
       });
     }
   }
 
-  // A frame sharing too little area with the anchor may still match an already registered frame
-  for (const idx of options.aligner || attempt.quick ? [] : activeIndices) {
-    const memberReport = memberReports[idx];
-    if (idx === anchorIdx || memberReport.status !== 'excluded_alignment') continue;
-    const position = activeIndices.indexOf(idx) + 1;
-    report('chain', position - 1, `Bild ${position} wird über andere Bilder ausgerichtet…`);
-    let movingComp = extractedByIndex.get(idx)!;
-    if (movingComp.width !== workW || movingComp.height !== workH) {
-      movingComp = extract(frames[idx], { width: workW, height: workH });
+  // Frames sharing too little area with the anchor are matched breadth-first against frames
+  // already placed, so a chain of overlapping views adds up to one print
+  const minPixels = ELASTIC_MIN_PATCHES * (2 * anchorComp.ridgeWavelengthPx) ** 2;
+  let bridges = options.aligner || attempt.quick ? [] : chainable;
+  for (let hop = 2; hop <= MAX_CHAIN_HOPS && bridges.length > 0; hop++) {
+    const nextBridges: Bridge[] = [];
+    for (const idx of activeIndices) {
+      const memberReport = memberReports[idx];
+      if (idx === anchorIdx || memberReport.status !== 'excluded_alignment') continue;
+      const position = activeIndices.indexOf(idx) + 1;
+      report('chain', position - 1, `Bild ${position} wird über andere Bilder ausgerichtet…`);
+      let movingComp = extractedByIndex.get(idx)!;
+      if (movingComp.width !== workW || movingComp.height !== workH) {
+        movingComp = extract(frames[idx], { width: workW, height: workH });
+      }
+      for (const via of bridges) {
+        const reference = {
+          signal: ridgeSignal(via.comp.rawRidgeNorm, via.comp.preGaborConf, via.comp.glareMask, via.sign),
+          ridgePeriodPx: via.comp.ridgeWavelengthPx,
+        };
+        let step = runElastic(movingComp, centroidPrior(movingComp, via.comp), false, reference);
+        if (!step?.warp.accepted) step = runElastic(movingComp, ZERO_PRIOR, false, reference);
+        if (!step?.warp.accepted) continue;
+        const map = composeMaps(via.map, step.warp, workW, workH);
+        const sign = step.polarityInverted ? -1 : 1;
+        const warped = warpMovingComponents({
+          moving: movingComp,
+          width: workW,
+          height: workH,
+          angleDeg: 0,
+          scale: 1,
+          tx: 0,
+          ty: 0,
+          polaritySign: sign,
+          elastic: { ...step.warp, ...map },
+        });
+        const signal = ridgeSignal(warped.norm, warped.conf.slice(), warped.glare);
+        if (!signal.valid.includes(1)) continue;
+        const { ncc, pixels } = ridgeCorrelation(anchorSignal, signal);
+        // Enough shared area lets the anchor confirm or veto the chain; otherwise only the
+        // match to the bridge frame vouches for it, which then has to be a confident one
+        const checkable = pixels >= minPixels / 3;
+        if (checkable ? ncc < ELASTIC_MIN_NCC : step.warp.ncc < ALIGNMENT_CONFIDENT_NCC) continue;
+        const finalNcc = checkable ? ncc : step.warp.ncc;
+        memberReport.alignmentNcc = Math.round(finalNcc * 1000) / 1000;
+        memberReport.polarityInverted = step.polarityInverted;
+        memberReport.elasticWarp = true;
+        // Beyond the anchor's own ridges the bridge frame is what local trust is judged by
+        const trustReference: RidgeSignal = {
+          norm: anchorSignal.norm.slice(),
+          valid: anchorSignal.valid.slice(),
+        };
+        for (let i = 0; i < total; i++) {
+          if (trustReference.valid[i] === 1 || via.signal.valid[i] !== 1) continue;
+          trustReference.norm[i] = via.signal.norm[i];
+          trustReference.valid[i] = 1;
+        }
+        addAlignedSource(idx, warped, finalNcc, trustReference);
+        nextBridges.push({ comp: movingComp, sign, map, signal });
+        break;
+      }
     }
-    for (const via of chainable) {
-      const reference = {
-        signal: ridgeSignal(via.comp.rawRidgeNorm, via.comp.preGaborConf, via.comp.glareMask, via.sign),
-        ridgePeriodPx: via.comp.ridgeWavelengthPx,
-      };
-      let step = runElastic(movingComp, centroidPrior(movingComp, via.comp), false, reference);
-      if (!step?.warp.accepted) step = runElastic(movingComp, ZERO_PRIOR, false, reference);
-      if (!step?.warp.accepted) continue;
-      const map = composeMaps(via.map, step.warp, workW, workH);
-      const warped = warpMovingComponents({
-        moving: movingComp,
-        width: workW,
-        height: workH,
-        angleDeg: 0,
-        scale: 1,
-        tx: 0,
-        ty: 0,
-        polaritySign: step.polarityInverted ? -1 : 1,
-        elastic: { ...step.warp, ...map },
-      });
-      const { ncc, pixels } = ridgeCorrelation(anchorSignal, ridgeSignal(warped.norm, warped.conf, warped.glare));
-      // Same amount of shared ridge area that a direct elastic match needs at least
-      const minPixels = ELASTIC_MIN_PATCHES * (2 * anchorComp.ridgeWavelengthPx) ** 2;
-      if (ncc < ELASTIC_MIN_NCC || pixels < minPixels) continue;
-      memberReport.alignmentNcc = Math.round(ncc * 1000) / 1000;
-      memberReport.polarityInverted = step.polarityInverted;
-      memberReport.elasticWarp = true;
-      addAlignedSource(idx, warped, ncc);
-      break;
-    }
+    bridges = nextBridges;
   }
 
   // Step 5: Confidence-weighted fusion per pixel
