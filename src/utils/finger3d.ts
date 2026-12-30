@@ -84,6 +84,13 @@ export function buildFingerMesh(columns = 193, rows = 221): FingerMeshData {
   return { positions, uvs, indices, columns, rows, length, padCenter };
 }
 
+/** Print on the scanned finger: hangs just below the tip, keeping its aspect ratio */
+export function printBox(radius: number, aspect: number, tipY: number) {
+  const width = Math.min(2.5 * radius, 3.2 * radius * aspect);
+  const height = width / aspect;
+  return { width, height, centerY: tipY - 0.12 - height / 2 };
+}
+
 export interface InkMap {
   /** 0 = bare skin, 1 = ridge line */
   ink: Float32Array;

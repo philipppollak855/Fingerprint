@@ -2389,6 +2389,7 @@ export function StepProcess({
                       : activePhoto.finalPreviewDataUrl
                 }
                 redOverlayDataUrl={currentRedOverlay}
+                printDataUrl={activePhoto.exportTransparentPngDataUrl}
                 confidenceOverlayDataUrl={currentConfidenceOverlay}
                 showConfidenceMap={showConfidenceMap}
                 onToggleConfidenceMap={() => {

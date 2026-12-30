@@ -27,6 +27,8 @@ interface CompareSliderProps {
   /** Optional 1:1 pixel-aligned result image for split slider (e.g. when resultDataUrl is a framed card) */
   splitResultDataUrl?: string;
   redOverlayDataUrl: string;
+  /** High resolution print on transparency for the 3D view */
+  printDataUrl?: string;
   confidenceOverlayDataUrl?: string;
   showConfidenceMap?: boolean;
   onToggleConfidenceMap?: () => void;
@@ -50,6 +52,7 @@ export function CompareSlider({
   resultDataUrl,
   splitResultDataUrl,
   redOverlayDataUrl,
+  printDataUrl,
   confidenceOverlayDataUrl,
   showConfidenceMap = false,
   onToggleConfidenceMap,
@@ -427,7 +430,7 @@ export function CompareSlider({
           {viewerMode === '3d' && (
             <Suspense fallback={<span className="text-xs text-[#78746B]">3D wird geladen…</span>}>
               <Fingerprint3DViewer
-                imageUrl={redOverlayDataUrl || splitResultDataUrl || resultDataUrl}
+                imageUrl={printDataUrl || redOverlayDataUrl || splitResultDataUrl || resultDataUrl}
               />
             </Suspense>
           )}
