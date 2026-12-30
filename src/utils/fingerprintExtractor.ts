@@ -1749,6 +1749,174 @@ export interface PreGaborRidgeComponents {
   singleField: CachedRidgeField;
 }
 
+/** 4-connected components of a binary grid, each as a list of cell indices */
+function gridComponents(cells: Uint8Array, cols: number, rows: number): number[][] {
+  const seen = new Uint8Array(cells.length);
+  const components: number[][] = [];
+  for (let start = 0; start < cells.length; start++) {
+    if (!cells[start] || seen[start]) continue;
+    const component = [start];
+    seen[start] = 1;
+    for (let head = 0; head < component.length; head++) {
+      const i = component[head];
+      const x = i % cols;
+      for (const j of [x > 0 ? i - 1 : -1, x < cols - 1 ? i + 1 : -1, i - cols, i + cols]) {
+        if (j < 0 || j >= cells.length || !cells[j] || seen[j]) continue;
+        seen[j] = 1;
+        component.push(j);
+      }
+    }
+    components.push(component);
+  }
+  return components;
+}
+
+/** Sets every cell that cannot be reached from the grid border without crossing `cells` */
+function fillGridHoles(cells: Uint8Array, cols: number, rows: number): Uint8Array {
+  const open = cells.map((v) => (v ? 0 : 1));
+  const filled = new Uint8Array(cells.length).fill(1);
+  for (const component of gridComponents(open, cols, rows)) {
+    const outside = component.some((i) => {
+      const x = i % cols;
+      return x === 0 || x === cols - 1 || i < cols || i >= cells.length - cols;
+    });
+    if (outside) for (const i of component) filled[i] = 0;
+  }
+  return filled;
+}
+
+function dilateGrid(cells: Uint8Array, cols: number, rows: number, radius: number): Uint8Array {
+  const blurred = boxBlurFloat(Float32Array.from(cells), cols, rows, radius);
+  return Uint8Array.from(blurred, (v) => (v > 1e-4 ? 1 : 0));
+}
+
+/**
+ * Finds the ink print on a photographed ink-pad card: the largest compact patch of dark,
+ * colourless ink on bright paper. Table, printed headers and handwriting stay outside.
+ * Returns null when there is no such patch.
+ */
+export function findInkPrint(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+): {
+  silhouette: Float32Array;
+  mask: FingertipMask;
+  paperRgb: [number, number, number];
+  /** Grey ink with paper showing between the lines, which no photo of skin looks like */
+  unmistakable: boolean;
+} | null {
+  const step = Math.max(1, Math.round(Math.max(width, height) / 256));
+  const cols = Math.floor(width / step);
+  const rows = Math.floor(height / step);
+  const cells = cols * rows;
+  const luma = new Float32Array(cells);
+  const chroma = new Float32Array(cells);
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      // The centre pixel rather than an average, which would grey out fine ink lines
+      const p = ((gy * step + (step >> 1)) * width + gx * step + (step >> 1)) * 4;
+      const i = gy * cols + gx;
+      luma[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+      chroma[i] =
+        Math.max(rgba[p], rgba[p + 1], rgba[p + 2]) - Math.min(rgba[p], rgba[p + 1], rgba[p + 2]);
+    }
+  }
+
+  const bright = Float32Array.from(luma).sort()[Math.floor(cells * 0.95)];
+  const paper = Uint8Array.from(luma, (v, i) => (v > bright * 0.72 && chroma[i] < 45 ? 1 : 0));
+  const sheet = gridComponents(paper, cols, rows).sort((a, b) => b.length - a.length)[0];
+  if (!sheet || sheet.length < cells * 0.15) return null;
+  const card = new Uint8Array(cells);
+  for (const i of sheet) card[i] = 1;
+  const cardArea = fillGridHoles(card, cols, rows);
+
+  const paperLuma = sheet.reduce((sum, i) => sum + luma[i], 0) / sheet.length;
+  const ink = Uint8Array.from(luma, (v, i) =>
+    cardArea[i] && v < paperLuma * 0.68 && chroma[i] < 55 ? 1 : 0,
+  );
+  // Bridges the bright gaps between ridge lines
+  const radius = Math.max(2, Math.round(Math.max(cols, rows) * 0.012));
+  let best: number[] | null = null;
+  let bestInk = 0;
+  for (const component of gridComponents(dilateGrid(ink, cols, rows, radius), cols, rows)) {
+    let inkCells = 0;
+    let x0 = cols;
+    let x1 = 0;
+    let y0 = rows;
+    let y1 = 0;
+    for (const i of component) {
+      inkCells += ink[i];
+      x0 = Math.min(x0, i % cols);
+      x1 = Math.max(x1, i % cols);
+      y0 = Math.min(y0, Math.floor(i / cols));
+      y1 = Math.max(y1, Math.floor(i / cols));
+    }
+    const w = x1 - x0 + 1;
+    const h = y1 - y0 + 1;
+    const compact = Math.max(w, h) / Math.min(w, h) < 2.5 && component.length > w * h * 0.45;
+    if (compact && inkCells > bestInk) {
+      best = component;
+      bestInk = inkCells;
+    }
+  }
+  if (!best || best.length < cells * 0.015) return null;
+
+  const blob = new Uint8Array(cells);
+  for (const i of best) blob[i] = 1;
+  const print = fillGridHoles(blob, cols, rows);
+  const silhouette = new Float32Array(width * height);
+  let x0 = width;
+  let x1 = 0;
+  let y0 = height;
+  let y1 = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const gx = Math.min(cols - 1, Math.floor(x / step));
+      const gy = Math.min(rows - 1, Math.floor(y / step));
+      if (!print[gy * cols + gx]) continue;
+      silhouette[y * width + x] = 1;
+      x0 = Math.min(x0, x);
+      x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y);
+      y1 = Math.max(y1, y);
+    }
+  }
+
+  let printCells = 0;
+  let gapCells = 0;
+  let inkCells = 0;
+  let inkChroma = 0;
+  for (const i of best) {
+    printCells++;
+    if (ink[i]) {
+      inkCells++;
+      inkChroma += chroma[i];
+    } else if (luma[i] > paperLuma * 0.82 && chroma[i] < 45) {
+      gapCells++;
+    }
+  }
+
+  const sum: [number, number, number] = [0, 0, 0];
+  for (const i of sheet) {
+    const p = (Math.floor(i / cols) * step * width + (i % cols) * step) * 4;
+    for (let c = 0; c < 3; c++) sum[c] += rgba[p + c];
+  }
+  return {
+    silhouette,
+    // Wide enough to enclose the corners of the print's bounding box
+    mask: normalizeFingertipMask({
+      cx: (x0 + x1) / 2 / width,
+      cy: (y0 + y1) / 2 / height,
+      rx: ((x1 - x0) / 2 / width) * 1.3,
+      ry: ((y1 - y0) / 2 / height) * 1.3,
+      angleDeg: 0,
+    }),
+    paperRgb: [sum[0] / sheet.length, sum[1] / sheet.length, sum[2] / sheet.length],
+    unmistakable: gapCells > printCells * 0.12 && inkChroma < inkCells * 30,
+  };
+}
+
 function computeForensicRidgeFieldInternal(params: {
   rgba: Uint8ClampedArray;
   width: number;
@@ -1760,13 +1928,23 @@ function computeForensicRidgeFieldInternal(params: {
   inkpadMode?: boolean;
 }): InternalRidgeFieldComputation {
   const {
-    rgba,
     width,
     height,
     explicitMask,
     channelMode = 'auto',
-    inkpadMode = false,
   } = params;
+  // Ink-pad card: everything around the print becomes blank paper before ridge analysis.
+  // A clear card is recognised even when the Tuschpad profile was not switched on.
+  const found = findInkPrint(params.rgba, width, height);
+  const inkPrint = found && (params.inkpadMode || found.unmistakable) ? found : null;
+  const inkpadMode = Boolean(params.inkpadMode) || inkPrint !== null;
+  let rgba = params.rgba;
+  if (inkPrint) {
+    rgba = new Uint8ClampedArray(params.rgba);
+    for (let i = 0; i < width * height; i++) {
+      if (inkPrint.silhouette[i] === 0) rgba.set(inkPrint.paperRgb, i * 4);
+    }
+  }
   const suppressCreases = inkpadMode ? false : (params.suppressCreases ?? true);
   const total = width * height;
 
@@ -1893,7 +2071,9 @@ function computeForensicRidgeFieldInternal(params: {
   // 4. Determine effective fingertip pad mask (Gemini Vision mask OR upper fingertip pad detector)
   const mask = explicitMask
     ? normalizeFingertipMask(explicitMask)
-    : estimateAutoFingertipMask({
+    : inkPrint
+      ? inkPrint.mask
+      : estimateAutoFingertipMask({
         rgba,
         width,
         height,
@@ -2235,7 +2415,9 @@ function computeForensicRidgeFieldInternal(params: {
       const gx = Math.min(gridCols - 1, Math.max(0, Math.floor(x / blockStep)));
       const gi = gy * gridCols + gx;
       const isClipped = clippedMask[idx] === 1;
-      const inSilhouette = !fingerContour || fingerContour.silhouetteMask[idx] >= 0.35;
+      const inSilhouette = fingerContour
+        ? fingerContour.silhouetteMask[idx] >= 0.35
+        : !inkPrint || inkPrint.silhouette[idx] === 1;
 
       if (dist2 <= 1.0 && inSilhouette && isClipped) {
         countedMask[idx] = 1;
@@ -2251,6 +2433,11 @@ function computeForensicRidgeFieldInternal(params: {
 
       // Hard-zero response & confidence on exterior background, middle phalanx, and eroded finger silhouette rim
       if (fingerContour && fingerContour.erodedInterior[idx] === 0) {
+        confidence[idx] = 0;
+        response[idx] = 0;
+        continue;
+      }
+      if (inkPrint && inkPrint.silhouette[idx] === 0) {
         confidence[idx] = 0;
         response[idx] = 0;
         continue;
@@ -2434,7 +2621,9 @@ function computeForensicRidgeFieldInternal(params: {
           fingerWidthPx: fingerContour.fingerWidthPx,
           fingerAxisDeg: fingerContour.fingerAxisDeg,
         }
-      : {}),
+      : inkPrint
+        ? { silhouetteMask: inkPrint.silhouette, countedMask }
+        : {}),
   };
 
   return {

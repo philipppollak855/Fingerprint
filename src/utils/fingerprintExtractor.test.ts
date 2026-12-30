@@ -1234,7 +1234,45 @@ test('Paket 3: live channel switching (green vs blue vs inkpad) updates selected
   );
 });
 
+test('ink-pad card: wooden table and printed header are removed, only the ink print remains', () => {
+  const width = 360;
+  const height = 440;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const inPrint = (x: number, y: number, grow = 0) =>
+    Math.hypot((x - 180) / (75 + grow), (y - 260) / (90 + grow)) <= 1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const card = x >= 60 && x < 300 && y >= 50 && y < 400;
+      const header = card && y >= 75 && y < 110 && x >= 80 && x < 280;
+      let rgb = [150, 112, 80].map((v) => v + 30 * Math.sin((y + 6 * Math.sin(x / 40)) / 1.6));
+      if (card) rgb = [218, 214, 210];
+      // Magenta lettering
+      if (header && x % 9 < 4) rgb = [150, 40, 80];
+      if (inPrint(x, y) && Math.sin((Math.hypot(x - 170, y - 280) / 8) * Math.PI * 2) > 0) {
+        rgb = [50, 48, 48];
+      }
+      rgba.set([...rgb, 255], (y * width + x) * 4);
+    }
+  }
 
-
-
-
+  for (const inkpadMode of [true, false]) {
+    const { alpha } = extractForensicRidges({
+      rgba,
+      width,
+      height,
+      fineTune: DEFAULT_FINE_TUNE,
+      inkpadMode,
+    });
+    let inside = 0;
+    let outside = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        if (alpha[y * width + x] <= 96) continue;
+        if (inPrint(x, y, 12)) inside++;
+        else outside++;
+      }
+    }
+    assert.ok(inside > 3000, `ridges kept (inkpadMode=${inkpadMode}): ${inside}`);
+    assert.equal(outside, 0, `nothing around the print (inkpadMode=${inkpadMode})`);
+  }
+});
