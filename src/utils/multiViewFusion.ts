@@ -13,6 +13,8 @@ import {
 } from './fingerprintExtractor';
 import {
   computeLocalTrust,
+  ELASTIC_MIN_NCC,
+  ELASTIC_MIN_PATCHES,
   elasticRegister,
   type AffinePrior,
   type ElasticWarp,
@@ -1360,6 +1362,64 @@ function computeLocalPatchWarpField(params: {
  * Deterministically fuses 1..N captured views of the same fingertip strictly in
  * the pre-Gabor normalized ridge field and executes ONE final zero-phase Gabor pass.
  */
+const ZERO_PRIOR: AffinePrior = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+
+/** Per anchor pixel: position in another frame (-1 = none) and the local rotation towards it */
+type PixelMap = Pick<ElasticWarp, 'mapX' | 'mapY' | 'rotation'>;
+
+export function affineMap(p: AffinePrior, width: number, height: number): PixelMap {
+  const mapX = new Float32Array(width * height);
+  const mapY = new Float32Array(width * height);
+  const rotation = new Float32Array(width * height).fill(Math.atan2(p.c - p.b, p.a + p.d));
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      mapX[y * width + x] = p.a * x + p.b * y + p.tx;
+      mapY[y * width + x] = p.c * x + p.d * y + p.ty;
+    }
+  }
+  return { mapX, mapY, rotation };
+}
+
+/** Chains anchor -> via with via -> target */
+export function composeMaps(first: PixelMap, second: PixelMap, width: number, height: number): PixelMap {
+  const mapX = new Float32Array(width * height).fill(-1);
+  const mapY = new Float32Array(width * height).fill(-1);
+  const rotation = new Float32Array(width * height);
+  for (let i = 0; i < width * height; i++) {
+    const x = Math.round(first.mapX[i]);
+    const y = Math.round(first.mapY[i]);
+    if (x < 0 || y < 0 || x >= width || y >= height) continue;
+    const k = y * width + x;
+    if (second.mapX[k] < 0 || second.mapY[k] < 0) continue;
+    mapX[i] = second.mapX[k] + first.mapX[i] - x;
+    mapY[i] = second.mapY[k] + first.mapY[i] - y;
+    rotation[i] = first.rotation[i] + second.rotation[k];
+  }
+  return { mapX, mapY, rotation };
+}
+
+function ridgeCorrelation(a: RidgeSignal, b: RidgeSignal): { ncc: number; pixels: number } {
+  let n = 0;
+  let sa = 0;
+  let sb = 0;
+  let saa = 0;
+  let sbb = 0;
+  let sab = 0;
+  for (let i = 0; i < a.norm.length; i++) {
+    if (a.valid[i] !== 1 || b.valid[i] !== 1) continue;
+    const u = a.norm[i];
+    const v = b.norm[i];
+    n++;
+    sa += u;
+    sb += v;
+    saa += u * u;
+    sbb += v * v;
+    sab += u * v;
+  }
+  const energy = (saa - (sa * sa) / n) * (sbb - (sb * sb) / n);
+  return { ncc: n > 0 && energy > 1e-9 ? (sab - (sa * sb) / n) / Math.sqrt(energy) : 0, pixels: n };
+}
+
 export function fuseFingerprintSeries(
   frames: FusionInputFrame[],
   options: FuseSeriesOptions = {},
@@ -1661,13 +1721,16 @@ export function fuseFingerprintSeries(
   const anchorSignal = ridgeSignal(anchorComp.rawRidgeNorm, anchorComp.preGaborConf, anchorComp.glareMask);
 
   /** Shift that puts the two fingertip centres on top of each other */
-  const centroidPrior = (movingComp: PreGaborRidgeComponents): AffinePrior => ({
+  const centroidPrior = (
+    movingComp: PreGaborRidgeComponents,
+    reference: PreGaborRidgeComponents = anchorComp,
+  ): AffinePrior => ({
     a: 1,
     b: 0,
     c: 0,
     d: 1,
-    tx: movingComp.mask.cx * movingComp.width - anchorComp.mask.cx * workW,
-    ty: movingComp.mask.cy * movingComp.height - anchorComp.mask.cy * workH,
+    tx: movingComp.mask.cx * movingComp.width - reference.mask.cx * workW,
+    ty: movingComp.mask.cy * movingComp.height - reference.mask.cy * workH,
   });
   /** Same anchor -> moving mapping that warpMovingComponents applies */
   const rigidPrior = (t: FrameAlignmentTransform): AffinePrior => {
@@ -1690,6 +1753,10 @@ export function fuseFingerprintSeries(
     movingComp: PreGaborRidgeComponents,
     prior: AffinePrior,
     polarityInverted: boolean,
+    reference: { signal: RidgeSignal; ridgePeriodPx: number } = {
+      signal: anchorSignal,
+      ridgePeriodPx: anchorComp.ridgeWavelengthPx,
+    },
   ) => {
     // The elastic search works on the anchor canvas
     const onCanvas = warpMovingComponents({
@@ -1703,17 +1770,44 @@ export function fuseFingerprintSeries(
       polaritySign: polarityInverted ? -1 : 1,
     });
     const warp = elasticRegister({
-      anchor: anchorSignal,
+      anchor: reference.signal,
       moving: ridgeSignal(onCanvas.norm, onCanvas.conf, onCanvas.glare),
       width: workW,
       height: workH,
-      ridgePeriodPx: anchorComp.ridgeWavelengthPx,
+      ridgePeriodPx: reference.ridgePeriodPx,
       prior,
     });
     return warp ? { warp, polarityInverted } : null;
   };
 
   let forcedFrameUsed = false;
+  const addAlignedSource = (idx: number, warped: WarpedFrameBuffers, finalNcc: number) => {
+    // Only locally agreeing ridges may contribute, which prevents doubled lines
+    const trust = computeLocalTrust({
+      anchor: anchorSignal,
+      warped: ridgeSignal(warped.norm, warped.conf, warped.glare),
+      width: workW,
+      height: workH,
+      ridgePeriodPx: anchorComp.ridgeWavelengthPx,
+      anchorGlare: anchorComp.glareMask,
+    });
+    for (let i = 0; i < total; i++) warped.conf[i] *= trust[i];
+
+    memberReports[idx].status = 'aligned';
+    const alignWeight = clamp((finalNcc - 0.15) / 0.55, 0.25, 1.0);
+    alignedSources.push({
+      frameIndex: idx,
+      alignWeight,
+      norm: warped.norm,
+      conf: warped.conf,
+      glare: warped.glare,
+      crease: warped.crease,
+      orientVx: warped.orientVx,
+      orientVy: warped.orientVy,
+    });
+  };
+  const chainable: { comp: PreGaborRidgeComponents; sign: 1 | -1; map: PixelMap }[] = [];
+
   for (const idx of activeIndices) {
     if (idx === anchorIdx) continue;
     const movingMeta = frames[idx];
@@ -1752,6 +1846,8 @@ export function fuseFingerprintSeries(
     };
     if (isWeak() && !options.aligner) {
       tryElastic(centroidPrior(movingComp));
+      // Background in the mask can put the centres far off while the finger barely moved
+      if (!elastic?.warp.accepted) tryElastic(ZERO_PRIOR);
       // The wide search is slow, so it only runs when the elastic match found nothing
       if (!elastic?.warp.accepted) {
         const wide = registerFrame(
@@ -1808,29 +1904,56 @@ export function fuseFingerprintSeries(
       forcedFrameUsed = true;
     }
 
-    // Only locally agreeing ridges may contribute, which prevents doubled lines
-    const trust = computeLocalTrust({
-      anchor: anchorSignal,
-      warped: ridgeSignal(warped.norm, warped.conf, warped.glare),
-      width: workW,
-      height: workH,
-      ridgePeriodPx: anchorComp.ridgeWavelengthPx,
-      anchorGlare: anchorComp.glareMask,
-    });
-    for (let i = 0; i < total; i++) warped.conf[i] *= trust[i];
+    addAlignedSource(idx, warped, finalNcc);
+    // Only frames that passed on their own may serve as a stepping stone
+    if (rigidPassed || useElastic) {
+      const sign = (useElastic ? elastic!.polarityInverted : polarityInverted) ? -1 : 1;
+      chainable.push({
+        comp: movingComp,
+        sign,
+        map: useElastic ? elastic!.warp : affineMap(rigidPrior(globalTransform), workW, workH),
+      });
+    }
+  }
 
-    report.status = 'aligned';
-    const alignWeight = clamp((finalNcc - 0.15) / 0.55, 0.25, 1.0);
-    alignedSources.push({
-      frameIndex: idx,
-      alignWeight,
-      norm: warped.norm,
-      conf: warped.conf,
-      glare: warped.glare,
-      crease: warped.crease,
-      orientVx: warped.orientVx,
-      orientVy: warped.orientVy,
-    });
+  // A frame sharing too little area with the anchor may still match an already registered frame
+  for (const idx of options.aligner ? [] : activeIndices) {
+    const report = memberReports[idx];
+    if (idx === anchorIdx || report.status !== 'excluded_alignment') continue;
+    let movingComp = extractedByIndex.get(idx)!;
+    if (movingComp.width !== workW || movingComp.height !== workH) {
+      movingComp = extract(frames[idx], { width: workW, height: workH });
+    }
+    for (const via of chainable) {
+      const reference = {
+        signal: ridgeSignal(via.comp.rawRidgeNorm, via.comp.preGaborConf, via.comp.glareMask, via.sign),
+        ridgePeriodPx: via.comp.ridgeWavelengthPx,
+      };
+      let step = runElastic(movingComp, centroidPrior(movingComp, via.comp), false, reference);
+      if (!step?.warp.accepted) step = runElastic(movingComp, ZERO_PRIOR, false, reference);
+      if (!step?.warp.accepted) continue;
+      const map = composeMaps(via.map, step.warp, workW, workH);
+      const warped = warpMovingComponents({
+        moving: movingComp,
+        width: workW,
+        height: workH,
+        angleDeg: 0,
+        scale: 1,
+        tx: 0,
+        ty: 0,
+        polaritySign: step.polarityInverted ? -1 : 1,
+        elastic: { ...step.warp, ...map },
+      });
+      const { ncc, pixels } = ridgeCorrelation(anchorSignal, ridgeSignal(warped.norm, warped.conf, warped.glare));
+      // Same amount of shared ridge area that a direct elastic match needs at least
+      const minPixels = ELASTIC_MIN_PATCHES * (2 * anchorComp.ridgeWavelengthPx) ** 2;
+      if (ncc < ELASTIC_MIN_NCC || pixels < minPixels) continue;
+      report.alignmentNcc = Math.round(ncc * 1000) / 1000;
+      report.polarityInverted = step.polarityInverted;
+      report.elasticWarp = true;
+      addAlignedSource(idx, warped, ncc);
+      break;
+    }
   }
 
   // Step 5: Confidence-weighted fusion per pixel
