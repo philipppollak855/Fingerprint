@@ -20,6 +20,7 @@ import {
   type ElasticWarp,
   type RidgeSignal,
 } from './elasticRegistration';
+import { extractMinutiae, matchMinutiae, type Minutia } from './minutiaeMatching';
 
 /**
  * Deterministic Multi-View Ridge-Field Fusion (AbdruckAtelier)
@@ -1380,6 +1381,22 @@ export function affineMap(p: AffinePrior, width: number, height: number): PixelM
   return { mapX, mapY, rotation };
 }
 
+/** Global transform (as used by warpMovingComponents) equivalent to an anchor -> moving similarity */
+function transformFromPrior(p: AffinePrior, width: number, height: number): FrameAlignmentTransform {
+  const k = p.a * p.a + p.b * p.b;
+  const u = width * 0.5 - p.tx;
+  const v = p.ty - height * 0.5;
+  return {
+    angleDeg: (Math.atan2(p.b - p.c, p.a + p.d) * 180) / Math.PI,
+    scale: 1 / Math.sqrt(k),
+    tx: (p.a * u + p.b * v) / k - width * 0.5,
+    ty: (p.b * u - p.a * v) / k - height * 0.5,
+    ncc: 0,
+    overlapRatio: 0,
+    polarityInverted: false,
+  };
+}
+
 /** Chains anchor -> via with via -> target */
 export function composeMaps(first: PixelMap, second: PixelMap, width: number, height: number): PixelMap {
   const mapX = new Float32Array(width * height).fill(-1);
@@ -1780,6 +1797,30 @@ export function fuseFingerprintSeries(
     return warp ? { warp, polarityInverted } : null;
   };
 
+  const minutiaeCache = new Map<PreGaborRidgeComponents, Minutia[]>();
+  const minutiaeOf = (comp: PreGaborRidgeComponents): Minutia[] => {
+    let found = minutiaeCache.get(comp);
+    if (!found) {
+      found = extractMinutiae({
+        signal: ridgeSignal(comp.rawRidgeNorm, comp.preGaborConf, comp.glareMask),
+        width: comp.width,
+        height: comp.height,
+        ridgePeriodPx: comp.ridgeWavelengthPx,
+      });
+      minutiaeCache.set(comp, found);
+    }
+    return found;
+  };
+  /** Starting transforms from matching ridge endings and bifurcations, independent of the masks */
+  const minutiaePriors = (movingComp: PreGaborRidgeComponents, reference = anchorComp) =>
+    matchMinutiae({
+      anchor: minutiaeOf(reference),
+      moving: minutiaeOf(movingComp),
+      ridgePeriodPx: reference.ridgeWavelengthPx,
+      movingRidgePeriodPx: movingComp.ridgeWavelengthPx,
+      maxHypotheses: 2,
+    }).map((h) => h.prior);
+
   let forcedFrameUsed = false;
   const addAlignedSource = (idx: number, warped: WarpedFrameBuffers, finalNcc: number) => {
     // Only locally agreeing ridges may contribute, which prevents doubled lines
@@ -1824,18 +1865,10 @@ export function fuseFingerprintSeries(
       movingMeta,
     };
 
-    let result = registerFrame(
-      movingComp,
-      movingMeta,
-      options.aligner
-        ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
-        : alignMovingFrameGlobal(alignParams),
-    );
-    const isWeak = () =>
-      result.finalNcc < ALIGNMENT_CONFIDENT_NCC || result.overlapRatio < ALIGNMENT_MIN_OVERLAP;
     let elastic = null as ReturnType<typeof runElastic>;
+    let polarity = false;
     const tryElastic = (prior: AffinePrior) => {
-      const candidate = runElastic(movingComp, prior, result.polarityInverted);
+      const candidate = runElastic(movingComp, prior, polarity);
       if (!candidate) return;
       const better =
         !elastic ||
@@ -1844,9 +1877,37 @@ export function fuseFingerprintSeries(
           candidate.warp.matchedPatches > elastic.warp.matchedPatches);
       if (better) elastic = candidate;
     };
-    if (isWeak() && !options.aligner) {
-      tryElastic(centroidPrior(movingComp));
-      // Background in the mask can put the centres far off while the finger barely moved
+    // Minutiae give rotation, scale and shift directly, so a match makes the global search needless
+    let matchedPrior: AffinePrior | null = null;
+    for (const prior of options.aligner ? [] : minutiaePriors(movingComp)) {
+      tryElastic(prior);
+      if (elastic?.warp.accepted) {
+        matchedPrior = prior;
+        break;
+      }
+    }
+    let result = matchedPrior
+      ? {
+          globalTransform: transformFromPrior(matchedPrior, workW, workH),
+          warped: null,
+          finalNcc: 0,
+          overlapRatio: elastic!.warp.coverage,
+          polarityInverted: false,
+        }
+      : registerFrame(
+          movingComp,
+          movingMeta,
+          options.aligner
+            ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
+            : alignMovingFrameGlobal(alignParams),
+        );
+    const isWeak = () =>
+      result.finalNcc < ALIGNMENT_CONFIDENT_NCC || result.overlapRatio < ALIGNMENT_MIN_OVERLAP;
+    polarity = result.polarityInverted;
+    if (!matchedPrior && isWeak() && !options.aligner) {
+      // Low-detail shots may lack minutiae. Background in the mask can put the centres far off
+      // while the finger barely moved, hence the second fallback.
+      if (!elastic?.warp.accepted) tryElastic(centroidPrior(movingComp));
       if (!elastic?.warp.accepted) tryElastic(ZERO_PRIOR);
       // The wide search is slow, so it only runs when the elastic match found nothing
       if (!elastic?.warp.accepted) {
@@ -1869,7 +1930,7 @@ export function fuseFingerprintSeries(
     );
 
     const { globalTransform, overlapRatio, polarityInverted } = result;
-    let { warped, finalNcc } = result;
+    let { warped, finalNcc } = result; // warped is null only when elastic replaces it
     if (elastic && useElastic) {
       warped = warpMovingComponents({
         moving: movingComp,
@@ -1904,7 +1965,7 @@ export function fuseFingerprintSeries(
       forcedFrameUsed = true;
     }
 
-    addAlignedSource(idx, warped, finalNcc);
+    addAlignedSource(idx, warped!, finalNcc);
     // Only frames that passed on their own may serve as a stepping stone
     if (rigidPassed || useElastic) {
       const sign = (useElastic ? elastic!.polarityInverted : polarityInverted) ? -1 : 1;
@@ -1929,8 +1990,15 @@ export function fuseFingerprintSeries(
         signal: ridgeSignal(via.comp.rawRidgeNorm, via.comp.preGaborConf, via.comp.glareMask, via.sign),
         ridgePeriodPx: via.comp.ridgeWavelengthPx,
       };
-      let step = runElastic(movingComp, centroidPrior(movingComp, via.comp), false, reference);
-      if (!step?.warp.accepted) step = runElastic(movingComp, ZERO_PRIOR, false, reference);
+      let step: ReturnType<typeof runElastic> = null;
+      for (const prior of [
+        ...minutiaePriors(movingComp, via.comp),
+        centroidPrior(movingComp, via.comp),
+        ZERO_PRIOR,
+      ]) {
+        step = runElastic(movingComp, prior, false, reference);
+        if (step?.warp.accepted) break;
+      }
       if (!step?.warp.accepted) continue;
       const map = composeMaps(via.map, step.warp, workW, workH);
       const warped = warpMovingComponents({
