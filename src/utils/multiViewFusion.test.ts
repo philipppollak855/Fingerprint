@@ -29,10 +29,13 @@ interface SyntheticRidgeOptions {
  * 90° LED rotation, polarity inversion, foreign rejection, and shared blind zones can be
  * tested deterministically in pure Node.js.
  */
-function generateSyntheticFingerRgba(opts: SyntheticRidgeOptions = {}): Uint8ClampedArray {
-  const rgba = new Uint8ClampedArray(W * H * 4);
-  const cx = W * 0.5;
-  const cy = H * 0.5;
+function generateSyntheticFingerRgba(
+  opts: SyntheticRidgeOptions = {},
+  [width, height]: [number, number] = [W, H],
+): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  const cx = width * 0.5;
+  const cy = height * 0.5;
   const shiftX = opts.shiftX ?? 0;
   const shiftY = opts.shiftY ?? 0;
   const rad = ((opts.rotDeg ?? 0) * Math.PI) / 180;
@@ -40,19 +43,19 @@ function generateSyntheticFingerRgba(opts: SyntheticRidgeOptions = {}): Uint8Cla
   const sinR = Math.sin(rad);
   const sign = opts.invertPolarity ? -1 : 1;
 
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
       // Map screen pixel back to canonical finger coordinates
       const dx = x - cx - shiftX;
       const dy = y - cy - shiftY;
       const fx = cx + dx * cosR + dy * sinR;
       const fy = cy - dx * sinR + dy * cosR;
 
-      const nx = (fx - cx) / (W * 0.36);
-      const ny = (fy - cy) / (H * 0.42);
+      const nx = (fx - cx) / (width * 0.36);
+      const ny = (fy - cy) / (height * 0.42);
       const dist2 = nx * nx + ny * ny;
 
-      const p = (y * W + x) * 4;
+      const p = (y * width + x) * 4;
       if (dist2 > 1.05) {
         // Soft dark glove/background outside fingertip
         rgba[p] = 34;
@@ -574,6 +577,47 @@ test('chained maps lead through the intermediate frame and drop pixels outside i
   assert.equal(chained.mapX[i], 13.25);
   assert.equal(chained.mapY[i], 7);
   assert.equal(chained.mapX[4 * size + 18], -1);
+});
+
+test('views are chained: a shot without any overlap with the anchor joins through the shot in between', () => {
+  const size: [number, number] = [360, 260];
+  const [width, height] = size;
+  /** The same finger with ridges readable only between the columns x0 and x1 */
+  const view = (x0: number, x1: number) => {
+    const rgba = generateSyntheticFingerRgba({ flatRect: { x0: 0, x1: x0 - 1, y0: 0, y1: height } }, size);
+    const rest = generateSyntheticFingerRgba({ flatRect: { x0: x1, x1: width, y0: 0, y1: height } }, size);
+    for (let y = 0; y < height; y++) {
+      const row = y * width * 4;
+      rgba.set(rest.subarray(row + x1 * 4, row + width * 4), row + x1 * 4);
+    }
+    return rgba;
+  };
+  const frame = (photoId: string, rgba: Uint8ClampedArray, seriesIndex: number): FusionInputFrame => ({
+    photoId,
+    rgba,
+    width,
+    height,
+    seriesRole: seriesIndex === 0 ? 'base' : 'extra',
+    seriesIndex,
+    angleDeltaDeg: 0,
+  });
+  const result = fuseFingerprintSeries(
+    [
+      frame('anchor', view(0, 195), 0),
+      frame('middle', view(140, 240), 1),
+      frame('far', view(200, width), 2),
+      frame('foreign', generateSyntheticFingerRgba({ differentPattern: true }, size), 3),
+    ],
+    { explicitMask: { cx: 0.5, cy: 0.5, rx: 0.34, ry: 0.4, angleDeg: 0 } },
+  );
+
+  assert.deepEqual(
+    result.members.map((m) => m.status),
+    ['anchor', 'aligned', 'aligned', 'excluded_alignment'],
+  );
+  // The far view fills pixels although the anchor shows no ridges there
+  assert.ok(result.members[2].contributedAreaPercent > 0);
+  assert.equal(result.members[3].contributedAreaPercent, 0);
 });
 
 test('series of any length: every usable extra shot is fused and unusable ones are dropped', () => {
