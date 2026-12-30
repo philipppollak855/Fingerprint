@@ -312,3 +312,9 @@ test('Firestore rules reject invalid series fields, oversized originalDataUrl, a
     );
   }
 });
+
+test('every active team member may delete the cases of the team', () => {
+  const caseDelete = /match \/cases\/\{caseId\}[\s\S]*?allow delete:([\s\S]*?);/.exec(readRules())?.[1] ?? '';
+  assert.match(caseDelete, /canAccessCaseData\(existing\(\)\)/);
+  assert.doesNotMatch(caseDelete, /isTeamLeader/);
+});

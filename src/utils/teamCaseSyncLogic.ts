@@ -135,12 +135,16 @@ export function findLocalCasesNeedingTeamSync(params: {
   currentUid: string;
   activeTeamId?: string;
   knownCloudIds: Set<string>;
+  /** Cases this device has seen in the cloud before, also in earlier sessions */
+  seenCloudIds?: Set<string>;
 }): CaseItem[] {
-  const { cases, currentUid, activeTeamId, knownCloudIds } = params;
+  const { cases, currentUid, activeTeamId, knownCloudIds, seenCloudIds } = params;
   return cases.filter((item) => {
     if (item.photos.length === 0) return false;
     const isKnownInCloud = knownCloudIds.has(item.id);
     if (!isKnownInCloud) {
+      // Deleted in the cloud since, possibly by a team member: don't bring it back
+      if (seenCloudIds?.has(item.id)) return false;
       // Local case created before cloud sync completed (e.g. navigated away or offline)
       return !item.ownerId || item.ownerId === currentUid;
     }
@@ -150,4 +154,24 @@ export function findLocalCasesNeedingTeamSync(params: {
     }
     return false;
   });
+}
+
+const seenCloudIdsKey = (uid: string) => `abdruckatelier_seen_cloud_cases_${uid}`;
+
+export function loadSeenCloudIds(uid: string): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(seenCloudIdsKey(uid)) ?? '[]'));
+  } catch {
+    return new Set();
+  }
+}
+
+export function rememberSeenCloudIds(uid: string, ids: Iterable<string>): void {
+  try {
+    const seen = loadSeenCloudIds(uid);
+    for (const id of ids) seen.add(id);
+    localStorage.setItem(seenCloudIdsKey(uid), JSON.stringify([...seen]));
+  } catch {
+    // Without storage only the current session's knowledge is used
+  }
 }

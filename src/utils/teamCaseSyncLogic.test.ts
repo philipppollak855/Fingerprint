@@ -176,6 +176,16 @@ describe('teamCaseSyncLogic', () => {
   });
 
   describe('findLocalCasesNeedingTeamSync', () => {
+    it('does not re-upload a case that was in the cloud before and has been deleted there', () => {
+      const found = findLocalCasesNeedingTeamSync({
+        cases: [makeCase({ id: 'deleted', ownerId: 'uid-1' }), makeCase({ id: 'new', ownerId: 'uid-1' })],
+        currentUid: 'uid-1',
+        knownCloudIds: new Set(),
+        seenCloudIds: new Set(['deleted']),
+      });
+      assert.deepEqual(found.map((item) => item.id), ['new']);
+    });
+
     it('finds unsynced local cases and own cloud cases missing teamId once activeTeamId hydrates', () => {
       const localUnsynced = makeCase({ id: 'case-local' });
       const cloudMissingTeam = makeCase({ id: 'case-cloud-private', ownerId: 'uid-1', teamId: undefined });
