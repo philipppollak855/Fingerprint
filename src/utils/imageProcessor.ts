@@ -30,11 +30,11 @@ import {
 } from './fingerprintExtractor';
 import { renderRealisticInkPrintCanvas } from './inkPrintRenderer';
 import {
-  fuseFingerprintSeries,
   renderSourceOwnerOverlayRgba,
   type FusedSeriesResult,
   type FusionInputFrame,
 } from './multiViewFusion';
+import { fuseSeriesInBackground } from './fusionClient';
 import { vectorizeRidgeFieldToSvg } from './svgVectorizer';
 
 export interface ProcessedOutputBundle {
@@ -187,7 +187,7 @@ export interface SeriesFusionBundle {
 }
 
 let cachedSeriesKey = '';
-let cachedSeriesBundle: SeriesFusionBundle | null = null;
+let cachedSeriesBundle: Promise<SeriesFusionBundle> | null = null;
 
 function makeSeriesCacheKey(
   photos: FingerprintPhoto[],
@@ -265,61 +265,70 @@ export async function fuseSeriesPhotoDataUrls(params: {
     inkpadMode,
     maxWorkingDim,
   );
+  // Shared while still running, so re-renders don't start the same fusion twice
   if (cachedSeriesKey === key && cachedSeriesBundle) {
     return cachedSeriesBundle;
   }
 
-  const decoded = await Promise.all(
-    photos.map((p) => decodePhotoToWorkingRgba(p.originalDataUrl, maxWorkingDim)),
-  );
+  const run = async (): Promise<SeriesFusionBundle> => {
+    const decoded = await Promise.all(
+      photos.map((p) => decodePhotoToWorkingRgba(p.originalDataUrl, maxWorkingDim)),
+    );
 
-  const frames: FusionInputFrame[] = photos.map((p, idx) => ({
-    photoId: p.id,
-    rgba: decoded[idx].rgba,
-    width: decoded[idx].width,
-    height: decoded[idx].height,
-    seriesRole: p.seriesRole,
-    seriesIndex: p.seriesIndex ?? idx,
-    angleDeltaDeg: p.angleDeltaDeg,
-    torchUsed: p.torchUsed,
-    excludedByUser: Boolean(p.excludedFromFusion),
-    forceIncluded: Boolean(p.forcedIntoFusion),
-  }));
+    const frames: FusionInputFrame[] = photos.map((p, idx) => ({
+      photoId: p.id,
+      rgba: decoded[idx].rgba,
+      width: decoded[idx].width,
+      height: decoded[idx].height,
+      seriesRole: p.seriesRole,
+      seriesIndex: p.seriesIndex ?? idx,
+      angleDeltaDeg: p.angleDeltaDeg,
+      torchUsed: p.torchUsed,
+      excludedByUser: Boolean(p.excludedFromFusion),
+      forceIncluded: Boolean(p.forcedIntoFusion),
+    }));
 
-  const fused = fuseFingerprintSeries(frames, {
-    explicitMask,
-    channelMode,
-    suppressCreases,
-    inkpadMode,
-    maxWorkingDim,
-  });
+    const fused = await fuseSeriesInBackground(frames, {
+      explicitMask,
+      channelMode,
+      suppressCreases,
+      inkpadMode,
+      maxWorkingDim,
+    });
 
-  const sourceOwnerOverlayDataUrl = renderRgbaCanvasDataUrl(
-    fused.width,
-    fused.height,
-    renderSourceOwnerOverlayRgba(fused),
-  );
-  const confidenceOverlayDataUrl = renderRgbaCanvasDataUrl(
-    fused.width,
-    fused.height,
-    renderConfidenceOverlayRgba(fused.field),
-  );
+    const sourceOwnerOverlayDataUrl = renderRgbaCanvasDataUrl(
+      fused.width,
+      fused.height,
+      renderSourceOwnerOverlayRgba(fused),
+    );
+    const confidenceOverlayDataUrl = renderRgbaCanvasDataUrl(
+      fused.width,
+      fused.height,
+      renderConfidenceOverlayRgba(fused.field),
+    );
 
-  const anchorPhoto = photos.find((p) => p.id === fused.anchorPhotoId) ?? photos[0];
-  const bestSinglePhoto = photos.find((p) => p.id === fused.bestSinglePhotoId) ?? anchorPhoto;
+    const anchorPhoto = photos.find((p) => p.id === fused.anchorPhotoId) ?? photos[0];
+    const bestSinglePhoto = photos.find((p) => p.id === fused.bestSinglePhotoId) ?? anchorPhoto;
 
-  const bundle: SeriesFusionBundle = {
-    fused,
-    sourceOwnerOverlayDataUrl,
-    confidenceOverlayDataUrl,
-    bestSingleDataUrl: bestSinglePhoto?.originalDataUrl ?? '',
-    // a fallback result carries the best single shot's ridge field, so render on that image
-    anchorDataUrl: (fused.fusionFallbackUsed ? bestSinglePhoto : anchorPhoto)?.originalDataUrl ?? '',
+    const bundle: SeriesFusionBundle = {
+      fused,
+      sourceOwnerOverlayDataUrl,
+      confidenceOverlayDataUrl,
+      bestSingleDataUrl: bestSinglePhoto?.originalDataUrl ?? '',
+      // a fallback result carries the best single shot's ridge field, so render on that image
+      anchorDataUrl: (fused.fusionFallbackUsed ? bestSinglePhoto : anchorPhoto)?.originalDataUrl ?? '',
+    };
+
+    return bundle;
   };
 
+  const pending = run();
   cachedSeriesKey = key;
-  cachedSeriesBundle = bundle;
-  return bundle;
+  cachedSeriesBundle = pending;
+  pending.catch(() => {
+    if (cachedSeriesBundle === pending) cachedSeriesBundle = null;
+  });
+  return pending;
 }
 
 export interface ApplyConfidencePostMaskResult {

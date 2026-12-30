@@ -125,6 +125,7 @@ export interface FusedSeriesResult {
 }
 
 export interface FuseSeriesOptions {
+  onProgress?: (progress: FusionProgress) => void;
   explicitMask?: Partial<FingertipMask> | null;
   channelMode?: RidgeChannelMode;
   suppressCreases?: boolean;
@@ -1421,6 +1422,13 @@ function ridgeCorrelation(a: RidgeSignal, b: RidgeSignal): { ncc: number; pixels
   return { ncc: n > 0 && energy > 1e-9 ? (sab - (sa * sb) / n) / Math.sqrt(energy) : 0, pixels: n };
 }
 
+export interface FusionProgress {
+  currentFrame: number;
+  totalFrames: number;
+  phase: 'prepare' | 'align' | 'chain' | 'fuse';
+  label: string;
+}
+
 export function fuseFingerprintSeries(
   frames: FusionInputFrame[],
   options: FuseSeriesOptions = {},
@@ -1462,8 +1470,11 @@ export function fuseFingerprintSeries(
       suppressCreases: options.suppressCreases ?? true,
       inkpadMode: options.inkpadMode ?? false,
     });
+  const report = (phase: FusionProgress['phase'], currentFrame: number, label: string) =>
+    options.onProgress?.({ phase, currentFrame, totalFrames: activeIndices.length, label });
   const extractedByIndex = new Map<number, PreGaborRidgeComponents>();
   for (const idx of activeIndices) {
+    report('prepare', 0, `Bild ${extractedByIndex.size + 1} von ${activeIndices.length} wird gelesen…`);
     extractedByIndex.set(idx, extract(frames[idx], workingSize(frames[idx])));
   }
 
@@ -1813,6 +1824,8 @@ export function fuseFingerprintSeries(
 
   for (const idx of activeIndices) {
     if (idx === anchorIdx) continue;
+    const position = activeIndices.indexOf(idx) + 1;
+    report('align', position - 1, `Bild ${position} von ${activeIndices.length} wird ausgerichtet…`);
     const movingMeta = frames[idx];
     let movingComp = extractedByIndex.get(idx)!;
     if (movingComp.width !== workW || movingComp.height !== workH) {
@@ -1888,20 +1901,20 @@ export function fuseFingerprintSeries(
       finalNcc = elastic.warp.ncc;
     }
 
-    const report = memberReports[idx];
-    report.alignmentNcc = Math.round(finalNcc * 1000) / 1000;
-    report.polarityInverted = polarityInverted;
-    report.estimatedRotationDeg = globalTransform.angleDeg;
-    report.estimatedScale = globalTransform.scale;
-    report.estimatedTx = globalTransform.tx;
-    report.estimatedTy = globalTransform.ty;
-    report.overlapRatio = Math.round(overlapRatio * 1000) / 1000;
-    report.elasticWarp = useElastic;
+    const memberReport = memberReports[idx];
+    memberReport.alignmentNcc = Math.round(finalNcc * 1000) / 1000;
+    memberReport.polarityInverted = polarityInverted;
+    memberReport.estimatedRotationDeg = globalTransform.angleDeg;
+    memberReport.estimatedScale = globalTransform.scale;
+    memberReport.estimatedTx = globalTransform.tx;
+    memberReport.estimatedTy = globalTransform.ty;
+    memberReport.overlapRatio = Math.round(overlapRatio * 1000) / 1000;
+    memberReport.elasticWarp = useElastic;
 
     // Alignment Quality Gate (the user may override it per frame, within limits)
     if (!rigidPassed && !useElastic) {
       if (!movingMeta.forceIncluded || finalNcc < FORCE_MIN_NCC) {
-        report.status = 'excluded_alignment';
+        memberReport.status = 'excluded_alignment';
         continue;
       }
       forcedFrameUsed = true;
@@ -1921,8 +1934,10 @@ export function fuseFingerprintSeries(
 
   // A frame sharing too little area with the anchor may still match an already registered frame
   for (const idx of options.aligner ? [] : activeIndices) {
-    const report = memberReports[idx];
-    if (idx === anchorIdx || report.status !== 'excluded_alignment') continue;
+    const memberReport = memberReports[idx];
+    if (idx === anchorIdx || memberReport.status !== 'excluded_alignment') continue;
+    const position = activeIndices.indexOf(idx) + 1;
+    report('chain', position - 1, `Bild ${position} wird über andere Bilder ausgerichtet…`);
     let movingComp = extractedByIndex.get(idx)!;
     if (movingComp.width !== workW || movingComp.height !== workH) {
       movingComp = extract(frames[idx], { width: workW, height: workH });
@@ -1951,15 +1966,16 @@ export function fuseFingerprintSeries(
       // Same amount of shared ridge area that a direct elastic match needs at least
       const minPixels = ELASTIC_MIN_PATCHES * (2 * anchorComp.ridgeWavelengthPx) ** 2;
       if (ncc < ELASTIC_MIN_NCC || pixels < minPixels) continue;
-      report.alignmentNcc = Math.round(ncc * 1000) / 1000;
-      report.polarityInverted = step.polarityInverted;
-      report.elasticWarp = true;
+      memberReport.alignmentNcc = Math.round(ncc * 1000) / 1000;
+      memberReport.polarityInverted = step.polarityInverted;
+      memberReport.elasticWarp = true;
       addAlignedSource(idx, warped, ncc);
       break;
     }
   }
 
   // Step 5: Confidence-weighted fusion per pixel
+  report('fuse', activeIndices.length, 'Bilder werden zusammengerechnet…');
   const fusedNorm = new Float32Array(total);
   const fusedConf = new Float32Array(total);
   const fusedOrientVx = new Float32Array(total);

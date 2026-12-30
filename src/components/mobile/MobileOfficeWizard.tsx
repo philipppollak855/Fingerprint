@@ -117,6 +117,7 @@ import {
 import { StatusBadge } from '../CaseSidebar';
 import { PWAInstallButton } from '../PWAInstallButton';
 import { UsbDrivePickerModal } from '../UsbDrivePickerModal';
+import FusionProgressBar from '../FusionProgressBar';
 
 const Fingerprint3DViewer = lazy(() => import('../Fingerprint3DViewer'));
 
@@ -3264,6 +3265,7 @@ export function MobileOfficeWizard({
           onClose={() => setUsbModalOpen(false)}
         />
       )}
+      <FusionProgressBar />
     </div>
   );
 }

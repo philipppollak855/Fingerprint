@@ -74,6 +74,7 @@ import {
   requestAutomaticExtraction,
 } from '../services/geminiService';
 import { CompareSlider, type SourceMapLegendItem } from './CompareSlider';
+import FusionProgressBar from './FusionProgressBar';
 
 interface StepProcessProps {
   caseItem: CaseItem;
@@ -2466,6 +2467,7 @@ export function StepProcess({
           </button>
         </div>
       </div>
+      <FusionProgressBar />
     </section>
   );
 }
