@@ -6,6 +6,12 @@ import {
   padPlacement,
   type FingerMeshData,
 } from '../utils/finger3d';
+import {
+  createPrintMaterial,
+  loadFingerModel,
+  type FingerModel,
+  type PrintUniforms,
+} from './fingerModel';
 
 type SurfaceMode = 'skin' | 'engraving';
 
@@ -148,6 +154,42 @@ function paintTextures(
   return { color: color.canvas, relief: relief.canvas };
 }
 
+function paintScan(
+  material: THREE.MeshStandardMaterial,
+  scan: NonNullable<SceneHandle['scan']>,
+  print: Awaited<ReturnType<typeof loadInk>>,
+  mode: SurfaceMode,
+) {
+  const { bounds } = print;
+  const crop = document.createElement('canvas');
+  // A clear border keeps clamped texture lookups outside the print empty
+  crop.width = (bounds?.width ?? 1) + 4;
+  crop.height = (bounds?.height ?? 1) + 4;
+  if (bounds) {
+    crop
+      .getContext('2d')!
+      .drawImage(print.canvas, bounds.x, bounds.y, bounds.width, bounds.height, 2, 2, bounds.width, bounds.height);
+  }
+  const aspect = crop.width / crop.height;
+  const { radius, centerY } = scan.pad;
+  const width = Math.min(2.5 * radius, 3.2 * radius * aspect);
+  const texture = new THREE.CanvasTexture(crop);
+  texture.anisotropy = 8;
+  (material.userData.ink as THREE.Texture | undefined)?.dispose();
+  material.userData.ink = texture;
+
+  const skin = mode === 'skin';
+  scan.uniforms.uInk.value = texture;
+  scan.uniforms.uBox.value.set(width, width / aspect, centerY, 0);
+  scan.uniforms.uLine.value.set(skin ? '#5a2f26' : '#0c0c0c');
+  scan.uniforms.uStrength.value = skin ? 0.7 : 1;
+  scan.uniforms.uBump.value = skin ? 0.025 : 0.008;
+  // The skin texture belongs to the model and stays disposable through the material
+  material.map = skin ? scan.skin : null;
+  material.color.set(skin ? '#ffffff' : '#f4f1ea');
+  material.needsUpdate = true;
+}
+
 function createLabel(text: string, color: string) {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
@@ -205,6 +247,7 @@ function disposeObject(root: THREE.Object3D) {
       const textured = entry as THREE.MeshStandardMaterial;
       textured.map?.dispose();
       textured.bumpMap?.dispose();
+      (entry.userData.ink as THREE.Texture | undefined)?.dispose();
       entry.dispose();
     }
   });
@@ -216,6 +259,8 @@ interface SceneHandle {
   material: THREE.MeshStandardMaterial;
   camera: THREE.PerspectiveCamera;
   meshData: FingerMeshData;
+  /** Set once the scanned finger replaced the generated one */
+  scan: (FingerModel & { uniforms: PrintUniforms }) | null;
   render: () => void;
 }
 
@@ -234,6 +279,7 @@ export default function Fingerprint3DViewer({
   const [showGimbal, setShowGimbal] = useState(true);
   const [rotation, setRotation] = useState(homeRotation);
   const [error, setError] = useState('');
+  const [modelState, setModelState] = useState<'loading' | 'scan' | 'generated'>('loading');
 
   useEffect(() => {
     const host = hostRef.current;
@@ -286,7 +332,9 @@ export default function Fingerprint3DViewer({
     const material = new THREE.MeshStandardMaterial({ roughness: 0.62, metalness: 0 });
     const model = new THREE.Group();
     const gimbal = createGimbal();
-    model.add(new THREE.Mesh(geometry, material), gimbal);
+    const finger = new THREE.Mesh(geometry, material);
+    finger.visible = false;
+    model.add(finger, gimbal);
     model.position.y = 0.3;
     model.quaternion.copy(homeRotation());
     scene.add(model);
@@ -318,8 +366,29 @@ export default function Fingerprint3DViewer({
     };
     host.addEventListener('wheel', onWheel, { passive: false });
 
-    sceneRef.current = { model, gimbal, material, camera, meshData, render };
+    const handle: SceneHandle = { model, gimbal, material, camera, meshData, scan: null, render };
+    sceneRef.current = handle;
     resize();
+
+    loadFingerModel()
+      .then((scan) => {
+        if (sceneRef.current !== handle) return;
+        const print = createPrintMaterial(scan);
+        finger.geometry.dispose();
+        finger.material.dispose();
+        finger.geometry = scan.geometry;
+        finger.material = print.material;
+        finger.visible = true;
+        handle.material = print.material;
+        handle.scan = { ...scan, uniforms: print.uniforms };
+        setModelState('scan');
+      })
+      .catch((reason) => {
+        console.warn('Fingermodell nicht ladbar, nutze das berechnete Modell.', reason);
+        if (sceneRef.current !== handle) return;
+        finger.visible = true;
+        setModelState('generated');
+      });
 
     return () => {
       sceneRef.current = null;
@@ -334,7 +403,7 @@ export default function Fingerprint3DViewer({
 
   useEffect(() => {
     // Without WebGL the message from the scene setup stays
-    if (!sceneRef.current) return;
+    if (!sceneRef.current || modelState === 'loading') return;
     let cancelled = false;
     setError('');
     loadInk(imageUrl)
@@ -342,6 +411,12 @@ export default function Fingerprint3DViewer({
         const handle = sceneRef.current;
         if (cancelled || !handle) return;
         if (!print.bounds) setError('Im Ergebnisbild wurden keine Linien gefunden.');
+        const { scan } = handle;
+        if (scan) {
+          paintScan(handle.material, scan, print, mode);
+          handle.render();
+          return;
+        }
         const textures = paintTextures(handle.meshData, print, mode);
         const map = new THREE.CanvasTexture(textures.color);
         map.colorSpace = THREE.SRGBColorSpace;
@@ -362,7 +437,7 @@ export default function Fingerprint3DViewer({
     return () => {
       cancelled = true;
     };
-  }, [imageUrl, mode]);
+  }, [imageUrl, mode, modelState]);
 
   useEffect(() => {
     const handle = sceneRef.current;
