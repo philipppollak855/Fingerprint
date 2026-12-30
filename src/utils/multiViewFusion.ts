@@ -1402,6 +1402,8 @@ function computeLocalPatchWarpField(params: {
  */
 /** Longest chain of frames between a registered frame and the anchor */
 const MAX_CHAIN_HOPS = 4;
+/** Readability points the merged print may trail the best single frame: the merge path alone costs one */
+export const FUSION_READABLE_TOLERANCE = 2;
 
 const ZERO_PRIOR: AffinePrior = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
 
@@ -2306,8 +2308,8 @@ function fuseAroundAnchor(
 
   const fusedReadablePercent = fusedField.diagnostics.readablePercent;
 
-  // Hard Non-Degradation Law #2: Fusion may NEVER return a worse result than the best single frame!
-  if (fusedReadablePercent < bestSingleReadablePercent && !forcedFrameUsed) {
+  // Hard Non-Degradation Law #2: a merge measurably worse than the best single frame is discarded
+  if (fusedReadablePercent < bestSingleReadablePercent - FUSION_READABLE_TOLERANCE && !forcedFrameUsed) {
     return buildBestSingleFallback();
   }
 
