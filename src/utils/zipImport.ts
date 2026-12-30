@@ -25,7 +25,7 @@ interface ZipCaseManifest {
   }>;
 }
 
-const VALID_ROLES = new Set<SeriesRole>(['base', 'tilt_left', 'tilt_right', 'torch_rot90']);
+const VALID_ROLES = new Set<SeriesRole>(['base', 'tilt_left', 'tilt_right', 'torch_rot90', 'extra']);
 const VALID_SENSORS = new Set<SeriesSensorMode>(['gyro', 'manual_visual']);
 const GROUP_ID_RE = /^[A-Za-z0-9_-]{4,64}$/;
 
@@ -113,7 +113,7 @@ export async function importFieldPackageZip(
         ...(typeof cap.seriesIndex === 'number' &&
         Number.isInteger(cap.seriesIndex) &&
         cap.seriesIndex >= 0 &&
-        cap.seriesIndex <= 5
+        cap.seriesIndex <= 99
           ? { seriesIndex: cap.seriesIndex }
           : {}),
         ...(typeof cap.angleDeltaDeg === 'number' &&

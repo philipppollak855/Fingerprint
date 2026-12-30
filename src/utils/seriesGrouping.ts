@@ -16,8 +16,10 @@ export interface SingleDisplayItem<TItem> {
 
 export type GroupedCaptureEntry<TItem> = SeriesDisplayGroup<TItem> | SingleDisplayItem<TItem>;
 
-export function getSeriesRoleLabel(role?: SeriesRole): string {
+export function getSeriesRoleLabel(role?: SeriesRole, seriesIndex?: number): string {
   switch (role) {
+    case 'extra':
+      return typeof seriesIndex === 'number' ? `Winkel ${seriesIndex + 1}` : 'Zusatzbild';
     case 'base':
       return 'Basis';
     case 'tilt_left':
@@ -31,13 +33,22 @@ export function getSeriesRoleLabel(role?: SeriesRole): string {
   }
 }
 
-export function getSeriesRoleBadgeTitle(role?: SeriesRole, angleDeltaDeg?: number): string {
-  const base = getSeriesRoleLabel(role);
+export function getSeriesRoleBadgeTitle(
+  role?: SeriesRole,
+  angleDeltaDeg?: number,
+  seriesIndex?: number,
+): string {
+  const base = getSeriesRoleLabel(role, seriesIndex);
   if (typeof angleDeltaDeg === 'number' && Number.isFinite(angleDeltaDeg) && Math.abs(angleDeltaDeg) >= 1) {
     const sign = angleDeltaDeg > 0 ? '+' : '';
     return `${base} (${sign}${Math.round(angleDeltaDeg)}°)`;
   }
   return base;
+}
+
+/** The cloud only stores indices 0..5, so members without one come after the numbered shots */
+function seriesOrder(seriesIndex?: number): number {
+  return seriesIndex ?? Number.MAX_SAFE_INTEGER;
 }
 
 /**
@@ -75,7 +86,7 @@ export function groupBySeries<
         if (emittedGroups.has(gid)) continue;
         emittedGroups.add(gid);
         const sorted = [...bucket].sort(
-          (a, b) => (a.seriesIndex ?? 0) - (b.seriesIndex ?? 0),
+          (a, b) => seriesOrder(a.seriesIndex) - seriesOrder(b.seriesIndex),
         );
         entries.push({
           kind: 'series',
@@ -116,7 +127,7 @@ export function getSeriesMembersForPhoto(
   if (!photo.captureGroupId) return [photo];
   const members = photos.filter((p) => p.captureGroupId === photo.captureGroupId);
   if (members.length < 2) return [photo];
-  return [...members].sort((a, b) => (a.seriesIndex ?? 0) - (b.seriesIndex ?? 0));
+  return [...members].sort((a, b) => seriesOrder(a.seriesIndex) - seriesOrder(b.seriesIndex));
 }
 
 /**

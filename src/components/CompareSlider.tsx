@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Box,
   Eye,
   Layers,
   Maximize2,
@@ -11,6 +12,8 @@ import {
 } from 'lucide-react';
 import type { StyleTemplateId, ViewerMode } from '../types';
 import type { ForensicDiagnostics } from '../utils/fingerprintExtractor';
+
+const Fingerprint3DViewer = lazy(() => import('./Fingerprint3DViewer'));
 
 export interface SourceMapLegendItem {
   label: string;
@@ -164,6 +167,23 @@ export function CompareSlider({
       >
         <Eye className="h-3.5 w-3.5" aria-hidden="true" />
         <span>Endergebnis</span>
+      </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={!specialOverlayActive && viewerMode === '3d'}
+        onClick={() => selectViewerTab('3d')}
+        className={`inline-flex items-center gap-1.5 rounded-lg ${
+          compact ? 'px-3 py-1.5' : 'px-3.5 py-2'
+        } text-xs font-medium transition-all whitespace-nowrap ${
+          !specialOverlayActive && viewerMode === '3d'
+            ? 'bg-white text-[#23221F] shadow-xs'
+            : 'text-[#625E56] hover:text-[#23221F]'
+        }`}
+      >
+        <Box className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>3D-Ansicht</span>
       </button>
     </div>
   );
@@ -403,6 +423,14 @@ export function CompareSlider({
               )}
             </div>
           )}
+
+          {viewerMode === '3d' && (
+            <Suspense fallback={<span className="text-xs text-[#78746B]">3D wird geladen…</span>}>
+              <Fingerprint3DViewer
+                imageUrl={redOverlayDataUrl || splitResultDataUrl || resultDataUrl}
+              />
+            </Suspense>
+          )}
         </>
       )}
     </div>
@@ -576,7 +604,9 @@ export function CompareSlider({
             ? 'Farbkarte zeigt pro Bereich, welcher Aufnahmewinkel die klarsten Hautlinien geliefert hat (Rot = Rest-Lücke)'
             : confidenceActive
               ? 'Grün = sicher erkannte Hautlinien · Gelb = schwach · Rot = Spiegelung oder Falte ohne echte Linien'
-              : viewerMode === 'split'
+              : viewerMode === '3d'
+                ? 'Ziehen dreht, Mausrad oder zwei Finger zoomen, Umschalt + Ziehen rollt'
+                : viewerMode === 'split'
                 ? 'Regler ziehen, um Original und Freistellung zu vergleichen'
                 : viewerMode === 'overlay'
                   ? 'Schieberegler ziehen, um Originalfoto und 1:1 rote Linien direkt zu vergleichen'

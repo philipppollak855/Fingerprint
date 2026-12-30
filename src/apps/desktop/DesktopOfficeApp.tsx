@@ -20,6 +20,7 @@ import type {
   CaseFilterTab,
   CaseItem,
   FingerprintPhoto,
+  SeriesRole,
   SortOrder,
   WorkflowStep,
 } from '../../types';
@@ -790,13 +791,13 @@ export function DesktopOfficeApp({
   }
 
   function handleMergeSelectedIntoSeries(photoIds: string[]) {
-    if (!selectedCase || photoIds.length < 2 || photoIds.length > 4) return;
+    if (!selectedCase || photoIds.length < 2) return;
     const idSet = new Set(photoIds);
     const orderedMembers = selectedCase.photos.filter((p) => idSet.has(p.id));
     if (orderedMembers.length < 2) return;
 
     const groupId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const roleOrder: Array<'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90'> = [
+    const roleOrder: SeriesRole[] = [
       'base',
       'tilt_left',
       'tilt_right',
@@ -820,7 +821,7 @@ export function DesktopOfficeApp({
           ...p,
           label: unifiedLabel,
           captureGroupId: groupId,
-          seriesRole: roleOrder[idx] ?? 'tilt_right',
+          seriesRole: roleOrder[idx] ?? 'extra',
           seriesIndex: idx,
           isHardCaseSeries: true,
           selectedForProcessing: true,

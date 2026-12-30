@@ -247,7 +247,7 @@ export function CaseDetailView({
                         {mobileCaptureIdx + 1}. {activeMobileCapture.fingerLabel}
                         {activeMobileCapture.seriesRole && (
                           <span className="ml-1.5 inline-flex items-center rounded-md bg-[#EDF3F0] px-1.5 py-0.5 text-[10px] font-semibold text-[#234334]">
-                            {getSeriesRoleLabel(activeMobileCapture.seriesRole)}
+                            {getSeriesRoleLabel(activeMobileCapture.seriesRole, activeMobileCapture.seriesIndex)}
                           </span>
                         )}
                       </p>
@@ -750,7 +750,7 @@ export function CaseDetailView({
                               ? cap.contrastPreviewDataUrl
                               : cap.originalDataUrl
                           }
-                          alt={`${entry.label} – ${getSeriesRoleLabel(cap.seriesRole)}`}
+                          alt={`${entry.label} – ${getSeriesRoleLabel(cap.seriesRole, cap.seriesIndex)}`}
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-contain"
                         />
@@ -768,7 +768,7 @@ export function CaseDetailView({
                             {idx + 1}. {entry.label} · Serie ({entry.items.length} Winkel)
                           </h4>
                           <p className="mt-0.5 text-xs text-[#2E5C42] font-medium">
-                            {getSeriesRoleLabel(cap.seriesRole)} · {cap.qualityLabel}
+                            {getSeriesRoleLabel(cap.seriesRole, cap.seriesIndex)} · {cap.qualityLabel}
                           </p>
                         </div>
 
@@ -790,7 +790,7 @@ export function CaseDetailView({
                                   : 'border border-[#E5E0D5] bg-[#FAF8F4] text-[#46443F] hover:bg-[#EFEBE2]'
                               }`}
                             >
-                              {getSeriesRoleLabel(member.seriesRole)}
+                              {getSeriesRoleLabel(member.seriesRole, member.seriesIndex)}
                             </button>
                           ))}
                         </div>
@@ -835,7 +835,7 @@ export function CaseDetailView({
                               type="button"
                               onClick={() => setConfirmDeleteId(cap.captureId)}
                               title="Nur diesen einzelnen Winkel löschen"
-                              aria-label={`${getSeriesRoleLabel(cap.seriesRole)} löschen`}
+                              aria-label={`${getSeriesRoleLabel(cap.seriesRole, cap.seriesIndex)} löschen`}
                               className="flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl border border-[#EAE4D9] text-[#78746B] hover:border-[#E5C1BC] hover:bg-[#FDF2F2] hover:text-[#B42318]"
                             >
                               <Trash2 className="h-4 w-4" aria-hidden="true" />

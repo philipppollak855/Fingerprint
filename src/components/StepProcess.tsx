@@ -1041,7 +1041,7 @@ export function StepProcess({
           const rgb = SOURCE_OWNER_PALETTE[idx % SOURCE_OWNER_PALETTE.length];
           return {
             status: m.status,
-            label: getSeriesRoleLabel(m.seriesRole),
+            label: getSeriesRoleLabel(m.seriesRole, m.seriesIndex),
             colorCss: `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`,
             percent: m.contributedAreaPercent,
           };
@@ -2353,7 +2353,7 @@ export function StepProcess({
                           {member.torchUsed && (
                             <Flashlight className="h-3 w-3 text-[#8A6D3B]" aria-hidden="true" />
                           )}
-                          <span>{getSeriesRoleLabel(member.seriesRole)}</span>
+                          <span>{getSeriesRoleLabel(member.seriesRole, member.seriesIndex)}</span>
                           <span className="text-[10px] text-[#6E6A61]">{statusLabel}</span>
                         </button>
                       );

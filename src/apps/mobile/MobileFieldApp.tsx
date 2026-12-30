@@ -479,7 +479,7 @@ export function MobileFieldApp({ onOpenDesktopApp, onOpenHome, onOpenTeam }: Mob
       ...(isSeries
         ? {
             captureGroupId: sharedGroupId,
-            seriesRole: item.seriesRole ?? (idx === 0 ? 'base' : 'tilt_left'),
+            seriesRole: item.seriesRole ?? (idx === 0 ? 'base' : 'extra'),
             seriesIndex: idx,
             angleDeltaDeg: item.angleDeltaDeg ?? 0,
             torchUsed: Boolean(item.torchUsed),

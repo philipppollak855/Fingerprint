@@ -5,7 +5,7 @@ import type { SeriesRole, SeriesSensorMode } from './types';
  * ----------------------------------------------------------------------------
  * Manages transitions from single capture -> hard-case offer -> tilted ambient shots
  * (torch strictly OFF) -> optional 90° smartphone LED shot (torch ON once with EV protection)
- * -> completion, while freezing zoom from step 2 onward and guaranteeing Shot 1 is never lost.
+ * -> any number of extra shots -> completion, while freezing zoom from step 2 onward and guaranteeing Shot 1 is never lost.
  */
 
 export type SeriesWorkflowPhase =
@@ -16,6 +16,7 @@ export type SeriesWorkflowPhase =
   | 'series_tilt_right'
   | 'series_torch_confirm'
   | 'series_torch_rot90'
+  | 'series_extra'
   | 'series_complete';
 
 export const TORCH_STEP_PROTECTED_EV = -1.15;
@@ -150,6 +151,8 @@ export function getActiveSeriesRole(phase: SeriesWorkflowPhase): SeriesRole | nu
       return 'tilt_right';
     case 'series_torch_rot90':
       return 'torch_rot90';
+    case 'series_extra':
+      return 'extra';
     default:
       return null;
   }
@@ -174,7 +177,8 @@ export function isSeriesActivePhase(phase: SeriesWorkflowPhase): boolean {
     phase === 'series_tilt_left' ||
     phase === 'series_tilt_right' ||
     phase === 'series_torch_confirm' ||
-    phase === 'series_torch_rot90'
+    phase === 'series_torch_rot90' ||
+    phase === 'series_extra'
   );
 }
 
@@ -182,6 +186,13 @@ export function reduceSeriesWorkflow<TShot>(
   state: SeriesWorkflowState<TShot>,
   event: SeriesWorkflowEvent<TShot>,
 ): SeriesWorkflowState<TShot> {
+  /** End of the guided angles: zoom stays locked so further shots keep the same scale */
+  const toExtraShots = {
+    phase: 'series_extra' as const,
+    torchActive: false,
+    torchEvTarget: null,
+  };
+
   switch (event.type) {
     case 'RESET':
       return createInitialSeriesWorkflowState<TShot>();
@@ -294,11 +305,8 @@ export function reduceSeriesWorkflow<TShot>(
       if (state.phase === 'series_torch_rot90' && event.ledFrameClipped) {
         return {
           ...state,
-          phase: 'series_complete',
-          lockedZoom: null,
-          torchActive: false,
-          torchEvTarget: null,
-          notice: 'Licht war zu stark – die 3 Raumlicht-Bilder wurden gespeichert.',
+          ...toExtraShots,
+          notice: 'Licht war zu stark – die Raumlicht-Bilder wurden behalten.',
         };
       }
 
@@ -335,27 +343,11 @@ export function reduceSeriesWorkflow<TShot>(
             notice: null,
           };
         }
-        return {
-          ...state,
-          phase: 'series_complete',
-          shots: nextShots,
-          lockedZoom: null,
-          torchActive: false,
-          torchEvTarget: null,
-          notice: null,
-        };
+        return { ...state, ...toExtraShots, shots: nextShots, notice: null };
       }
 
-      // series_torch_rot90 completed cleanly
-      return {
-        ...state,
-        phase: 'series_complete',
-        shots: nextShots,
-        lockedZoom: null,
-        torchActive: false,
-        torchEvTarget: null,
-        notice: null,
-      };
+      // series_torch_rot90 or an extra shot: further shots stay possible until the user finishes
+      return { ...state, ...toExtraShots, shots: nextShots, notice: null };
     }
 
     case 'CONFIRM_TORCH_STEP':
@@ -373,13 +365,7 @@ export function reduceSeriesWorkflow<TShot>(
       if (state.phase !== 'series_torch_confirm' && state.phase !== 'series_torch_rot90') {
         return state;
       }
-      return {
-        ...state,
-        phase: 'series_complete',
-        lockedZoom: null,
-        torchActive: false,
-        torchEvTarget: null,
-      };
+      return { ...state, ...toExtraShots };
 
     case 'SKIP_CURRENT_STEP': {
       if (state.phase === 'series_tilt_left') {
@@ -400,22 +386,10 @@ export function reduceSeriesWorkflow<TShot>(
             torchEvTarget: null,
           };
         }
-        return {
-          ...state,
-          phase: 'series_complete',
-          lockedZoom: null,
-          torchActive: false,
-          torchEvTarget: null,
-        };
+        return { ...state, ...toExtraShots };
       }
       if (state.phase === 'series_torch_confirm' || state.phase === 'series_torch_rot90') {
-        return {
-          ...state,
-          phase: 'series_complete',
-          lockedZoom: null,
-          torchActive: false,
-          torchEvTarget: null,
-        };
+        return { ...state, ...toExtraShots };
       }
       return state;
     }

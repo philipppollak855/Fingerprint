@@ -5,13 +5,13 @@ export type FieldSyncStatus = 'local_saved' | 'syncing' | 'synced';
 export type FingerType = 'Daumen' | 'Zeigefinger' | 'Mittelfinger';
 export type FingerSide = 'Links' | 'Rechts';
 
-export type SeriesRole = 'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90';
+export type SeriesRole = 'base' | 'tilt_left' | 'tilt_right' | 'torch_rot90' | 'extra';
 export type SeriesSensorMode = 'gyro' | 'manual_visual';
 
 export interface CaptureSeriesMeta {
   /** Eindeutige Gruppen-ID für alle Aufnahmen desselben Fingers in einer Serie, z. B. "grp-1798500000000-a1b2" */
   captureGroupId: string;
-  /** Position in der Serie (0..3) */
+  /** Position in der Serie (0 = Basis; ab 'extra' beliebig viele) */
   seriesIndex: number;
   /** Rolle der Aufnahme innerhalb des geführten Ablaufs */
   seriesRole: SeriesRole;

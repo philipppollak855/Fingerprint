@@ -77,6 +77,7 @@ export interface FrameAligner {
 
 export interface FusionMemberReport extends FusedSourceContribution {
   seriesRole?: SeriesRole;
+  seriesIndex?: number;
   torchUsed?: boolean;
   angleDeltaDeg?: number;
   estimatedRotationDeg: number;
@@ -1538,6 +1539,7 @@ export function fuseFingerprintSeries(
       return {
         photoId: f.photoId,
         seriesRole: f.seriesRole,
+        seriesIndex: f.seriesIndex,
         torchUsed: f.torchUsed,
         angleDeltaDeg: f.angleDeltaDeg,
         status: isAnchor ? 'anchor' : 'excluded_user',
@@ -1604,6 +1606,7 @@ export function fuseFingerprintSeries(
     return {
       photoId: f.photoId,
       seriesRole: f.seriesRole,
+      seriesIndex: f.seriesIndex,
       torchUsed: f.torchUsed,
       angleDeltaDeg: f.angleDeltaDeg,
       status:

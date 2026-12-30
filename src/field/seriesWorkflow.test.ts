@@ -71,19 +71,32 @@ test('full hard-case series transitions through all 4 steps with strict torch an
   assert.equal(s.torchEvTarget, TORCH_STEP_PROTECTED_EV);
   assert.ok(s.torchEvTarget !== null && s.torchEvTarget <= -1.0 && s.torchEvTarget >= -1.3);
 
-  // Step 4 recorded -> series_complete, torch OFF, zoom lock released
+  // Step 4 recorded -> extra shots possible, torch OFF, zoom stays locked
   s = reduceSeriesWorkflow(s, {
     type: 'RECORD_STEP_SHOT',
     shot: 'shot-torch',
     angleDeltaDeg: 91.0,
   });
-  assert.equal(s.phase, 'series_complete');
+  assert.equal(s.phase, 'series_extra');
   assert.equal(s.shots.length, 4);
   assert.equal(s.shots[3].seriesRole, 'torch_rot90');
   assert.equal(s.shots[3].torchUsed, true);
   assert.equal(s.torchActive, false);
   assert.equal(s.torchEvTarget, null);
+  assert.equal(s.lockedZoom, 2.4);
+
+  // Any number of further shots until the user finishes
+  for (let i = 0; i < 6; i++) {
+    s = reduceSeriesWorkflow(s, { type: 'RECORD_STEP_SHOT', shot: `extra-${i}`, angleDeltaDeg: 0 });
+    assert.equal(s.phase, 'series_extra');
+  }
+  s = reduceSeriesWorkflow(s, { type: 'FINISH_WITH_COLLECTED' });
+  assert.equal(s.phase, 'series_complete');
   assert.equal(s.lockedZoom, null);
+  assert.deepEqual(
+    s.shots.slice(4).map((e) => [e.seriesRole, e.seriesIndex, e.torchUsed]),
+    [4, 5, 6, 7, 8, 9].map((i) => ['extra', i, false]),
+  );
 });
 
 test('skip, cancel, and over-clipped LED frame always preserve Shot 1 and release torch & zoom', () => {
@@ -127,9 +140,9 @@ test('skip, cancel, and over-clipped LED frame always preserve Shot 1 and releas
     angleDeltaDeg: 88,
     ledFrameClipped: true,
   });
-  assert.equal(led.phase, 'series_complete');
+  assert.equal(led.phase, 'series_extra');
   assert.equal(led.torchActive, false);
-  assert.equal(led.lockedZoom, null);
+  assert.equal(led.lockedZoom, 2.1);
   assert.equal(led.shots.length, 2); // base + right only, clipped LED dropped
   assert.ok(led.notice && led.notice.includes('Licht war zu stark'));
 });
