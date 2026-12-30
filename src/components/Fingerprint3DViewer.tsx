@@ -4,6 +4,7 @@ import {
   buildFingerMesh,
   inkFromRgba,
   padPlacement,
+  printBox,
   type FingerMeshData,
 } from '../utils/finger3d';
 import {
@@ -13,9 +14,10 @@ import {
   type PrintUniforms,
 } from './fingerModel';
 
-type SurfaceMode = 'skin' | 'engraving';
+type SurfaceMode = 'skin' | 'engraving' | 'flat';
 
 const TEXTURE_WIDTH = 2048;
+const PRINT_SIZE = 2048;
 const CAMERA_DISTANCE = 9;
 const AXES = [
   { label: 'X', color: '#f87171', vector: [1, 0, 0] },
@@ -36,7 +38,7 @@ async function loadInk(url: string) {
   const image = new Image();
   image.src = url;
   await image.decode();
-  const scale = Math.min(1, 1600 / Math.max(image.naturalWidth, image.naturalHeight));
+  const scale = Math.min(1, PRINT_SIZE / Math.max(image.naturalWidth, image.naturalHeight));
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
   canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
@@ -154,36 +156,78 @@ function paintTextures(
   return { color: color.canvas, relief: relief.canvas };
 }
 
+/** The print alone, enlarged with smooth edges */
+function enlargePrint(print: Awaited<ReturnType<typeof loadInk>>, blur: number) {
+  const bounds = print.bounds ?? { x: 0, y: 0, width: 1, height: 1 };
+  const scale = PRINT_SIZE / Math.max(bounds.width, bounds.height);
+  // A clear border keeps clamped texture lookups outside the print empty
+  const border = 16;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bounds.width * scale) + 2 * border;
+  canvas.height = Math.round(bounds.height * scale) + 2 * border;
+  const context = canvas.getContext('2d')!;
+  context.imageSmoothingQuality = 'high';
+  context.filter = `blur(${blur}px)`;
+  if (print.bounds) {
+    context.drawImage(
+      print.canvas,
+      bounds.x,
+      bounds.y,
+      bounds.width,
+      bounds.height,
+      border,
+      border,
+      canvas.width - 2 * border,
+      canvas.height - 2 * border,
+    );
+  }
+  return canvas;
+}
+
+/** Flat view of the print: dark lines on white */
+function flatPrint(print: Awaited<ReturnType<typeof loadInk>>) {
+  const canvas = enlargePrint(print, 1);
+  const context = canvas.getContext('2d')!;
+  context.filter = 'none';
+  context.globalCompositeOperation = 'source-in';
+  context.fillStyle = '#0c0c0c';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.globalCompositeOperation = 'destination-over';
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/png');
+}
+
 function paintScan(
   material: THREE.MeshStandardMaterial,
   scan: NonNullable<SceneHandle['scan']>,
   print: Awaited<ReturnType<typeof loadInk>>,
   mode: SurfaceMode,
 ) {
-  const { bounds } = print;
-  const crop = document.createElement('canvas');
-  // A clear border keeps clamped texture lookups outside the print empty
-  crop.width = (bounds?.width ?? 1) + 4;
-  crop.height = (bounds?.height ?? 1) + 4;
-  if (bounds) {
-    crop
-      .getContext('2d')!
-      .drawImage(print.canvas, bounds.x, bounds.y, bounds.width, bounds.height, 2, 2, bounds.width, bounds.height);
-  }
-  const aspect = crop.width / crop.height;
-  const { radius, centerY } = scan.pad;
-  const width = Math.min(2.5 * radius, 3.2 * radius * aspect);
-  const texture = new THREE.CanvasTexture(crop);
-  texture.anisotropy = 8;
+  const sharp = enlargePrint(print, 1.5);
+  const { radius, tipY } = scan.pad;
+  const { width, height, centerY } = printBox(radius, sharp.width / sharp.height, tipY);
+  const texture = (canvas: HTMLCanvasElement) => {
+    const result = new THREE.CanvasTexture(canvas);
+    result.anisotropy = 16;
+    result.minFilter = THREE.LinearMipmapLinearFilter;
+    return result;
+  };
+  const ink = texture(sharp);
+  const relief = texture(enlargePrint(print, 6));
   (material.userData.ink as THREE.Texture | undefined)?.dispose();
-  material.userData.ink = texture;
+  (material.userData.relief as THREE.Texture | undefined)?.dispose();
+  material.userData.ink = ink;
+  material.userData.relief = relief;
 
   const skin = mode === 'skin';
-  scan.uniforms.uInk.value = texture;
-  scan.uniforms.uBox.value.set(width, width / aspect, centerY, 0);
+  scan.uniforms.uInk.value = ink;
+  scan.uniforms.uHeight.value = relief;
+  scan.uniforms.uTexel.value.set(2 / sharp.width, 2 / sharp.height);
+  scan.uniforms.uBox.value.set(width, height, centerY, 0);
   scan.uniforms.uLine.value.set(skin ? '#5a2f26' : '#0c0c0c');
-  scan.uniforms.uStrength.value = skin ? 0.7 : 1;
-  scan.uniforms.uBump.value = skin ? 0.025 : 0.008;
+  scan.uniforms.uStrength.value = skin ? 0.65 : 1;
+  scan.uniforms.uBump.value = skin ? 0.01 : 0.004;
   // The skin texture belongs to the model and stays disposable through the material
   material.map = skin ? scan.skin : null;
   material.color.set(skin ? '#ffffff' : '#f4f1ea');
@@ -248,6 +292,7 @@ function disposeObject(root: THREE.Object3D) {
       textured.map?.dispose();
       textured.bumpMap?.dispose();
       (entry.userData.ink as THREE.Texture | undefined)?.dispose();
+      (entry.userData.relief as THREE.Texture | undefined)?.dispose();
       entry.dispose();
     }
   });
@@ -279,6 +324,8 @@ export default function Fingerprint3DViewer({
   const [showGimbal, setShowGimbal] = useState(true);
   const [rotation, setRotation] = useState(homeRotation);
   const [error, setError] = useState('');
+  const [flatUrl, setFlatUrl] = useState('');
+  const [flatZoom, setFlatZoom] = useState(false);
   const [modelState, setModelState] = useState<'loading' | 'scan' | 'generated'>('loading');
 
   useEffect(() => {
@@ -291,7 +338,8 @@ export default function Fingerprint3DViewer({
       setError('3D-Darstellung wird auf diesem Gerät nicht unterstützt (WebGL fehlt).');
       return;
     }
-    renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    // Supersampling keeps the fine ridges smooth
+    renderer.setPixelRatio(Math.min(3, Math.max(2, window.devicePixelRatio || 1)));
     renderer.domElement.style.display = 'block';
     host.appendChild(renderer.domElement);
 
@@ -402,8 +450,27 @@ export default function Fingerprint3DViewer({
   }, []);
 
   useEffect(() => {
+    if (mode !== 'flat') return;
+    let cancelled = false;
+    setFlatUrl('');
+    setError('');
+    loadInk(imageUrl)
+      .then((print) => {
+        if (cancelled) return;
+        if (!print.bounds) setError('Im Ergebnisbild wurden keine Linien gefunden.');
+        setFlatUrl(flatPrint(print));
+      })
+      .catch(() => {
+        if (!cancelled) setError('Das Ergebnisbild konnte nicht geladen werden.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [imageUrl, mode]);
+
+  useEffect(() => {
     // Without WebGL the message from the scene setup stays
-    if (!sceneRef.current || modelState === 'loading') return;
+    if (!sceneRef.current || modelState === 'loading' || mode === 'flat') return;
     let cancelled = false;
     setError('');
     loadInk(imageUrl)
@@ -543,6 +610,25 @@ export default function Fingerprint3DViewer({
         }}
       />
 
+      {mode === 'flat' && (
+        <div className="absolute inset-0 overflow-auto bg-white px-2 pb-2 pt-12">
+          {flatUrl && (
+            <img
+              src={flatUrl}
+              alt="Abgerollter Fingerabdruck"
+              data-testid="finger-flat-print"
+              draggable={false}
+              onClick={() => setFlatZoom((v) => !v)}
+              className={
+                flatZoom
+                  ? 'w-[250%] max-w-none cursor-zoom-out'
+                  : 'h-full w-full cursor-zoom-in object-contain'
+              }
+            />
+          )}
+        </div>
+      )}
+
       <div className="absolute left-2 top-2 flex gap-1 rounded-xl bg-black/45 p-1">
         <button type="button" className={button(mode === 'skin')} onClick={() => setMode('skin')}>
           Haut + Relief
@@ -554,9 +640,15 @@ export default function Fingerprint3DViewer({
         >
           Gravur-Kontrast
         </button>
+        <button type="button" className={button(mode === 'flat')} onClick={() => setMode('flat')}>
+          Abgerollt (2D)
+        </button>
       </div>
 
-      <svg viewBox="-42 -42 84 84" className="absolute right-2 top-2 h-20 w-20">
+      <svg
+        viewBox="-42 -42 84 84"
+        className={`absolute right-2 top-2 h-20 w-20 ${mode === 'flat' ? 'hidden' : ''}`}
+      >
         {AXES.map(({ label, color, vector }) => {
           const v = new THREE.Vector3(...vector).applyQuaternion(rotation);
           return { label, color, v };
@@ -588,7 +680,11 @@ export default function Fingerprint3DViewer({
           ))}
       </svg>
 
-      <div className="absolute bottom-2 left-2 right-2 flex flex-wrap justify-center gap-1">
+      <div
+        className={`absolute bottom-2 left-2 right-2 flex-wrap justify-center gap-1 ${
+          mode === 'flat' ? 'hidden' : 'flex'
+        }`}
+      >
         <div className="flex gap-1 rounded-xl bg-black/45 p-1">
           <button type="button" className={button(showGimbal)} onClick={() => setShowGimbal((v) => !v)}>
             Achsen

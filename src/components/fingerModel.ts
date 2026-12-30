@@ -6,13 +6,13 @@ const HEIGHT = 4.8;
 const CENTER_Y = -0.7;
 /** Turns the scanned model so that its volar pad faces +Z, tip up */
 const MODEL_YAW = Math.PI;
-const PAD_CENTER_Y = 0.45;
+const PAD_CENTER_Y = 0.8;
 
 export interface FingerModel {
   geometry: THREE.BufferGeometry;
   skin: THREE.Texture | null;
   /** Cylinder the print is wrapped on, in geometry units */
-  pad: { centerY: number; axisX: number; axisZ: number; radius: number };
+  pad: { tipY: number; axisX: number; axisZ: number; radius: number };
 }
 
 export async function loadFingerModel(): Promise<FingerModel> {
@@ -59,7 +59,7 @@ export async function loadFingerModel(): Promise<FingerModel> {
     geometry,
     skin: material.map,
     pad: {
-      centerY: PAD_CENTER_Y,
+      tipY: CENTER_Y + HEIGHT / 2,
       axisX: middle.x,
       axisZ: middle.z,
       radius: (slice.max.x - slice.min.x) / 2,
@@ -69,6 +69,9 @@ export async function loadFingerModel(): Promise<FingerModel> {
 
 export interface PrintUniforms {
   uInk: { value: THREE.Texture | null };
+  /** Blurred ink, so that ridges get a rounded profile */
+  uHeight: { value: THREE.Texture | null };
+  uTexel: { value: THREE.Vector2 };
   /** arc width, height, centre height, unused */
   uBox: { value: THREE.Vector4 };
   uAxis: { value: THREE.Vector3 };
@@ -81,7 +84,9 @@ export interface PrintUniforms {
 export function createPrintMaterial(model: FingerModel) {
   const uniforms: PrintUniforms = {
     uInk: { value: null },
-    uBox: { value: new THREE.Vector4(1, 1, model.pad.centerY, 0) },
+    uHeight: { value: null },
+    uTexel: { value: new THREE.Vector2() },
+    uBox: { value: new THREE.Vector4(1, 1, 0, 0) },
     uAxis: { value: new THREE.Vector3(model.pad.axisX, model.pad.axisZ, model.pad.radius) },
     uLine: { value: new THREE.Color() },
     uStrength: { value: 0 },
@@ -100,21 +105,29 @@ export function createPrintMaterial(model: FingerModel) {
 varying vec3 vFinger;
 varying float vFront;
 uniform sampler2D uInk;
+uniform sampler2D uHeight;
+uniform vec2 uTexel;
 uniform vec4 uBox;
 uniform vec3 uAxis;
 uniform vec3 uLine;
 uniform float uStrength;
 uniform float uBump;
-float printInk() {
+vec2 printAt() {
   float angle = atan(vFinger.x - uAxis.x, vFinger.z - uAxis.y);
-  vec2 at = vec2(angle * uAxis.z / uBox.x, (vFinger.y - uBox.z) / uBox.y) + 0.5;
+  return vec2(angle * uAxis.z / uBox.x, (vFinger.y - uBox.z) / uBox.y) + 0.5;
+}
+float printFade(vec2 at) {
   float rim = 1.0 - smoothstep(0.82, 1.08, length((at - 0.5) * 2.0));
-  return texture2D(uInk, at).a * rim * smoothstep(0.05, 0.35, vFront);
+  return rim * smoothstep(0.05, 0.35, vFront);
 }`,
       )
       .replace(
         '#include <map_fragment>',
-        '#include <map_fragment>\nfloat ink = printInk();\ndiffuseColor.rgb = mix(diffuseColor.rgb, uLine, ink * uStrength);',
+        `#include <map_fragment>
+vec2 at = printAt();
+float fade = printFade(at);
+float ink = smoothstep(0.2, 0.8, texture2D(uInk, at).a) * fade;
+diffuseColor.rgb = mix(diffuseColor.rgb, uLine, ink * uStrength);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -125,8 +138,15 @@ float printInk() {
   vec3 r1 = cross(sy, normal);
   vec3 r2 = cross(normal, sx);
   float det = dot(sx, r1) * faceDirection;
-  float h = ink * uBump;
-  normal = normalize(abs(det) * normal - sign(det) * (dFdx(h) * r1 + dFdy(h) * r2));
+  // Slope from the texture itself; screen derivatives of the height would look blocky
+  vec2 du = vec2(uTexel.x, 0.0);
+  vec2 dv = vec2(0.0, uTexel.y);
+  vec2 slope = vec2(
+    texture2D(uHeight, at + du).a - texture2D(uHeight, at - du).a,
+    texture2D(uHeight, at + dv).a - texture2D(uHeight, at - dv).a
+  ) / (2.0 * uTexel) * uBump * fade;
+  vec2 along = vec2(dot(slope, dFdx(at)), dot(slope, dFdy(at)));
+  normal = normalize(abs(det) * normal - sign(det) * (along.x * r1 + along.y * r2));
 }`,
       );
   };

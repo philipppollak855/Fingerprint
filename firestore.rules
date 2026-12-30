@@ -1006,8 +1006,7 @@ service cloud.firestore {
 
       allow delete: if isVerified() && isValidId(caseId) && (
         resource == null ||
-        existing().ownerId == request.auth.uid ||
-        ('teamId' in existing() && existing().teamId is string && existing().teamId.size() > 0 && isTeamLeader(existing().teamId))
+        canAccessCaseData(existing())
       );
 
       // -----------------------------------------------------------------------

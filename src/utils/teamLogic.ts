@@ -143,7 +143,7 @@ export function canUserDeleteCase(params: {
     caseTeamId &&
     currentTeamId &&
     caseTeamId === currentTeamId &&
-    currentTeamRole === 'leader'
+    (currentTeamRole === 'leader' || currentTeamRole === 'member')
   ) {
     return true;
   }

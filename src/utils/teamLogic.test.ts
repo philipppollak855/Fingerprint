@@ -72,7 +72,7 @@ test('canUserAccessCase and canUserDeleteCase enforce strict personal isolation 
     false,
   );
 
-  // Team leader can delete any case in their team; regular member can only delete own cases
+  // Every team member can delete any case of their team, but no case of another team
   assert.equal(
     canUserDeleteCase({
       caseOwnerId: 'u2',
@@ -87,6 +87,16 @@ test('canUserAccessCase and canUserDeleteCase enforce strict personal isolation 
     canUserDeleteCase({
       caseOwnerId: 'u2',
       caseTeamId: 'team-A',
+      currentUid: 'member1',
+      currentTeamId: 'team-A',
+      currentTeamRole: 'member',
+    }),
+    true,
+  );
+  assert.equal(
+    canUserDeleteCase({
+      caseOwnerId: 'u2',
+      caseTeamId: 'team-B',
       currentUid: 'member1',
       currentTeamId: 'team-A',
       currentTeamRole: 'member',

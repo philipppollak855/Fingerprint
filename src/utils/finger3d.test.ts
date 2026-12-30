@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildFingerMesh, inkFromRgba, padPlacement } from './finger3d';
+import { buildFingerMesh, inkFromRgba, padPlacement, printBox } from './finger3d';
 
 const mesh = buildFingerMesh(49, 61);
 const point = (k: number) => Array.from(mesh.positions.subarray(k * 3, k * 3 + 3));
@@ -56,5 +56,14 @@ test('the print is centred on the pad and keeps its proportions', () => {
     assert.ok(Math.abs(physical - aspect) < 1e-6);
     assert.ok(Math.abs(box.x + box.width / 2 - 1024) < 1e-6);
     assert.ok(box.y > 0 && box.y + box.height < 2048);
+  }
+});
+
+test('the print on the scanned finger hangs just below the tip and keeps its shape', () => {
+  for (const aspect of [0.5, 0.8, 1.4]) {
+    const box = printBox(0.5, aspect, 1.7);
+    assert.ok(Math.abs(box.width / box.height - aspect) < 1e-9);
+    assert.ok(Math.abs(box.centerY + box.height / 2 - 1.58) < 1e-9);
+    assert.ok(box.width <= 1.25 + 1e-9 && box.height <= 1.6 + 1e-9);
   }
 });

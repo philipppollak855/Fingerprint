@@ -1844,8 +1844,8 @@ export function MobileOfficeWizard({
                   <Suspense fallback={<span className="text-xs text-[#5F5C55]">3D wird geladen…</span>}>
                     <Fingerprint3DViewer
                       imageUrl={
-                        redOverlayMap[activeProcessPhoto.id] ||
                         activeProcessPhoto.exportTransparentPngDataUrl ||
+                        redOverlayMap[activeProcessPhoto.id] ||
                         activeProcessPhoto.finalPreviewDataUrl
                       }
                     />

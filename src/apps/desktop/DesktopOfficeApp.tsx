@@ -65,7 +65,11 @@ import {
   subscribeCloudCases,
   upsertDesktopCaseToCloud,
 } from '../../services/firebaseSyncService';
-import { findLocalCasesNeedingTeamSync } from '../../utils/teamCaseSyncLogic';
+import {
+  findLocalCasesNeedingTeamSync,
+  loadSeenCloudIds,
+  rememberSeenCloudIds,
+} from '../../utils/teamCaseSyncLogic';
 import { useFirebaseAuth } from '../../context/FirebaseAuthContext';
 import { useTeam } from '../../context/TeamContext';
 import { canUserDeleteCase } from '../../utils/teamLogic';
@@ -454,6 +458,9 @@ export function DesktopOfficeApp({
       });
 
       knownCloudIdsRef.current = result.nextKnownCloudIds;
+      if (storageScopeUidRef.current) {
+        rememberSeenCloudIds(storageScopeUidRef.current, result.nextKnownCloudIds);
+      }
       setCloudSnapshotReady(true);
 
       if (result.deletedIdsChanged) {
@@ -591,6 +598,7 @@ export function DesktopOfficeApp({
       currentUid: user.uid,
       activeTeamId,
       knownCloudIds: knownCloudIdsRef.current,
+      seenCloudIds: loadSeenCloudIds(user.uid),
     });
     for (const item of pendingSyncCases) {
       if (!inFlightCloudCaseIdsRef.current.has(item.id)) {
