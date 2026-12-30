@@ -1141,13 +1141,19 @@ function computeErodedFingerContourMask(
     }
   }
 
-  const effectivePad = padArea >= 80 ? padInterior : fingerInterior;
+  const rawPadCy = padArea >= 80 ? padSumY / padArea / height : meanY / height;
+  const trimStrandedAtTopEdge =
+    trimLowerPhalanx &&
+    rawPadCy < 0.26 &&
+    meanY / height > 0.34;
+  const useTrimmedPad = padArea >= 80 && !trimStrandedAtTopEdge;
+  const effectivePad = useTrimmedPad ? padInterior : fingerInterior;
 
   // Build oriented fingertip pad ellipse directly from the upper pad (never slides into middle phalanx)
-  const padCx = padArea >= 80 ? padSumX / padArea / width : meanX / width;
-  const padCy = padArea >= 80 ? padSumY / padArea / height : meanY / height;
-  const padSpanS = padArea >= 80 ? Math.max(12, padSMax - padSMin) : fingerLengthPx;
-  const padSpanT = padArea >= 80 ? Math.max(12, padTMax - padTMin) : fingerWidthPx;
+  const padCx = useTrimmedPad ? padSumX / padArea / width : meanX / width;
+  const padCy = useTrimmedPad ? rawPadCy : meanY / height;
+  const padSpanS = useTrimmedPad ? Math.max(12, padSMax - padSMin) : fingerLengthPx;
+  const padSpanT = useTrimmedPad ? Math.max(12, padTMax - padTMin) : fingerWidthPx;
   const clampedTiltDeg = Math.max(-42, Math.min(42, fingerAxisDeg));
   const padEllipse = normalizeFingertipMask({
     cx: padCx,
@@ -1195,14 +1201,14 @@ function computeErodedFingerContourMask(
     }
     const ramp = Math.max(0, Math.min(1, (blurredEroded[i] - 0.45) / 0.55));
     const smooth = ramp * ramp * (3 - 2 * ramp);
-    const botW = padArea >= 80 ? padBottomWeight[i] : 1;
+    const botW = useTrimmedPad ? padBottomWeight[i] : 1;
     erodedSoftWeight[i] = smooth * botW;
   }
 
   // Clean smooth fingertip pad silhouette for Prüf-Bereiche overlay & metrics (zero background blocks)
   const padFloat = new Float32Array(total);
   for (let i = 0; i < total; i++) {
-    padFloat[i] = effectivePad[i] === 1 ? (padArea >= 80 ? padBottomWeight[i] : 1) : 0;
+    padFloat[i] = effectivePad[i] === 1 ? (useTrimmedPad ? padBottomWeight[i] : 1) : 0;
   }
   const blurredPad = boxBlurFloat(padFloat, width, height, Math.max(2, Math.min(5, Math.round(minDim * 0.006))));
   const silhouetteMask = new Float32Array(total);
