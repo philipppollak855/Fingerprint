@@ -4,6 +4,7 @@ import {
   fitRgbaToCanvas,
   affineMap,
   composeMaps,
+  antialiasRgba,
   fuseFingerprintSeries,
   renderSourceOwnerOverlayRgba,
   type FusionInputFrame,
@@ -597,4 +598,55 @@ test('series of any length: every usable extra shot is fused and unusable ones a
   const statuses = res.members.map((m) => m.status);
   assert.equal(statuses.filter((s) => s === 'aligned' || s === 'anchor').length, 7);
   assert.ok(statuses[7].startsWith('excluded'));
+});
+
+test('an anchor that connects to nothing is replaced by the best connected image', () => {
+  // Straight diagonal ridges of normal spacing: readable, but from no finger in the series
+  const stripes = () => {
+    const out = generateSyntheticFingerRgba();
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const p = (y * W + x) * 4;
+        if (out[p] === 34) continue;
+        const shade = 40 * Math.sin(((x * 0.72 - y * 0.69) / 7.2) * Math.PI * 2);
+        out.set([190 + shade, 140 + shade, 115 + shade], p);
+      }
+    }
+    return out;
+  };
+  const images = [
+    stripes(),
+    generateSyntheticFingerRgba(),
+    generateSyntheticFingerRgba({ shiftX: 2 }),
+    generateSyntheticFingerRgba({ shiftY: -2 }),
+  ];
+  const frames = images.map(
+    (rgba, i): FusionInputFrame => ({
+      photoId: `p-${i}`,
+      rgba,
+      width: W,
+      height: H,
+      seriesRole: i === 0 ? 'base' : 'extra',
+      seriesIndex: i,
+    }),
+  );
+
+  const res = fuseFingerprintSeries(frames, { suppressCreases: false });
+
+  assert.equal(res.members[0].status, 'excluded_alignment');
+  assert.equal(res.members.filter((m) => m.status === 'aligned').length, 2);
+});
+
+test('anti-aliasing softens single-pixel detail and keeps flat areas and alpha', () => {
+  const rgba = new Uint8ClampedArray(5 * 5 * 4).fill(100);
+  for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
+  const centre = (2 * 5 + 2) * 4;
+  rgba[centre] = 200;
+
+  const out = antialiasRgba(rgba, 5, 5);
+
+  assert.equal(out[centre], 170);
+  assert.equal(out[centre + 1], 100);
+  assert.equal(out[centre + 3], 255);
+  assert.equal(rgba[centre], 200);
 });

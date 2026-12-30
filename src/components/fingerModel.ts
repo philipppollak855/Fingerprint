@@ -118,7 +118,7 @@ vec2 printAt() {
 }
 float printFade(vec2 at) {
   float rim = 1.0 - smoothstep(0.82, 1.08, length((at - 0.5) * 2.0));
-  return rim * smoothstep(0.05, 0.35, vFront);
+  return rim * smoothstep(-0.05, 0.2, vFront);
 }`,
       )
       .replace(
@@ -126,7 +126,10 @@ float printFade(vec2 at) {
         `#include <map_fragment>
 vec2 at = printAt();
 float fade = printFade(at);
-float ink = smoothstep(0.2, 0.8, texture2D(uInk, at).a) * fade;
+float coverage = texture2D(uInk, at).a;
+// One screen pixel wide edge, so lines stay sharp at any zoom
+float edge = max(fwidth(coverage), 0.04);
+float ink = smoothstep(0.5 - edge, 0.5 + edge, coverage) * fade;
 diffuseColor.rgb = mix(diffuseColor.rgb, uLine, ink * uStrength);`,
       )
       .replace(

@@ -5,6 +5,7 @@ import {
   inkFromRgba,
   padPlacement,
   printBox,
+  zoomAround,
   type FingerMeshData,
 } from '../utils/finger3d';
 import {
@@ -17,7 +18,10 @@ import {
 type SurfaceMode = 'skin' | 'engraving' | 'flat';
 
 const TEXTURE_WIDTH = 2048;
-const PRINT_SIZE = 2048;
+/** Long edge of the print textures, as far as the graphics card allows */
+const PRINT_SIZE = 4096;
+/** The blurred relief carries no fine detail, so it stays small to save memory */
+const RELIEF_SIZE = 2048;
 const CAMERA_DISTANCE = 9;
 const AXES = [
   { label: 'X', color: '#f87171', vector: [1, 0, 0] },
@@ -156,18 +160,18 @@ function paintTextures(
   return { color: color.canvas, relief: relief.canvas };
 }
 
-/** The print alone, enlarged with smooth edges */
-function enlargePrint(print: Awaited<ReturnType<typeof loadInk>>, blur: number) {
+/** The print alone, enlarged with smooth edges; `blur` is in pixels at 2048 */
+function enlargePrint(print: Awaited<ReturnType<typeof loadInk>>, blur: number, size = RELIEF_SIZE) {
   const bounds = print.bounds ?? { x: 0, y: 0, width: 1, height: 1 };
-  const scale = PRINT_SIZE / Math.max(bounds.width, bounds.height);
+  const scale = size / Math.max(bounds.width, bounds.height);
   // A clear border keeps clamped texture lookups outside the print empty
-  const border = 16;
+  const border = Math.round(size / 128);
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(bounds.width * scale) + 2 * border;
   canvas.height = Math.round(bounds.height * scale) + 2 * border;
   const context = canvas.getContext('2d')!;
   context.imageSmoothingQuality = 'high';
-  context.filter = `blur(${blur}px)`;
+  context.filter = `blur(${(blur * size) / 2048}px)`;
   if (print.bounds) {
     context.drawImage(
       print.canvas,
@@ -203,13 +207,16 @@ function paintScan(
   scan: NonNullable<SceneHandle['scan']>,
   print: Awaited<ReturnType<typeof loadInk>>,
   mode: SurfaceMode,
+  maxTextureSize: number,
 ) {
-  const sharp = enlargePrint(print, 1.5);
+  // The border comes on top of the print's long edge
+  const size = Math.min(PRINT_SIZE, maxTextureSize) - 64;
+  const sharp = enlargePrint(print, 1.5, size);
   const { radius, tipY } = scan.pad;
   const { width, height, centerY } = printBox(radius, sharp.width / sharp.height, tipY);
   const texture = (canvas: HTMLCanvasElement) => {
     const result = new THREE.CanvasTexture(canvas);
-    result.anisotropy = 16;
+    result.anisotropy = scan.maxAnisotropy;
     result.minFilter = THREE.LinearMipmapLinearFilter;
     return result;
   };
@@ -223,7 +230,8 @@ function paintScan(
   const skin = mode === 'skin';
   scan.uniforms.uInk.value = ink;
   scan.uniforms.uHeight.value = relief;
-  scan.uniforms.uTexel.value.set(2 / sharp.width, 2 / sharp.height);
+  const texel = (2 * size) / 2048;
+  scan.uniforms.uTexel.value.set(texel / sharp.width, texel / sharp.height);
   scan.uniforms.uBox.value.set(width, height, centerY, 0);
   scan.uniforms.uLine.value.set(skin ? '#5a2f26' : '#0c0c0c');
   scan.uniforms.uStrength.value = skin ? 0.65 : 1;
@@ -305,7 +313,12 @@ interface SceneHandle {
   camera: THREE.PerspectiveCamera;
   meshData: FingerMeshData;
   /** Set once the scanned finger replaced the generated one */
-  scan: (FingerModel & { uniforms: PrintUniforms }) | null;
+  scan: (FingerModel & { uniforms: PrintUniforms; maxAnisotropy: number }) | null;
+  maxTextureSize: number;
+  /** Changes the camera distance while the surface under the screen point stays put */
+  zoomAt: (factor: number, clientX?: number, clientY?: number) => void;
+  /** Moves the view by screen pixels */
+  pan: (dx: number, dy: number) => void;
   render: () => void;
 }
 
@@ -403,18 +416,64 @@ export default function Fingerprint3DViewer({
     const observer = new ResizeObserver(resize);
     observer.observe(host);
 
+    const raycaster = new THREE.Raycaster();
+    const clampPan = () => {
+      camera.position.x = THREE.MathUtils.clamp(camera.position.x, -3, 3);
+      camera.position.y = THREE.MathUtils.clamp(camera.position.y, -3.5, 3.5);
+    };
+    /** World units per screen pixel at the given distance */
+    const pixelSize = (distance: number) =>
+      (2 * distance * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) /
+      camera.zoom /
+      (host.clientHeight || 1);
+    const zoomAt: SceneHandle['zoomAt'] = (factor, clientX, clientY) => {
+      const z = camera.position.z;
+      const next = THREE.MathUtils.clamp(z * factor, 1.8, 18);
+      if (clientX !== undefined && clientY !== undefined) {
+        const rect = host.getBoundingClientRect();
+        const dx = clientX - rect.left - rect.width / 2;
+        const dy = clientY - rect.top - rect.height / 2;
+        camera.updateMatrixWorld();
+        raycaster.setFromCamera(
+          new THREE.Vector2((2 * dx) / rect.width, (-2 * dy) / rect.height),
+          camera,
+        );
+        const depth = raycaster.intersectObject(finger)[0]?.point.z ?? 0;
+        const x = camera.position.x + dx * pixelSize(z - depth);
+        const y = camera.position.y - dy * pixelSize(z - depth);
+        const ratio = (next - depth) / (z - depth);
+        camera.position.x = zoomAround(camera.position.x, x, ratio);
+        camera.position.y = zoomAround(camera.position.y, y, ratio);
+        clampPan();
+      }
+      camera.position.z = next;
+      render();
+    };
+    const pan: SceneHandle['pan'] = (dx, dy) => {
+      const scale = pixelSize(camera.position.z);
+      camera.position.x -= dx * scale;
+      camera.position.y += dy * scale;
+      clampPan();
+      render();
+    };
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      camera.position.z = THREE.MathUtils.clamp(
-        camera.position.z * Math.exp(event.deltaY * 0.001),
-        3.2,
-        18,
-      );
-      render();
+      zoomAt(Math.exp(event.deltaY * 0.001), event.clientX, event.clientY);
     };
     host.addEventListener('wheel', onWheel, { passive: false });
 
-    const handle: SceneHandle = { model, gimbal, material, camera, meshData, scan: null, render };
+    const handle: SceneHandle = {
+      model,
+      gimbal,
+      material,
+      camera,
+      meshData,
+      scan: null,
+      maxTextureSize: renderer.capabilities.maxTextureSize,
+      zoomAt,
+      pan,
+      render,
+    };
     sceneRef.current = handle;
     resize();
 
@@ -428,7 +487,11 @@ export default function Fingerprint3DViewer({
         finger.material = print.material;
         finger.visible = true;
         handle.material = print.material;
-        handle.scan = { ...scan, uniforms: print.uniforms };
+        handle.scan = {
+          ...scan,
+          uniforms: print.uniforms,
+          maxAnisotropy: renderer.capabilities.getMaxAnisotropy(),
+        };
         setModelState('scan');
       })
       .catch((reason) => {
@@ -480,7 +543,7 @@ export default function Fingerprint3DViewer({
         if (!print.bounds) setError('Im Ergebnisbild wurden keine Linien gefunden.');
         const { scan } = handle;
         if (scan) {
-          paintScan(handle.material, scan, print, mode);
+          paintScan(handle.material, scan, print, mode, handle.maxTextureSize);
           handle.render();
           return;
         }
@@ -524,18 +587,11 @@ export default function Fingerprint3DViewer({
     );
   }, []);
 
-  const zoom = (factor: number) => {
-    const handle = sceneRef.current;
-    if (!handle) return;
-    handle.camera.position.z = THREE.MathUtils.clamp(handle.camera.position.z * factor, 3.2, 18);
-    handle.render();
-  };
-
   const reset = () => {
     setRotation(homeRotation());
     const handle = sceneRef.current;
     if (!handle) return;
-    handle.camera.position.z = CAMERA_DISTANCE;
+    handle.camera.position.set(0, 0, CAMERA_DISTANCE);
     handle.render();
   };
 
@@ -549,13 +605,17 @@ export default function Fingerprint3DViewer({
     if (other) {
       const before = Math.hypot(previous.x - other.x, previous.y - other.y);
       const after = Math.hypot(next.x - other.x, next.y - other.y);
-      if (before > 0 && after > 0) zoom(before / after);
+      const midX = (next.x + other.x) / 2;
+      const midY = (next.y + other.y) / 2;
+      sceneRef.current?.pan((next.x - previous.x) / 2, (next.y - previous.y) / 2);
+      if (before > 0 && after > 0) sceneRef.current?.zoomAt(before / after, midX, midY);
       const twist =
         Math.atan2(previous.y - other.y, previous.x - other.x) -
         Math.atan2(next.y - other.y, next.x - other.x);
       rotate(0, 0, Math.atan2(Math.sin(twist), Math.cos(twist)));
-    } else if (event.shiftKey || event.buttons === 2) {
-      rotate(0, 0, -(next.x - previous.x) * 0.01);
+    } else if (event.shiftKey || event.buttons & 6) {
+      // Right or middle button, or Shift
+      sceneRef.current?.pan(next.x - previous.x, next.y - previous.y);
     } else {
       rotate((next.y - previous.y) * 0.01, (next.x - previous.x) * 0.01, 0);
     }
@@ -583,7 +643,8 @@ export default function Fingerprint3DViewer({
         ref={hostRef}
         data-testid="finger-3d-viewport"
         role="application"
-        aria-label="3D-Finger: ziehen zum Drehen, Pfeiltasten ebenfalls"
+        aria-label="3D-Finger: ziehen oder Pfeiltasten zum Drehen, rechte Maustaste oder zwei Finger zum Verschieben, Mausrad zum Zoomen"
+        title="Ziehen: drehen · Rechtsklick/Umschalt + Ziehen: verschieben · Mausrad: zoomen"
         tabIndex={0}
         className="absolute inset-0 cursor-grab touch-none active:cursor-grabbing"
         onPointerDown={(event) => {

@@ -136,6 +136,41 @@ export interface FuseSeriesOptions {
   aligner?: FrameAligner;
 }
 
+/** How one fusion attempt is run; used to compare anchor images */
+interface AnchorAttempt {
+  anchorIdx?: number;
+  /** Elastic match only, without the slow wide search and chaining */
+  quick?: boolean;
+  extracted: Map<number, PreGaborRidgeComponents>;
+}
+
+/**
+ * Takes the aliasing out of a downscaled photo. Browsers shrink photos without a proper
+ * pre-filter, which was enough to make neighbouring angles of one finger stop matching.
+ */
+export function antialiasRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  strength = 0.3,
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(rgba);
+  const row = width * 4;
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      for (let c = 0; c < 3; c++) {
+        const i = y * row + x * 4 + c;
+        const neighbours = (rgba[i - 4] + rgba[i + 4] + rgba[i - row] + rgba[i + row]) / 4;
+        out[i] = rgba[i] * (1 - strength) + neighbours * strength;
+      }
+    }
+  }
+  return out;
+}
+
+/** Other anchor images that get tried when the preferred one connects too few frames */
+const MAX_ALTERNATIVE_ANCHORS = 4;
+
 export const ALIGNMENT_MIN_NCC = 0.22;
 export const ALIGNMENT_MIN_OVERLAP = 0.40;
 /** Below this NCC the narrow search may have locked onto a wrong offset, so further searches run */
@@ -1433,6 +1468,67 @@ export function fuseFingerprintSeries(
   frames: FusionInputFrame[],
   options: FuseSeriesOptions = {},
 ): FusedSeriesResult {
+  const extracted = new Map<number, PreGaborRidgeComponents>();
+  const first = fuseAroundAnchor(frames, options, { extracted });
+  const others = frames.flatMap((f, idx) =>
+    f.excludedByUser || f.seriesRole === 'torch_rot90' || f.photoId === first.anchorPhotoId
+      ? []
+      : [idx],
+  );
+  const extraFrames = frames.filter((f) => !f.excludedByUser).length - 1;
+  // Counted by status: a readability fallback reports no additions although views connected
+  const connections = (r: FusedSeriesResult) =>
+    r.members.filter((m) => m.status === 'aligned').length;
+  if (extraFrames < 2 || connections(first) * 2 >= extraFrames || options.aligner) {
+    return first;
+  }
+
+  const readable = (idx: number) => extracted.get(idx)!.singleField.diagnostics.readablePercent;
+  // A caller's mask belongs to the preferred anchor only
+  const alternative: FuseSeriesOptions = { ...options, explicitMask: null, onProgress: undefined };
+  let best: { idx: number; connected: number } | null = null;
+  // An image far less readable than the preferred one makes no useful anchor
+  const candidates = others
+    .filter((idx) => readable(idx) >= first.bestSingleReadablePercent * 0.5)
+    .sort((a, b) => readable(b) - readable(a))
+    .slice(0, MAX_ALTERNATIVE_ANCHORS);
+  for (const [n, idx] of candidates.entries()) {
+    options.onProgress?.({
+      phase: 'align',
+      currentFrame: n,
+      totalFrames: candidates.length,
+      label: `Besseres Ankerbild wird gesucht (${n + 1} von ${candidates.length})…`,
+    });
+    const attempt = fuseAroundAnchor(frames, alternative, { anchorIdx: idx, quick: true, extracted });
+    // Candidates come best first, so a tie keeps the more readable image
+    if (connections(attempt) > (best?.connected ?? connections(first))) {
+      best = { idx, connected: connections(attempt) };
+    }
+  }
+  if (!best) return first;
+  const second = fuseAroundAnchor(frames, { ...options, explicitMask: null }, {
+    anchorIdx: best.idx,
+    extracted,
+  });
+  const lostFusion = second.fusionFallbackUsed && !first.fusionFallbackUsed;
+  return !lostFusion && connections(second) > connections(first) ? second : first;
+}
+
+const UNALIGNED: FrameAlignmentTransform = {
+  angleDeg: 0,
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  ncc: 0,
+  overlapRatio: 1,
+  polarityInverted: false,
+};
+
+function fuseAroundAnchor(
+  frames: FusionInputFrame[],
+  options: FuseSeriesOptions,
+  attempt: AnchorAttempt,
+): FusedSeriesResult {
   if (frames.length === 0) {
     throw new Error('Mindestens ein Bild ist für die Fusion erforderlich.');
   }
@@ -1472,10 +1568,13 @@ export function fuseFingerprintSeries(
     });
   const report = (phase: FusionProgress['phase'], currentFrame: number, label: string) =>
     options.onProgress?.({ phase, currentFrame, totalFrames: activeIndices.length, label });
-  const extractedByIndex = new Map<number, PreGaborRidgeComponents>();
+  // Unmasked extractions, shared between attempts
+  const extractedByIndex = new Map(attempt.extracted);
   for (const idx of activeIndices) {
+    if (extractedByIndex.has(idx)) continue;
     report('prepare', 0, `Bild ${extractedByIndex.size + 1} von ${activeIndices.length} wird gelesen…`);
     extractedByIndex.set(idx, extract(frames[idx], workingSize(frames[idx])));
+    attempt.extracted.set(idx, extractedByIndex.get(idx)!);
   }
 
   // Step 3: Select geometric anchor & identify best single frame.
@@ -1500,6 +1599,8 @@ export function fuseFingerprintSeries(
       anchorIdx = idx;
     }
   }
+
+  anchorIdx = attempt.anchorIdx ?? anchorIdx;
 
   // The caller's mask describes the anchor image only; other frames keep their own segmentation
   const { width: workW, height: workH } = workingSize(frames[anchorIdx]);
@@ -1845,7 +1946,9 @@ export function fuseFingerprintSeries(
       movingMeta,
       options.aligner
         ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
-        : alignMovingFrameGlobal(alignParams),
+        : attempt.quick
+          ? UNALIGNED
+          : alignMovingFrameGlobal(alignParams),
     );
     const isWeak = () =>
       result.finalNcc < ALIGNMENT_CONFIDENT_NCC || result.overlapRatio < ALIGNMENT_MIN_OVERLAP;
@@ -1865,7 +1968,7 @@ export function fuseFingerprintSeries(
       // Background in the mask can put the centres far off while the finger barely moved
       if (!elastic?.warp.accepted) tryElastic(ZERO_PRIOR);
       // The wide search is slow, so it only runs when the elastic match found nothing
-      if (!elastic?.warp.accepted) {
+      if (!elastic?.warp.accepted && !attempt.quick) {
         const wide = registerFrame(
           movingComp,
           movingMeta,
@@ -1933,7 +2036,7 @@ export function fuseFingerprintSeries(
   }
 
   // A frame sharing too little area with the anchor may still match an already registered frame
-  for (const idx of options.aligner ? [] : activeIndices) {
+  for (const idx of options.aligner || attempt.quick ? [] : activeIndices) {
     const memberReport = memberReports[idx];
     if (idx === anchorIdx || memberReport.status !== 'excluded_alignment') continue;
     const position = activeIndices.indexOf(idx) + 1;

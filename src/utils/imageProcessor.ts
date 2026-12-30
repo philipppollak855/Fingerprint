@@ -30,6 +30,7 @@ import {
 } from './fingerprintExtractor';
 import { renderRealisticInkPrintCanvas } from './inkPrintRenderer';
 import {
+  antialiasRgba,
   renderSourceOwnerOverlayRgba,
   type FusedSeriesResult,
   type FusionInputFrame,
@@ -228,8 +229,9 @@ async function decodePhotoToWorkingRgba(
   ctx.fillStyle = '#FFFFFF';
   ctx.fillRect(0, 0, width, height);
   ctx.drawImage(img, 0, 0, width, height);
+  const pixels = ctx.getImageData(0, 0, width, height).data;
   return {
-    rgba: ctx.getImageData(0, 0, width, height).data,
+    rgba: scale < 1 ? antialiasRgba(pixels, width, height) : pixels,
     width,
     height,
   };
