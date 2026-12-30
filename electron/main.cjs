@@ -624,6 +624,8 @@ function createMainWindow(port) {
     },
   });
 
+  mainWindow.webContents.session.clearCache().catch(() => {});
+
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
   });
