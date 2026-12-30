@@ -311,7 +311,7 @@ export function CaptureReviewView({
                       }`}
                     >
                       <img
-                        src={item.originalDataUrl}
+                        src={item.contrastPreviewDataUrl}
                         alt={getSeriesRoleLabel(item.seriesRole, item.seriesIndex)}
                         className="h-9 w-8 rounded-lg object-cover bg-[#181715]"
                       />

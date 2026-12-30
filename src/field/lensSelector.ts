@@ -67,10 +67,16 @@ export function pickRearCameraLenses(devices: MediaDeviceLike[]): RearLensOption
 export function selectInitialRearLens(
   lenses: RearLensOption[],
   savedDeviceId?: string | null,
+  savedRawLabel?: string | null,
 ): RearLensOption | null {
   if (lenses.length === 0) return null;
   if (savedDeviceId) {
     const saved = lenses.find((l) => l.deviceId === savedDeviceId);
+    if (saved) return saved;
+  }
+  // Android WebView can hand out new device ids after a restart; the label stays stable
+  if (savedRawLabel) {
+    const saved = lenses.find((l) => l.rawLabel === savedRawLabel);
     if (saved) return saved;
   }
   const mainLens = lenses.find((l) => !l.isMacroHint);

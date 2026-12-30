@@ -14,6 +14,7 @@ import {
   type CaptureQualityLevel,
 } from './qualityAnalyzer';
 import type { TriggerSensitivity } from './types';
+import { releaseCanvas } from '../utils/releaseCanvas';
 
 // Reusable scratch buffers for zero-GC-lag live Linien-Modus rendering
 let liveLineBufW = 0;
@@ -298,8 +299,13 @@ export function createContrastPreviewDataUrl(
         }
       }
 
+      const previewDataUrl = outCanvas.toDataURL('image/jpeg', 0.88);
+      [srcCanvas, evalCanvas, diagCanvas, confCanvas, outCanvas].forEach(releaseCanvas);
+      img.onload = img.onerror = null;
+      img.src = '';
+
       resolve({
-        previewDataUrl: outCanvas.toDataURL('image/jpeg', 0.88),
+        previewDataUrl,
         confidenceOverlayDataUrl,
         width: origW,
         height: origH,
