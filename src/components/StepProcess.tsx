@@ -180,7 +180,7 @@ export function StepProcess({
     activePhoto?.templateId ?? getPhotoSelectedTemplates(activePhoto)[0] ?? 'classic-white',
   );
   const [viewerMode, setViewerMode] = useState<ViewerMode>('split');
-  const [fineTuneOpen, setFineTuneOpen] = useState(true);
+  const [fineTuneOpen, setFineTuneOpen] = useState(false);
   const [cardTextOpen, setCardTextOpen] = useState(true);
   const [isAiRunning, setIsAiRunning] = useState(false);
   const [isInkAiRunning, setIsInkAiRunning] = useState(false);
