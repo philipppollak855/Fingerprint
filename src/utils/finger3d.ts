@@ -84,11 +84,19 @@ export function buildFingerMesh(columns = 193, rows = 221): FingerMeshData {
   return { positions, uvs, indices, columns, rows, length, padCenter };
 }
 
-/** Print on the scanned finger: hangs just below the tip, keeping its aspect ratio */
+/**
+ * New view centre so that `point` stays under the cursor while the camera distance to it
+ * changes by the factor `ratio`
+ */
+export function zoomAround(center: number, point: number, ratio: number) {
+  return point - (point - center) * ratio;
+}
+
+/** Print on the scanned finger: reaches over the tip, keeping its aspect ratio */
 export function printBox(radius: number, aspect: number, tipY: number) {
   const width = Math.min(2.5 * radius, 3.2 * radius * aspect);
   const height = width / aspect;
-  return { width, height, centerY: tipY - 0.12 - height / 2 };
+  return { width, height, centerY: tipY + 0.06 - height / 2 };
 }
 
 export interface InkMap {

@@ -45,6 +45,13 @@ export const ELASTIC_MIN_NCC = 0.22;
  * A tilted finger deforms smoothly; a different finger only matches by bending around each detail.
  */
 export const ELASTIC_MAX_WARP_RESIDUAL = 0.43;
+/**
+ * A large, very consistent match may cover less: the anchor's usable area also holds skin
+ * that another angle cannot show, and small differences in decoding shift the coverage.
+ */
+export const ELASTIC_STRONG_PATCHES = 60;
+export const ELASTIC_STRONG_MAX_RESIDUAL = 0.33;
+export const ELASTIC_STRONG_MIN_COVERAGE = 0.15;
 
 const PATCH_MIN_NCC = 0.35;
 const SEED_ROTATIONS_DEG = [-20, -15, -10, -5, 0, 5, 10, 15, 20];
@@ -457,6 +464,8 @@ export function elasticRegister(params: {
   const energy = (saa - (sa * sa) / n) * (sbb - (sb * sb) / n);
   const ncc = n > 0 && energy > 1e-9 ? (sab - (sa * sb) / n) / Math.sqrt(energy) : 0;
   const coverage = Math.min(1, matched.length / usableCells);
+  const strong =
+    matched.length >= ELASTIC_STRONG_PATCHES && smoothness <= ELASTIC_STRONG_MAX_RESIDUAL;
   return {
     mapX,
     mapY,
@@ -465,7 +474,7 @@ export function elasticRegister(params: {
     matchedPatches: matched.length,
     ncc,
     accepted:
-      coverage >= ELASTIC_MIN_COVERAGE &&
+      coverage >= (strong ? ELASTIC_STRONG_MIN_COVERAGE : ELASTIC_MIN_COVERAGE) &&
       matched.length >= ELASTIC_MIN_PATCHES &&
       smoothness <= ELASTIC_MAX_WARP_RESIDUAL &&
       ncc >= ELASTIC_MIN_NCC,
