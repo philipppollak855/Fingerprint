@@ -158,6 +158,15 @@ export interface FusedSourceContribution {
   status: FusionMemberStatus;
 }
 
+export type PointPair = [[number, number], [number, number]];
+
+/** The same two spots on the anchor and on the moving shot, normalized to each photo (0..1) */
+export interface ManualAlignment {
+  anchorPhotoId: string;
+  anchorPoints: PointPair;
+  movingPoints: PointPair;
+}
+
 export interface FingerprintPhoto {
   id: string;
   label: string; // e.g. "Daumen rechts", "Zeigefinger rechts"
@@ -179,6 +188,8 @@ export interface FingerprintPhoto {
   excludedFromFusion?: boolean;
   /** Fuse this series shot even when automatic alignment rejects it */
   forcedIntoFusion?: boolean;
+  /** Office-local: two points marked by staff that place this series shot on the anchor */
+  manualAlignment?: ManualAlignment;
   /** Optional normalized fingertip ellipse detected by AI Vision or auto-segmentation */
   fingertipMask?: FingertipMaskRect;
   /** Optional calm German analysis hint from automatic extraction */

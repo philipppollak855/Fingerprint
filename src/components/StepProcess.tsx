@@ -23,6 +23,7 @@ import type {
   CaseItem,
   FineTuneSettings,
   FingerprintPhoto,
+  ManualAlignment,
   FingertipMaskRect,
   MemorialCardText,
   RidgeChannelMode,
@@ -75,6 +76,7 @@ import {
 } from '../services/geminiService';
 import { CompareSlider, type SourceMapLegendItem } from './CompareSlider';
 import FusionProgressBar from './FusionProgressBar';
+import TwoPointAlignModal from './TwoPointAlignModal';
 
 interface StepProcessProps {
   caseItem: CaseItem;
@@ -195,6 +197,7 @@ export function StepProcess({
   const [seriesViewSource, setSeriesViewSource] = useState<'fused' | 'single_best'>('fused');
   const [showConfidenceMap, setShowConfidenceMap] = useState(false);
   const [showSourceMap, setShowSourceMap] = useState(false);
+  const [pointAlignId, setPointAlignId] = useState<string | null>(null);
   const [showPostMaskOverlay, setShowPostMaskOverlay] = useState(false);
   const [pendingHighRiskInk, setPendingHighRiskInk] = useState<{
     photo: FingerprintPhoto;
@@ -1078,6 +1081,42 @@ export function StepProcess({
         undefined,
         { membersOverride: nextMembers, viewSourceOverride: seriesViewSource },
       );
+    } finally {
+      setIsLocalRunning(false);
+    }
+  }
+
+  async function handleManualAlignment(memberId: string, alignment: ManualAlignment) {
+    setPointAlignId(null);
+    // Points against another anchor image would contradict the new ones
+    const nextMembers = activeSeriesMembers.map((m) => {
+      if (m.id === memberId) return { ...m, manualAlignment: alignment, excludedFromFusion: false };
+      if (m.manualAlignment && m.manualAlignment.anchorPhotoId !== alignment.anchorPhotoId) {
+        return { ...m, manualAlignment: undefined };
+      }
+      return m;
+    });
+    nextMembers.forEach((next, i) => {
+      if (next === activeSeriesMembers[i]) return;
+      const { manualAlignment, excludedFromFusion } = next;
+      onUpdatePhoto(next.id, (cur) => ({ ...cur, manualAlignment, excludedFromFusion }));
+    });
+    setIsLocalRunning(true);
+    try {
+      await applyCanvasRendering(
+        activePhoto,
+        selectedTemplate,
+        selectedTemplates,
+        activePhoto.fineTune,
+        activePhoto.processedMode || 'local',
+        activePhoto.fingertipMask,
+        undefined,
+        undefined,
+        undefined,
+        { membersOverride: nextMembers, viewSourceOverride: seriesViewSource },
+      );
+    } catch {
+      setErrorBanner('Die Fusion mit den gesetzten Punkten ist fehlgeschlagen.');
     } finally {
       setIsLocalRunning(false);
     }
@@ -2328,8 +2367,8 @@ export function StepProcess({
                               : 'Manuell aus';
 
                       return (
+                        <span key={member.photoId} className="inline-flex items-center gap-1">
                         <button
-                          key={member.photoId}
                           type="button"
                           data-testid={`series-angle-chip-${member.photoId}`}
                           aria-pressed={!isExcludedByUser}
@@ -2357,9 +2396,42 @@ export function StepProcess({
                           <span>{getSeriesRoleLabel(member.seriesRole, member.seriesIndex)}</span>
                           <span className="text-[10px] text-[#6E6A61]">{statusLabel}</span>
                         </button>
+                          {isExcludedAuto && (
+                            <button
+                              type="button"
+                              data-testid={`series-two-point-${member.photoId}`}
+                              onClick={() => setPointAlignId(member.photoId)}
+                              className="rounded-lg border border-[#4A6B5D] bg-white px-2 py-1 text-[11px] font-semibold text-[#1E3A2E] hover:bg-[#F0F5F2]"
+                            >
+                              2 Punkte setzen
+                            </button>
+                          )}
+                        </span>
                       );
                     })}
                   </div>
+                  {(() => {
+                    const anchor = activeSeriesMembers.find(
+                      (m) => m.id === activeFusionBundle.fused.anchorPhotoId,
+                    );
+                    const moving = activeSeriesMembers.find((m) => m.id === pointAlignId);
+                    if (!anchor || !moving) return null;
+                    return (
+                      <TwoPointAlignModal
+                        key={moving.id}
+                        anchorSrc={anchor.originalDataUrl}
+                        movingSrc={moving.originalDataUrl}
+                        onCancel={() => setPointAlignId(null)}
+                        onConfirm={(anchorPoints, movingPoints) =>
+                          void handleManualAlignment(moving.id, {
+                            anchorPhotoId: anchor.id,
+                            anchorPoints,
+                            movingPoints,
+                          })
+                        }
+                      />
+                    );
+                  })()}
                 </div>
               )}
               <CompareSlider

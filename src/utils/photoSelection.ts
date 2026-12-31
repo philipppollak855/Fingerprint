@@ -70,6 +70,7 @@ export function mergeCloudCasePhotosPreservingLocal({
         keepLocalEdits || typeof localP.forcedIntoFusion === 'boolean'
           ? localP.forcedIntoFusion
           : cloudP.forcedIntoFusion,
+      manualAlignment: localP.manualAlignment ?? cloudP.manualAlignment,
       selectedForProcessing: keepLocalEdits
         ? localP.selectedForProcessing
         : cloudP.selectedForProcessing,

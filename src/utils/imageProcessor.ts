@@ -204,7 +204,7 @@ function makeSeriesCacheKey(
   const pKey = photos
     .map(
       (p) =>
-        `${p.id}:${p.excludedFromFusion ? 'x' : p.forcedIntoFusion ? 'f' : '1'}:${p.seriesRole ?? ''}:${p.angleDeltaDeg ?? ''}:${p.originalDataUrl.length}:${p.originalDataUrl.slice(-20)}`,
+        `${p.id}:${p.excludedFromFusion ? 'x' : p.forcedIntoFusion ? 'f' : '1'}:${p.manualAlignment ? JSON.stringify(p.manualAlignment) : ''}:${p.seriesRole ?? ''}:${p.angleDeltaDeg ?? ''}:${p.originalDataUrl.length}:${p.originalDataUrl.slice(-20)}`,
     )
     .join(',');
   return `${pKey}|${mKey}|${channelMode}|${suppressCreases ? 'c1' : 'c0'}|${inkpadMode ? 'ink1' : 'ink0'}|${maxWorkingDim}`;
@@ -296,6 +296,9 @@ export async function fuseSeriesPhotoDataUrls(params: {
       suppressCreases,
       inkpadMode,
       maxWorkingDim,
+      manualAnchors: Object.fromEntries(
+        photos.flatMap((p) => (p.manualAlignment ? [[p.id, p.manualAlignment]] : [])),
+      ),
     });
 
     const sourceOwnerOverlayDataUrl = renderRgbaCanvasDataUrl(

@@ -4,6 +4,7 @@ import {
   fitRgbaToCanvas,
   affineMap,
   composeMaps,
+  twoPointPrior,
   antialiasRgba,
   fuseFingerprintSeries,
   renderSourceOwnerOverlayRgba,
@@ -693,4 +694,58 @@ test('anti-aliasing softens single-pixel detail and keeps flat areas and alpha',
   assert.equal(out[centre + 1], 100);
   assert.equal(out[centre + 3], 255);
   assert.equal(rgba[centre], 200);
+});
+
+test('chained maps continue the first map affinely where it is undefined', () => {
+  const size = 20;
+  const shift = (tx: number, ty: number) => affineMap({ a: 1, b: 0, c: 0, d: 1, tx, ty }, size, size);
+  const first = shift(5, 1);
+  first.mapX[4 * size + 9] += 0.5; // local warp detail that must survive
+  for (let y = 0; y < size; y++) {
+    for (let x = 12; x < size; x++) first.mapX[y * size + x] = first.mapY[y * size + x] = -1;
+  }
+  const chained = composeMaps(first, shift(0, 2), size, size);
+  assert.equal(chained.mapX[4 * size + 9], 14.5);
+  assert.ok(Math.abs(chained.mapX[4 * size + 13] - 18) < 0.2);
+  assert.ok(Math.abs(chained.mapY[4 * size + 13] - 7) < 0.2);
+});
+
+test('two marked point pairs give the similarity transform between the photos', () => {
+  const truth = { a: 1.1, b: -0.4, c: 0.4, d: 1.1, tx: 12, ty: -7 };
+  const size = { width: 400, height: 500 };
+  const anchorPoints: [[number, number], [number, number]] = [[0.3, 0.4], [0.7, 0.6]];
+  const movingPoints = anchorPoints.map(([x, y]) => [
+    (truth.a * x * 400 + truth.b * y * 500 + truth.tx) / 400,
+    (truth.c * x * 400 + truth.d * y * 500 + truth.ty) / 500,
+  ]) as typeof anchorPoints;
+  const prior = twoPointPrior({ anchorPoints, movingPoints }, size, size, 400, 500)!;
+  for (const key of ['a', 'b', 'c', 'd', 'tx', 'ty'] as const) {
+    assert.ok(Math.abs(prior[key] - truth[key]) < 1e-9, key);
+  }
+  // A moving photo of another shape is letterboxed, and so are its points
+  const centre: typeof anchorPoints = [[0.25, 0.5], [0.75, 0.5]];
+  const boxed = twoPointPrior(
+    { anchorPoints: centre, movingPoints: centre },
+    size,
+    { width: 200, height: 500 },
+    400,
+    500,
+  )!;
+  assert.deepEqual([boxed.a, boxed.c, boxed.tx, boxed.ty], [0.5, 0, 100, 125]);
+  const tooClose: typeof anchorPoints = [[0.5, 0.5], [0.5, 0.5]];
+  assert.equal(twoPointPrior({ anchorPoints: tooClose, movingPoints: centre }, size, size, 400, 500), null);
+});
+
+test('marked points pin the anchor and place the frame without a search', () => {
+  const [base, second] = threeFrames({});
+  const spots: [[number, number], [number, number]] = [[0.4, 0.4], [0.6, 0.6]];
+  const result = fuseFingerprintSeries([base, { ...second, rgba: base.rgba }], {
+    suppressCreases: false,
+    manualAnchors: {
+      [second.photoId]: { anchorPhotoId: base.photoId, anchorPoints: spots, movingPoints: spots },
+    },
+  });
+  assert.equal(result.anchorPhotoId, base.photoId);
+  assert.equal(result.members[1].status, 'aligned');
+  assert.equal(result.members[1].estimatedScale, 1);
 });

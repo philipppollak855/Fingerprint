@@ -31,6 +31,7 @@ import {
   type CanvasRect,
   type PixelMap,
 } from './mosaicCanvas';
+import type { ManualAlignment, PointPair } from '../types';
 
 /**
  * Deterministic Multi-View Ridge-Field Fusion (AbdruckAtelier)
@@ -150,6 +151,8 @@ export interface FuseSeriesOptions {
   maxWorkingDim?: number;
   /** Optional custom aligner hook for future OpenCV.js / ONNX keypoint backends */
   aligner?: FrameAligner;
+  /** Point pairs marked by the user, keyed by the moving photo; they pin the anchor image */
+  manualAnchors?: Record<string, ManualAlignment>;
 }
 
 /** How one fusion attempt is run; used to compare anchor images */
@@ -196,9 +199,46 @@ export const LOCAL_PATCH_MIN_NCC = 0.25;
 export const LOCAL_PATCH_MAX_SHIFT_PX = 6;
 /** A forced frame still needs at least this much evidence that its transform is real */
 const FORCE_MIN_NCC = 0.15;
+/** Marked points closer than this (working pixels) give no reliable rotation or scale */
+const MIN_POINT_DISTANCE = 12;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** Where fitRgbaToCanvas puts the source */
+function fitPlacement(srcW: number, srcH: number, dstW: number, dstH: number) {
+  const scale = Math.min(dstW / srcW, dstH / srcH);
+  const w = Math.max(1, Math.min(dstW, Math.round(srcW * scale)));
+  const h = Math.max(1, Math.min(dstH, Math.round(srcH * scale)));
+  return { w, h, offX: Math.floor((dstW - w) / 2), offY: Math.floor((dstH - h) / 2) };
+}
+
+/**
+ * Similarity transform (anchor -> moving, in working pixels) through two marked point pairs;
+ * null when the two points of a pair are too close to define a direction
+ */
+export function twoPointPrior(
+  { anchorPoints, movingPoints }: Pick<ManualAlignment, 'anchorPoints' | 'movingPoints'>,
+  anchor: { width: number; height: number },
+  moving: { width: number; height: number },
+  width: number,
+  height: number,
+): AffinePrior | null {
+  const toCanvas = (points: PointPair, source: { width: number; height: number }) => {
+    const { w, h, offX, offY } = fitPlacement(source.width, source.height, width, height);
+    return points.map(([x, y]) => [offX + x * w, offY + y * h]);
+  };
+  const [a1, a2] = toCanvas(anchorPoints, anchor);
+  const [m1, m2] = toCanvas(movingPoints, moving);
+  const ux = a2[0] - a1[0];
+  const uy = a2[1] - a1[1];
+  const vx = m2[0] - m1[0];
+  const vy = m2[1] - m1[1];
+  if (Math.hypot(ux, uy) < MIN_POINT_DISTANCE || Math.hypot(vx, vy) < MIN_POINT_DISTANCE) return null;
+  const a = (ux * vx + uy * vy) / (ux * ux + uy * uy);
+  const c = (ux * vy - uy * vx) / (ux * ux + uy * uy);
+  return { a, b: -c, c, d: a, tx: m1[0] - a * a1[0] + c * a1[1], ty: m1[1] - c * a1[0] - a * a1[1] };
 }
 
 /**
@@ -212,9 +252,7 @@ export function fitRgbaToCanvas(
   dstW: number,
   dstH: number,
 ): Uint8ClampedArray {
-  const scale = Math.min(dstW / srcW, dstH / srcH);
-  const w = Math.max(1, Math.min(dstW, Math.round(srcW * scale)));
-  const h = Math.max(1, Math.min(dstH, Math.round(srcH * scale)));
+  const { w, h, offX, offY } = fitPlacement(srcW, srcH, dstW, dstH);
   const resized = resizeRgbaBilinear(src, srcW, srcH, w, h);
   if (w === dstW && h === dstH) return resized;
 
@@ -237,8 +275,6 @@ export function fitRgbaToCanvas(
     out[p + 2] = sum[2] / count;
     out[p + 3] = 255;
   }
-  const offX = Math.floor((dstW - w) / 2);
-  const offY = Math.floor((dstH - h) / 2);
   for (let y = 0; y < h; y++) {
     out.set(resized.subarray(y * w * 4, (y + 1) * w * 4), ((y + offY) * dstW + offX) * 4);
   }
@@ -1439,7 +1475,7 @@ export function affineMap(p: AffinePrior, width: number, height: number): PixelM
   return { mapX, mapY, rotation };
 }
 
-/** Chains anchor -> via with via -> target */
+/** Chains anchor -> via with via -> target; `first` is continued affinely where it is undefined */
 export function composeMaps(
   first: PixelMap,
   second: PixelMap,
@@ -1451,15 +1487,16 @@ export function composeMaps(
   const mapX = new Float32Array(width * height).fill(-1);
   const mapY = new Float32Array(width * height).fill(-1);
   const rotation = new Float32Array(width * height);
+  const whole = extendMap(first, width, height, 0, 0, width, height);
   for (let i = 0; i < width * height; i++) {
-    const x = Math.round(first.mapX[i]);
-    const y = Math.round(first.mapY[i]);
+    const x = Math.round(whole.mapX[i]);
+    const y = Math.round(whole.mapY[i]);
     if (x < 0 || y < 0 || x >= secondWidth || y >= secondHeight) continue;
     const k = y * secondWidth + x;
     if (second.mapX[k] < 0 || second.mapY[k] < 0) continue;
-    mapX[i] = second.mapX[k] + first.mapX[i] - x;
-    mapY[i] = second.mapY[k] + first.mapY[i] - y;
-    rotation[i] = first.rotation[i] + second.rotation[k];
+    mapX[i] = second.mapX[k] + whole.mapX[i] - x;
+    mapY[i] = second.mapY[k] + whole.mapY[i] - y;
+    rotation[i] = whole.rotation[i] + second.rotation[k];
   }
   return { mapX, mapY, rotation };
 }
@@ -1498,6 +1535,15 @@ export function fuseFingerprintSeries(
   options: FuseSeriesOptions = {},
 ): FusedSeriesResult {
   const extracted = new Map<number, PreGaborRidgeComponents>();
+  // Marked points refer to one anchor image, so no other one may be chosen
+  const active = (photoId: string) => frames.some((f) => f.photoId === photoId && !f.excludedByUser);
+  const marked = Object.entries(options.manualAnchors ?? {}).find(
+    ([movingId, m]) => active(movingId) && active(m.anchorPhotoId),
+  );
+  if (marked) {
+    const anchorIdx = frames.findIndex((f) => f.photoId === marked[1].anchorPhotoId);
+    return fuseAroundAnchor(frames, options, { anchorIdx, extracted });
+  }
   const first = fuseAroundAnchor(frames, options, { extracted });
   const others = frames.flatMap((f, idx) =>
     f.excludedByUser || f.seriesRole === 'torch_rot90' || f.photoId === first.anchorPhotoId
@@ -1552,6 +1598,24 @@ const UNALIGNED: FrameAlignmentTransform = {
   overlapRatio: 1,
   polarityInverted: false,
 };
+
+/** The rigid transform whose mapping is the given similarity; inverse of rigidPrior */
+function transformOfPrior(
+  p: AffinePrior,
+  width: number,
+  height: number,
+): FrameAlignmentTransform {
+  const n = p.a * p.a + p.b * p.b;
+  const u = width * 0.5 - p.tx;
+  const v = height * 0.5 - p.ty;
+  return {
+    ...UNALIGNED,
+    angleDeg: (Math.atan2(p.b, p.a) * 180) / Math.PI,
+    scale: 1 / Math.sqrt(n),
+    tx: (p.a * u - p.b * v) / n - width * 0.5,
+    ty: (p.b * u + p.a * v) / n - height * 0.5,
+  };
+}
 
 function fuseAroundAnchor(
   frames: FusionInputFrame[],
@@ -2051,14 +2115,21 @@ function fuseAroundAnchor(
       movingMeta,
     };
 
+    const marked = options.manualAnchors?.[movingMeta.photoId];
+    const manualPrior =
+      marked && marked.anchorPhotoId === frames[anchorIdx].photoId
+        ? twoPointPrior(marked, frames[anchorIdx], movingMeta, workW, workH)
+        : null;
     let result = registerFrame(
       movingComp,
       movingMeta,
-      options.aligner
-        ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
-        : attempt.quick
-          ? UNALIGNED
-          : alignMovingFrameGlobal(alignParams),
+      manualPrior
+        ? transformOfPrior(manualPrior, workW, workH)
+        : options.aligner
+          ? options.aligner.align({ anchor: anchorComp, moving: movingComp, movingMeta })
+          : attempt.quick
+            ? UNALIGNED
+            : alignMovingFrameGlobal(alignParams),
     );
     const isWeak = () =>
       result.finalNcc < ALIGNMENT_CONFIDENT_NCC || result.overlapRatio < ALIGNMENT_MIN_OVERLAP;
@@ -2073,7 +2144,10 @@ function fuseAroundAnchor(
           candidate.warp.matchedPatches > elastic.warp.matchedPatches);
       if (better) elastic = candidate;
     };
-    if (isWeak() && !options.aligner) {
+    if (manualPrior) {
+      // The user's points replace every blind search
+      tryElastic(manualPrior);
+    } else if (isWeak() && !options.aligner) {
       tryElastic(centroidPrior(movingComp));
       // Background in the mask can put the centres far off while the finger barely moved
       if (!elastic?.warp.accepted) tryElastic(ZERO_PRIOR);
